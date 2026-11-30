@@ -1,4 +1,4 @@
-## EDHM_2DMigoto 0.1.9-rc.1
+## EDHM_2DMigoto 0.1.9-rc.2
 
 Package build for Elite Dangerous HUD Mod (EDHM).
 Built from this repository's automated release workflow.
