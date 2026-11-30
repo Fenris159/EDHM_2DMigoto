@@ -65,6 +65,22 @@ jobs:
           echo "VERSION=$ver"
           echo "$ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z]+\.[0-9]+)?$'
 
+      - name: VERSION matches version.h
+        run: |
+          set -euo pipefail
+          if [ -f version.h ]; then
+            ver_core=$(tr -d '[:space:]' < VERSION | cut -d'-' -f1)
+            maj=$(sed -nE 's/^#define[[:space:]]+VERSION_MAJOR[[:space:]]+([0-9]+).*/\1/p' version.h | head -n1)
+            min=$(sed -nE 's/^#define[[:space:]]+VERSION_MINOR[[:space:]]+([0-9]+).*/\1/p' version.h | head -n1)
+            rev=$(sed -nE 's/^#define[[:space:]]+VERSION_REVISION[[:space:]]+([0-9]+).*/\1/p' version.h | head -n1)
+            hdr_core="${maj}.${min}.${rev}"
+            echo "VERSION core=${ver_core}  version.h=${hdr_core}"
+            if [ "$ver_core" != "$hdr_core" ]; then
+              echo "::error::VERSION core (${ver_core}) does not match version.h (${hdr_core}). Run scripts/version.ps1 -Action sync-version-header."
+              exit 1
+            fi
+          fi
+
       - name: Changelog has Unreleased
         run: grep -q '## \[Unreleased\]' CHANGELOG.md
 

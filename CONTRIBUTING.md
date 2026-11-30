@@ -171,9 +171,10 @@ into the runtime are separate operations.
 
 For version work, [the release guide](docs/releasing.md) defines the channels.
 Keep the `VERSION` package core synchronized with `version.h`'s numeric DLL
-version. `scripts/version.ps1` updates `VERSION` and can synchronize release
-notes; it does not update `version.h`. Maintain the matching changelog section
-and regenerate `CURRENT_RELEASE_NOTES.md` with `-Action sync-notes`.
+version. `scripts/version.ps1` updates `VERSION`, keeps `version.h` in sync on
+bumps (or via `-Action sync-version-header` / `-Action check-sync`), and
+regenerates `CURRENT_RELEASE_NOTES.md` with `-Action sync-notes`. Maintain the
+matching changelog section before cutting a release.
 
 Merging, versioning, tagging, publishing and updating the binary vendor cache
 are distinct steps. Carry out the requested steps using existing authorization;
