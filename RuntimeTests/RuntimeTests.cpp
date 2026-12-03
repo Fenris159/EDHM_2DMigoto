@@ -4251,22 +4251,74 @@ void verifies_swap_chain_frame_coordinator_invariants()
 	require(adapter.pre_count == 3 && adapter.post_count == 3,
 	        "secondary chain did not acquire ownership on its established frame thread");
 
-	// When TLS slot allocation is unavailable (SetThreadOuterChain returns false),
-	// the first outer Present must still run primary frame actions while nested
-	// Presents remain suppressed.
+	// When TLS is unavailable (SetThreadOuterChain returns false), the first
+	// outer Present must still run primary frame actions while both same-chain
+	// and cross-chain nested outer/direct Presents on the same thread remain
+	// suppressed.
 	struct NoTlsPresentAdapter : FakePresentAdapter
 	{
+		void *forward_outer_chain = nullptr;
+		SwapChainFrameState *forward_outer_state = nullptr;
+
 		bool SetThreadOuterChain(void *) noexcept
 		{
 			return false;
 		}
-	} no_tls_adapter;
-	no_tls_adapter.thread_id = 1;
-	no_tls_adapter.core = &core;
-	no_tls_adapter.forward_state = &secondary_state;
-	core.ExecuteOuterPresent(&secondary_tag, secondary_state, false, no_tls_adapter);
-	require(no_tls_adapter.pre_count == 1 && no_tls_adapter.post_count == 1 && no_tls_adapter.result_count == 2,
-	        "TLS-unavailable fallback failed to preserve primary frame actions or suppress direct Present");
+		HRESULT InvokePresent()
+		{
+			quirk_during_present = quirk;
+			if (core && forward_outer_chain && forward_outer_state)
+			{
+				void *outer_chain = forward_outer_chain;
+				SwapChainFrameState *outer_state = forward_outer_state;
+				forward_outer_chain = nullptr;
+				forward_outer_state = nullptr;
+				core->ExecuteOuterPresent(outer_chain, *outer_state, false, *this);
+			}
+			else if (core && forward_state)
+			{
+				SwapChainFrameState *target = forward_state;
+				forward_state = nullptr;
+				core->ExecuteDirectPresent(*target, false, *this);
+			}
+			return result;
+		}
+	};
+
+	SwapChainFrameState cross_state;
+	int cross_tag = 0;
+	require(!core.RegisterChain(&cross_tag, cross_state, true), "cross chain stole primary ownership");
+
+	{
+		NoTlsPresentAdapter cross_outer_adapter;
+		cross_outer_adapter.thread_id = 1;
+		cross_outer_adapter.core = &core;
+		cross_outer_adapter.forward_outer_chain = &secondary_tag;
+		cross_outer_adapter.forward_outer_state = &secondary_state;
+		core.ExecuteOuterPresent(&cross_tag, cross_state, false, cross_outer_adapter);
+		require(cross_outer_adapter.pre_count == 0 && cross_outer_adapter.post_count == 0 &&
+		            cross_outer_adapter.result_count == 2,
+		        "TLS-unavailable fallback failed to suppress cross-chain nested outer Present on primary chain");
+	}
+	{
+		NoTlsPresentAdapter cross_direct_adapter;
+		cross_direct_adapter.thread_id = 1;
+		cross_direct_adapter.core = &core;
+		cross_direct_adapter.forward_state = &secondary_state;
+		core.ExecuteOuterPresent(&cross_tag, cross_state, false, cross_direct_adapter);
+		require(cross_direct_adapter.pre_count == 0 && cross_direct_adapter.post_count == 0 &&
+		            cross_direct_adapter.result_count == 2,
+		        "TLS-unavailable fallback failed to suppress cross-chain nested direct Present on primary chain");
+	}
+	{
+		NoTlsPresentAdapter no_tls_adapter;
+		no_tls_adapter.thread_id = 1;
+		no_tls_adapter.core = &core;
+		no_tls_adapter.forward_state = &secondary_state;
+		core.ExecuteOuterPresent(&secondary_tag, secondary_state, false, no_tls_adapter);
+		require(no_tls_adapter.pre_count == 1 && no_tls_adapter.post_count == 1 && no_tls_adapter.result_count == 2,
+		        "TLS-unavailable fallback failed to preserve primary frame actions or suppress direct Present");
+	}
 }
 
 }

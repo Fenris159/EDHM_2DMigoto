@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <type_traits>
 
@@ -189,7 +191,8 @@ class SwapChainFrameCoordinatorCore
 	template <typename PresentAdapter>
 	auto ExecuteDirectPresent(SwapChainFrameState &state, bool is_test_present, PresentAdapter &adapter)
 	{
-		if (ShouldSuppressDirectPresent(state, adapter.GetThreadOuterChain()))
+		if (ShouldSuppressDirectPresent(state, adapter.GetThreadOuterChain()) ||
+		    HasFallbackOuterThread(adapter.CurrentThreadId()))
 			return InvokeProtectedPresent(adapter);
 
 		if (!is_test_present)
@@ -207,14 +210,53 @@ class SwapChainFrameCoordinatorCore
 		// Even a rejected, test, or secondary outer call must suppress any saved
 		// Present it forwards (including on another thread). Eligibility to run
 		// frame actions is evaluated separately from the forwarding-suppression scope.
-		const ScopedOuterFrame<PresentAdapter> outer_scope(state, adapter, chain);
+		const ScopedOuterFrame<PresentAdapter> outer_scope(*this, state, adapter, chain);
 		const bool run_frame = outer_scope.IsTopLevel() && !is_test_present &&
 		                       TryAcquireFrameOwner(chain, state, adapter.CurrentThreadId());
 
 		return ExecutePresentPhases(run_frame, adapter);
 	}
 
+	bool HasFallbackOuterThread(uint32_t thread_id) const noexcept
+	{
+		if (thread_id == 0 || fallback_outer_count_.load(std::memory_order_acquire) == 0)
+			return false;
+		for (const auto &slot : fallback_outer_threads_)
+		{
+			if (slot.load(std::memory_order_acquire) == thread_id)
+				return true;
+		}
+		return false;
+	}
+
   private:
+	static constexpr size_t kFallbackThreadSlots = 32;
+	static constexpr size_t kNoFallbackSlot = kFallbackThreadSlots;
+
+	size_t TryAcquireFallbackOuterThread(uint32_t thread_id) noexcept
+	{
+		if (thread_id == 0)
+			return kNoFallbackSlot;
+		for (size_t i = 0; i < kFallbackThreadSlots; ++i)
+		{
+			uint32_t expected = 0;
+			if (fallback_outer_threads_[i].compare_exchange_strong(expected, thread_id, std::memory_order_acq_rel,
+			                                                       std::memory_order_relaxed))
+			{
+				fallback_outer_count_.fetch_add(1, std::memory_order_release);
+				return i;
+			}
+		}
+		return kNoFallbackSlot;
+	}
+
+	void ReleaseFallbackOuterThread(size_t slot) noexcept
+	{
+		if (slot >= kFallbackThreadSlots)
+			return;
+		fallback_outer_threads_[slot].store(0, std::memory_order_release);
+		fallback_outer_count_.fetch_sub(1, std::memory_order_release);
+	}
 	template <typename PresentAdapter> class ScopedQuirkProtection
 	{
 	  public:
@@ -240,16 +282,30 @@ class SwapChainFrameCoordinatorCore
 	template <typename PresentAdapter> class ScopedOuterFrame
 	{
 	  public:
-		ScopedOuterFrame(SwapChainFrameState &state, PresentAdapter &adapter, void *chain) noexcept
-		    : state_(state), adapter_(adapter), previous_chain_(adapter.GetThreadOuterChain()),
-		      tls_updated_(adapter.SetThreadOuterChain(chain)),
-		      prior_active_(state_.active_outer_frames_.fetch_add(1, std::memory_order_acq_rel))
+		ScopedOuterFrame(SwapChainFrameCoordinatorCore &core, SwapChainFrameState &state, PresentAdapter &adapter,
+		                 void *chain) noexcept
+		    : core_(core), state_(state), adapter_(adapter), previous_chain_(adapter.GetThreadOuterChain()),
+		      tls_updated_(adapter.SetThreadOuterChain(chain)), fallback_slot_(kNoFallbackSlot), is_top_level_(false)
 		{
+			state_.active_outer_frames_.fetch_add(1, std::memory_order_acq_rel);
+			const uint32_t thread_id = adapter_.CurrentThreadId();
+			const bool already_nested = previous_chain_ != nullptr || core_.HasFallbackOuterThread(thread_id);
+			if (tls_updated_)
+			{
+				is_top_level_ = !already_nested;
+			}
+			else if (!already_nested)
+			{
+				fallback_slot_ = core_.TryAcquireFallbackOuterThread(thread_id);
+				is_top_level_ = fallback_slot_ != kNoFallbackSlot;
+			}
 		}
 		~ScopedOuterFrame() noexcept
 		{
 			if (tls_updated_)
 				adapter_.SetThreadOuterChain(previous_chain_);
+			else if (fallback_slot_ != kNoFallbackSlot)
+				core_.ReleaseFallbackOuterThread(fallback_slot_);
 			state_.active_outer_frames_.fetch_sub(1, std::memory_order_acq_rel);
 		}
 		ScopedOuterFrame(const ScopedOuterFrame &) = delete;
@@ -259,15 +315,17 @@ class SwapChainFrameCoordinatorCore
 
 		bool IsTopLevel() const noexcept
 		{
-			return tls_updated_ ? (previous_chain_ == nullptr) : (prior_active_ == 0);
+			return is_top_level_;
 		}
 
 	  private:
+		SwapChainFrameCoordinatorCore &core_;
 		SwapChainFrameState &state_;
 		PresentAdapter &adapter_;
 		void *previous_chain_;
 		bool tls_updated_;
-		uint32_t prior_active_;
+		size_t fallback_slot_;
+		bool is_top_level_;
 	};
 
 	template <typename PresentAdapter> static auto InvokeProtectedPresent(PresentAdapter &adapter)
@@ -297,6 +355,8 @@ class SwapChainFrameCoordinatorCore
 
 	SwapChainFrameOwnerSlot owned_slot_;
 	SwapChainFrameOwnerSlot *owner_slot_;
+	std::atomic<uint32_t> fallback_outer_count_{0};
+	std::array<std::atomic<uint32_t>, kFallbackThreadSlots> fallback_outer_threads_{};
 };
 
 static_assert(std::is_trivially_destructible_v<SwapChainFrameCoordinatorCore>,

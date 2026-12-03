@@ -56,70 +56,42 @@ class ScopedSrwLockExclusive
 	SRWLOCK &lock_;
 };
 
-// Win32 TLS slot holding the active outer-proxy chain pointer directly (no
-// per-thread heap allocation, avoiding C++ thread_local delay-load hazards per
-// globals.h and needing no per-thread DLL_THREAD_DETACH cleanup).
-class CoordinatorTlsSlot
+// Reuse the runtime's existing per-thread TLS record (allocated once in
+// DllMain) so Present nesting does not consume a second Win32 TLS slot or
+// require TlsAlloc at Present time.
+void *GetThreadOuterChainFromTls() noexcept
 {
-  public:
-	CoordinatorTlsSlot() noexcept = default;
-	~CoordinatorTlsSlot() noexcept
-	{
-		const DWORD index = slot_.exchange(TLS_OUT_OF_INDEXES, std::memory_order_acq_rel);
-		if (index != TLS_OUT_OF_INDEXES)
-			TlsFree(index);
-	}
-	CoordinatorTlsSlot(const CoordinatorTlsSlot &) = delete;
-	CoordinatorTlsSlot &operator=(const CoordinatorTlsSlot &) = delete;
-	CoordinatorTlsSlot(CoordinatorTlsSlot &&) = delete;
-	CoordinatorTlsSlot &operator=(CoordinatorTlsSlot &&) = delete;
+	if (tls_idx == TLS_OUT_OF_INDEXES)
+		return nullptr;
+	const auto *tls = static_cast<TLS *>(TlsGetValue(tls_idx));
+	return tls ? tls->outer_present_chain : nullptr;
+}
 
-	void *Get() const noexcept
+bool SetThreadOuterChainInTls(void *chain, TLS *&cached_tls) noexcept
+{
+	if (tls_idx == TLS_OUT_OF_INDEXES)
+		return false;
+	if (!chain)
 	{
-		const DWORD index = slot_.load(std::memory_order_acquire);
-		if (index == TLS_OUT_OF_INDEXES)
-			return nullptr;
-		return TlsGetValue(index);
-	}
-
-	bool Set(void *value) noexcept
-	{
-		DWORD index = slot_.load(std::memory_order_acquire);
-		if (index == TLS_OUT_OF_INDEXES)
+		if (cached_tls)
 		{
-			if (!value)
-				return true;
-			index = EnsureAllocated();
-			if (index == TLS_OUT_OF_INDEXES)
-				return false;
+			cached_tls->outer_present_chain = nullptr;
+			return true;
 		}
-		return TlsSetValue(index, value) != FALSE;
+		if (auto *tls = static_cast<TLS *>(TlsGetValue(tls_idx)))
+		{
+			cached_tls = tls;
+			tls->outer_present_chain = nullptr;
+		}
+		return true;
 	}
-
-  private:
-	static BOOL WINAPI AllocateSlotCallback(PINIT_ONCE, PVOID parameter, PVOID *) noexcept
-	{
-		auto *self = static_cast<CoordinatorTlsSlot *>(parameter);
-		const DWORD allocated = TlsAlloc();
-		if (allocated == TLS_OUT_OF_INDEXES)
-			return FALSE;
-		self->slot_.store(allocated, std::memory_order_release);
-		return TRUE;
-	}
-
-	DWORD EnsureAllocated() noexcept
-	{
-		static_assert(std::is_convertible_v<decltype(&AllocateSlotCallback), PINIT_ONCE_FN>,
-		              "AllocateSlotCallback must match Win32 PINIT_ONCE_FN");
-		InitOnceExecuteOnce(&init_once_, &AllocateSlotCallback, this, nullptr);
-		return slot_.load(std::memory_order_acquire);
-	}
-
-	INIT_ONCE init_once_ = INIT_ONCE_STATIC_INIT;
-	std::atomic<DWORD> slot_{TLS_OUT_OF_INDEXES};
-};
-
-CoordinatorTlsSlot s_outer_chain_tls;
+	if (!cached_tls)
+		cached_tls = get_tls();
+	if (!cached_tls)
+		return false;
+	cached_tls->outer_present_chain = chain;
+	return true;
+}
 
 // Native SwapChain2/3/4 references can outlive the wrapper's last Release. This
 // callback follows the native object's lifetime. Like resource retirement, it
@@ -245,12 +217,12 @@ struct SwapChainFrameCoordinator::Impl
 
 		void *GetThreadOuterChain() const noexcept
 		{
-			return s_outer_chain_tls.Get();
+			return tls_ ? tls_->outer_present_chain : GetThreadOuterChainFromTls();
 		}
 
 		bool SetThreadOuterChain(void *chain) noexcept
 		{
-			return s_outer_chain_tls.Set(chain);
+			return SetThreadOuterChainInTls(chain, tls_);
 		}
 
 		uint32_t CurrentThreadId() const noexcept
@@ -385,8 +357,10 @@ struct SwapChainFrameCoordinator::Impl
 		if (!chain || !chain->mOrigSwapChain1)
 			return E_INVALIDARG;
 
-		const bool log_direct = gLogDebug && !SwapChainFrameCoordinatorCore::ShouldSuppressDirectPresent(
-		                                         chain->mFrameState, s_outer_chain_tls.Get());
+		const bool log_direct = gLogDebug &&
+		                        !SwapChainFrameCoordinatorCore::ShouldSuppressDirectPresent(
+		                            chain->mFrameState, GetThreadOuterChainFromTls()) &&
+		                        !Core().HasFallbackOuterThread(static_cast<uint32_t>(GetCurrentThreadId()));
 		if (log_direct)
 		{
 			LogDebug("HackerSwapChain::%s(%s@%p) called\n", api_name, type_name(chain), chain);

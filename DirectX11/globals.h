@@ -777,7 +777,15 @@ struct TLS
 
 	bool com_initialized;
 
-	TLS() : hooking_quirk_protection(false), suppress_d3d11_redirect_once(false), com_initialized(false) {}
+	// Active outer-proxy swap-chain pointer for Present/Present1 nesting and
+	// forwarding suppression on this thread.
+	void *outer_present_chain;
+
+	TLS()
+	    : hooking_quirk_protection(false), suppress_d3d11_redirect_once(false), com_initialized(false),
+	      outer_present_chain(nullptr)
+	{
+	}
 };
 
 extern DWORD tls_idx;

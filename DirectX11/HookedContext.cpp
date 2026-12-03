@@ -82,6 +82,17 @@ static void ensure_context_map_lock()
 	InitOnceExecuteOnce(&context_map_lock_once, &init_context_map_lock, nullptr, nullptr);
 }
 
+static void erase_hooked_context_entries_locked(ID3D11DeviceContext1 *hacker_context)
+{
+	for (auto it = context_map.begin(); it != context_map.end();)
+	{
+		if (it->second == hacker_context)
+			it = context_map.erase(it);
+		else
+			++it;
+	}
+}
+
 void register_hooked_context_alias(ID3D11DeviceContext1 *orig_context, ID3D11DeviceContext1 *hacker_context)
 {
 	if (!hooks_once.IsInstalled() || !orig_context || !hacker_context)
@@ -150,15 +161,7 @@ static ULONG STDMETHODCALLTYPE Release(ID3D11DeviceContext1 *This)
 		ID3D11DeviceContext1 *hacker_context = i->second;
 		ref = ID3D11DeviceContext1_Release(hacker_context);
 		if (!ref)
-		{
-			for (auto it = context_map.begin(); it != context_map.end();)
-			{
-				if (it->second == hacker_context)
-					it = context_map.erase(it);
-				else
-					++it;
-			}
-		}
+			erase_hooked_context_entries_locked(hacker_context);
 	}
 	else
 		ref = orig_vtable.Release(This);
@@ -2766,9 +2769,7 @@ static ULONG STDMETHODCALLTYPE TrampolineRelease(ID3D11DeviceContext1 *This)
 	if (!ref)
 	{
 		EnterCriticalSectionPretty(&context_map_lock);
-		auto i = context_map.find(orig_this);
-		if (i != context_map.end() && i->second == hacker_this)
-			context_map.erase(i);
+		erase_hooked_context_entries_locked(hacker_this);
 		LeaveCriticalSection(&context_map_lock);
 		delete trampoline;
 	}
