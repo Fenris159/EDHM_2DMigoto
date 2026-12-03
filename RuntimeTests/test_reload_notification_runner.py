@@ -243,6 +243,10 @@ class ProductDllRunnerTests(unittest.TestCase):
             self.assertEqual(receipt["cases"], [{"case": "real-process", "passed": True, "exit_code": 0}])
             self.assertEqual((output / "real-process" / "stdout.txt").read_text(encoding="utf-8"), "PASS ok\n")
 
+    def test_decode_stream_normalizes_crlf_without_doubling_newlines(self):
+        self.assertEqual(product_dll_runner.decode_stream(b"PASS ok\r\nline2\r"), "PASS ok\nline2\n")
+        self.assertEqual(product_dll_runner.decode_stream("PASS ok\r\n"), "PASS ok\n")
+
 
 class ReloadRunnerCliTests(unittest.TestCase):
     def test_timeout_retains_partial_streams_and_original_error(self):

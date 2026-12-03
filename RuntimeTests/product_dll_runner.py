@@ -55,8 +55,10 @@ def normalize_runner(runner):
 
 def decode_stream(captured):
     if isinstance(captured, bytes):
-        return captured.decode("utf-8", errors="replace")
-    return captured or ""
+        text = captured.decode("utf-8", errors="replace")
+    else:
+        text = captured or ""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _render_section(name, entries):
