@@ -1,5 +1,6 @@
 #include "lock.h"
 #include "overlay.h"
+#include "ScopedQuirkProtection.h"
 
 #include <psapi.h>
 #include <inttypes.h>
@@ -384,15 +385,13 @@ static void EnterCriticalSectionHook(CRITICAL_SECTION *lock)
 	// Protect against reentrancy:
 	if (get_tls()->hooking_quirk_protection)
 		return _EnterCriticalSection(lock);
-	get_tls()->hooking_quirk_protection = true;
+	ScopedHookingQuirkProtection quirkProtection;
 
 	LockStack &locks_held = get_tls()->locks_held;
 	push_lock(locks_held, lock, (uintptr_t)_ReturnAddress());
 	validate_lock(locks_held, lock);
 
 	_EnterCriticalSection(lock);
-
-	get_tls()->hooking_quirk_protection = false;
 }
 
 void _EnterCriticalSectionPretty(CRITICAL_SECTION *lock, const char *function, int line)
@@ -403,15 +402,13 @@ void _EnterCriticalSectionPretty(CRITICAL_SECTION *lock, const char *function, i
 	// Protect against reentrancy:
 	if (get_tls()->hooking_quirk_protection)
 		return _EnterCriticalSection(lock);
-	get_tls()->hooking_quirk_protection = true;
+	ScopedHookingQuirkProtection quirkProtection;
 
 	LockStack &locks_held = get_tls()->locks_held;
 	push_lock(locks_held, lock, (uintptr_t)_ReturnAddress(), function, line);
 	validate_lock(locks_held, lock);
 
 	_EnterCriticalSection(lock);
-
-	get_tls()->hooking_quirk_protection = false;
 }
 
 static BOOL TryEnterCriticalSectionHook(CRITICAL_SECTION *lock)
@@ -431,14 +428,13 @@ static BOOL TryEnterCriticalSectionHook(CRITICAL_SECTION *lock)
 	// Protect against reentrancy:
 	if (get_tls()->hooking_quirk_protection)
 		return ret;
-	get_tls()->hooking_quirk_protection = true;
+	ScopedHookingQuirkProtection quirkProtection;
 
 	// Updating the lock stack, but not the dependency list since the try
 	// lock is optional. Future work: Still check for applicable deadlocks
 	LockStack &locks_held = get_tls()->locks_held;
 	push_lock(locks_held, lock, (uintptr_t)_ReturnAddress());
 
-	get_tls()->hooking_quirk_protection = false;
 	return ret;
 }
 
@@ -457,7 +453,7 @@ static void LeaveCriticalSectionHook(CRITICAL_SECTION *lock)
 	// Protect against reentrancy:
 	if (get_tls()->hooking_quirk_protection)
 		return;
-	get_tls()->hooking_quirk_protection = true;
+	ScopedHookingQuirkProtection quirkProtection;
 
 	LockStack *locks_held = &get_tls()->locks_held;
 	for (auto i = locks_held->rbegin(); i != locks_held->rend(); i++)
@@ -469,8 +465,6 @@ static void LeaveCriticalSectionHook(CRITICAL_SECTION *lock)
 			break;
 		}
 	}
-
-	get_tls()->hooking_quirk_protection = false;
 }
 
 static void DeleteCriticalSectionHook(CRITICAL_SECTION *lock)
@@ -483,33 +477,33 @@ static void DeleteCriticalSectionHook(CRITICAL_SECTION *lock)
 	// Protect against reentrancy:
 	if (get_tls()->hooking_quirk_protection)
 		return;
-	get_tls()->hooking_quirk_protection = true;
-
-	// Purge the lock from our data structures:
-	_EnterCriticalSection(&graph_lock);
-
-	lock_graph.erase(lock);
-
-	for (auto &l : lock_graph)
-		l.second.erase(lock);
-
-	for (auto stack = cached_stacks.begin(), next = stack; stack != cached_stacks.end(); stack = next)
 	{
-		next++;
-		for (auto &info : stack->second)
+		ScopedHookingQuirkProtection quirkProtection;
+
+		// Purge the lock from our data structures:
+		_EnterCriticalSection(&graph_lock);
+
+		lock_graph.erase(lock);
+
+		for (auto &l : lock_graph)
+			l.second.erase(lock);
+
+		for (auto stack = cached_stacks.begin(), next = stack; stack != cached_stacks.end(); stack = next)
 		{
-			if (info.lock == lock)
+			next++;
+			for (auto &info : stack->second)
 			{
-				next = cached_stacks.erase(stack);
-				reported_stacks.erase(stack->first);
-				break;
+				if (info.lock == lock)
+				{
+					next = cached_stacks.erase(stack);
+					reported_stacks.erase(stack->first);
+					break;
+				}
 			}
 		}
+
+		_LeaveCriticalSection(&graph_lock);
 	}
-
-	_LeaveCriticalSection(&graph_lock);
-
-	get_tls()->hooking_quirk_protection = false;
 
 	_DeleteCriticalSection(lock);
 }
@@ -555,12 +549,10 @@ void enable_lock_dependency_checks()
 	}
 
 	// Deviare will itself take locks while we are hooking, so protect against re-entrancy:
-	get_tls()->hooking_quirk_protection = true;
+	ScopedHookingQuirkProtection quirkProtection;
 
 	cHookMgr.Hook(&hook_id, (void **)&_LeaveCriticalSection, LeaveCriticalSection, LeaveCriticalSectionHook);
 	cHookMgr.Hook(&hook_id, (void **)&_EnterCriticalSection, EnterCriticalSection, EnterCriticalSectionHook);
 	cHookMgr.Hook(&hook_id, (void **)&_TryEnterCriticalSection, TryEnterCriticalSection, TryEnterCriticalSectionHook);
 	cHookMgr.Hook(&hook_id, (void **)&_DeleteCriticalSection, DeleteCriticalSection, DeleteCriticalSectionHook);
-
-	get_tls()->hooking_quirk_protection = false;
 }

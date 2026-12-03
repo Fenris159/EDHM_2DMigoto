@@ -1,39 +1,48 @@
-## EDHM_2DMigoto 0.1.9
+## EDHM_2DMigoto 1.0.0
 
 Package build for Elite Dangerous HUD Mod (EDHM).
 Built from this repository's automated release workflow.
-## [0.1.9] - 2026-11-22
+## [1.0.0] - 2026-12-03
+
+### Changed
+
+- Deepened `DirectX11` runtime module boundaries without changing user-facing INI
+  or EDHM/EDUP compatibility contracts:
+  - Extracted `SwapChainFrameCoordinator` / `SwapChainFrameCoordinatorCore` to
+    own primary swap-chain frame election, per-thread outer-Present nesting,
+    and unified `Present`/`Present1` execution.
+  - Extracted `TypedUavLoadGuard` for typed-UAV capability classification,
+    shader metadata ownership, and compute/pixel draw-skip decisions.
+  - Extracted `PoolPreviewOverlay`, `ResourceViewResolver`,
+    `PersistentSettingsStore`, `ConfigurationSession`, `FeatureLevelPolicy`,
+    `ScopedQuirkProtection`, and shared `VtableHookHelper` utilities across
+    device/context creation, hooking, resource copy/clear, and INI reload paths.
+- Consolidated native and Python runtime regression harnesses (`ProductHarness.h`,
+  `product_dll_runner.py`, `mutation_engine.py`) with unified test discovery in
+  CI.
 
 ### Fixed
 
-- Preserve requested D3D11.1+ and D3D12.x feature levels during
-  `D3D11CreateDevice` and `D3D11CreateDeviceAndSwapChain` instead of
-  downgrading them to `11.0`, while filtering down-level (`< 11.0`) fallback
-  entries in modes `0` and `2` and stepping down unsupported newer enums on
-  `E_INVALIDARG` in mode `2` without skipping supported intermediate levels.
-- Default `allow_platform_update` to enabled so `ID3D11Device1`,
-  `ID3D11DeviceContext1`, and `IDXGIFactory2` remain available out of the box;
-  preserve modern `IDXGIFactory4+` interfaces in `Hooked_CreateDXGIFactory2`
-  and pass through `IDXGISwapChain4` for HDR10 metadata and upscaler/frame-gen
-  consumers.
-- Complete `ID3D11Device1` and `ID3D11DeviceContext1` hook/trampoline coverage,
-  synchronize hooked wrapper map removal on release, complete lazy
-  `GetImmediateContext1` resource binding and `[Constants]` initialization,
-  and preserve up to 64 UAV slots on FL 11.1+ devices in OM state save/restore
-  and frame-analysis UAV dumps.
-- Disable `LoadLibraryExW` redirection from `DllMain` onward when loaded under
-  a chained module name (such as `d3d11_edhm.dll`) so system/SDK probes for
-  `System32\d3d11.dll` are never redirected back to an outer proxy.
-- Scope forwarded-Present suppression to its swap-chain wrapper, allowing an
-  independent primary frame to progress while another device has an in-flight
-  secondary proxy call.
+- Automatically skip pixel draws and compute dispatches that read unsupported
+  typed UAV formats, including command-list submissions. Keep the crash guard
+  active with fixes disabled and log device support and rejected shader creation.
+- Ensure hooked-mode `ID3D11DeviceContext`/`ID3D11DeviceContext1`
+  `QueryInterface` aliases are registered and retired cleanly across both
+  native-detour and direct wrapper final releases, and roll back partial
+  `HookedContext` vtable hook installations safely on failure.
+- Reuse the single runtime `TLS` record for outer-Present nesting with a
+  lock-free per-thread cross-chain fallback when TLS publication is unavailable,
+  and prevent rejected secondary swap chains from pinning thread affinity before
+  acquiring ownership.
+- Resolve custom shader paths from the active configuration directory with
+  explicit `MAX_PATH` bounds checks, keep internal pool templates out of saved
+  persistent variables, and make persistent-variable registration and reload
+  locking exception-safe.
 
 ### Added
 
-- Windows WARP regression coverage for D3D11.1+/12.0 feature-level
-  preservation, mixed/down-level fallback filtering, mode `2` `E_INVALIDARG`
-  step-down, `ID3D11Device1`/`ID3D11DeviceContext1` hooked and lazy-first
-  `[Constants]` initialization, renamed-DLL `LoadLibraryExW` pass-through, and
-  64-slot FL 11.1 OM UAV state save/restore.
+- In-process `SwapChainFrameCoordinatorCore` regression tests, mutation-engine
+  cleanup/quarantine unit tests, and automatic Python/native test discovery in
+  `runtime-tests.yml`.
 ---
 Full project history: [CHANGELOG.md](https://github.com/Fenris159/EDHM_2DMigoto/blob/HEAD/CHANGELOG.md)

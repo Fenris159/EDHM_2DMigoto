@@ -755,6 +755,7 @@ void OverrideTransition::Stop()
 {
 	params.clear();
 	vars.clear();
+	pending_post_command_lists.clear();
 }
 
 OverrideGlobalSaveParam::OverrideGlobalSaveParam() : save(FLT_MAX), refcount(0) {}

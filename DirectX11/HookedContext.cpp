@@ -42,6 +42,7 @@
 
 #include "HookedContext.h"
 #include "DLLMainHook.h"
+#include "VtableHookHelper.h"
 #include "log.h"
 #include "lock.h"
 
@@ -67,13 +68,47 @@ static CRITICAL_SECTION context_map_lock;
 // context:
 static struct ID3D11DeviceContext1Vtbl orig_vtable;
 
-static bool hooks_installed = false;
+static VtableHookOnce hooks_once;
+static std::atomic<bool> hooks_rollback_incomplete{false};
+static INIT_ONCE context_map_lock_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL WINAPI init_context_map_lock(PINIT_ONCE, PVOID, PVOID *)
+{
+	InitializeCriticalSectionPretty(&context_map_lock);
+	return TRUE;
+}
+
+static void ensure_context_map_lock()
+{
+	InitOnceExecuteOnce(&context_map_lock_once, &init_context_map_lock, nullptr, nullptr);
+}
+
+static void erase_hooked_context_entries_locked(ID3D11DeviceContext1 *hacker_context)
+{
+	for (auto it = context_map.begin(); it != context_map.end();)
+	{
+		if (it->second == hacker_context)
+			it = context_map.erase(it);
+		else
+			++it;
+	}
+}
+
+void register_hooked_context_alias(ID3D11DeviceContext1 *orig_context, ID3D11DeviceContext1 *hacker_context)
+{
+	if (!hooks_once.IsInstalled() || !orig_context || !hacker_context)
+		return;
+
+	EnterCriticalSectionPretty(&context_map_lock);
+	context_map[orig_context] = hacker_context;
+	LeaveCriticalSection(&context_map_lock);
+}
 
 ID3D11DeviceContext1 *lookup_hooked_context(ID3D11DeviceContext1 *orig_context)
 {
 	ContextMap::iterator i;
 
-	if (!hooks_installed)
+	if (!hooks_once.IsInstalled())
 		return nullptr;
 
 	EnterCriticalSectionPretty(&context_map_lock);
@@ -127,11 +162,7 @@ static ULONG STDMETHODCALLTYPE Release(ID3D11DeviceContext1 *This)
 		ID3D11DeviceContext1 *hacker_context = i->second;
 		ref = ID3D11DeviceContext1_Release(hacker_context);
 		if (!ref)
-		{
-			i = context_map.find(This);
-			if (i != context_map.end() && i->second == hacker_context)
-				context_map.erase(i);
-		}
+			erase_hooked_context_entries_locked(hacker_context);
 	}
 	else
 		ref = orig_vtable.Release(This);
@@ -2176,198 +2207,542 @@ static HRESULT STDMETHODCALLTYPE FinishCommandList(ID3D11DeviceContext1 *This, B
 	return orig_vtable.FinishCommandList(This, RestoreDeferredContextState, ppCommandList);
 }
 
-static void install_hooks(ID3D11DeviceContext1 *context)
+// ID3D11DeviceContext1 extended methods
+static void STDMETHODCALLTYPE CopySubresourceRegion1(ID3D11DeviceContext1 *This, ID3D11Resource *pDstResource,
+                                                     UINT DstSubresource, UINT DstX, UINT DstY, UINT DstZ,
+                                                     ID3D11Resource *pSrcResource, UINT SrcSubresource,
+                                                     const D3D11_BOX *pSrcBox, UINT CopyFlags)
 {
-	SIZE_T hook_id;
+	ID3D11DeviceContext1 *context = lookup_hooked_context(This);
 
-	// Hooks should only be installed once as they will affect all contexts
-	if (hooks_installed)
-		return;
-	InitializeCriticalSectionPretty(&context_map_lock);
-	hooks_installed = true;
+	HookDebug("HookedContext::CopySubresourceRegion1()\n");
 
-	// Make sure that everything in the orig_vtable is filled in just in
-	// case we miss one of the hooks below:
-	memcpy(&orig_vtable, context->lpVtbl, sizeof(struct ID3D11DeviceContext1Vtbl));
+	if (context)
+		return ID3D11DeviceContext1_CopySubresourceRegion1(context, pDstResource, DstSubresource, DstX, DstY, DstZ,
+		                                                   pSrcResource, SrcSubresource, pSrcBox, CopyFlags);
 
-	// At the moment we are just throwing away the hook IDs - we should
-	// probably hold on to them incase we need to remove the hooks later:
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.QueryInterface, context->lpVtbl->QueryInterface, QueryInterface);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.AddRef, context->lpVtbl->AddRef, AddRef);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.Release, context->lpVtbl->Release, Release);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.GetDevice, context->lpVtbl->GetDevice, GetDevice);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.GetPrivateData, context->lpVtbl->GetPrivateData, GetPrivateData);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.SetPrivateData, context->lpVtbl->SetPrivateData, SetPrivateData);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.SetPrivateDataInterface, context->lpVtbl->SetPrivateDataInterface,
-	              SetPrivateDataInterface);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.VSSetConstantBuffers, context->lpVtbl->VSSetConstantBuffers,
-	              VSSetConstantBuffers);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.PSSetShaderResources, context->lpVtbl->PSSetShaderResources,
-	              PSSetShaderResources);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.PSSetShader, context->lpVtbl->PSSetShader, PSSetShader);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.PSSetSamplers, context->lpVtbl->PSSetSamplers, PSSetSamplers);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.VSSetShader, context->lpVtbl->VSSetShader, VSSetShader);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.DrawIndexed, context->lpVtbl->DrawIndexed, DrawIndexed);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.Draw, context->lpVtbl->Draw, Draw);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.Map, context->lpVtbl->Map, Map);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.Unmap, context->lpVtbl->Unmap, Unmap);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.PSSetConstantBuffers, context->lpVtbl->PSSetConstantBuffers,
-	              PSSetConstantBuffers);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.IASetInputLayout, context->lpVtbl->IASetInputLayout,
-	              IASetInputLayout);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.IASetVertexBuffers, context->lpVtbl->IASetVertexBuffers,
-	              IASetVertexBuffers);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.IASetIndexBuffer, context->lpVtbl->IASetIndexBuffer,
-	              IASetIndexBuffer);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.DrawIndexedInstanced, context->lpVtbl->DrawIndexedInstanced,
-	              DrawIndexedInstanced);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.DrawInstanced, context->lpVtbl->DrawInstanced, DrawInstanced);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.GSSetConstantBuffers, context->lpVtbl->GSSetConstantBuffers,
-	              GSSetConstantBuffers);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.GSSetShader, context->lpVtbl->GSSetShader, GSSetShader);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.IASetPrimitiveTopology, context->lpVtbl->IASetPrimitiveTopology,
-	              IASetPrimitiveTopology);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.VSSetShaderResources, context->lpVtbl->VSSetShaderResources,
-	              VSSetShaderResources);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.VSSetSamplers, context->lpVtbl->VSSetSamplers, VSSetSamplers);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.Begin, context->lpVtbl->Begin, Begin);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.End, context->lpVtbl->End, End);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.GetData, context->lpVtbl->GetData, GetData);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.SetPredication, context->lpVtbl->SetPredication, SetPredication);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.GSSetShaderResources, context->lpVtbl->GSSetShaderResources,
-	              GSSetShaderResources);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.GSSetSamplers, context->lpVtbl->GSSetSamplers, GSSetSamplers);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.OMSetRenderTargets, context->lpVtbl->OMSetRenderTargets,
-	              OMSetRenderTargets);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.OMSetRenderTargetsAndUnorderedAccessViews,
-	              context->lpVtbl->OMSetRenderTargetsAndUnorderedAccessViews,
-	              OMSetRenderTargetsAndUnorderedAccessViews);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.OMSetBlendState, context->lpVtbl->OMSetBlendState, OMSetBlendState);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.OMSetDepthStencilState, context->lpVtbl->OMSetDepthStencilState,
-	              OMSetDepthStencilState);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.SOSetTargets, context->lpVtbl->SOSetTargets, SOSetTargets);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.DrawAuto, context->lpVtbl->DrawAuto, DrawAuto);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.DrawIndexedInstancedIndirect,
-	              context->lpVtbl->DrawIndexedInstancedIndirect, DrawIndexedInstancedIndirect);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.DrawInstancedIndirect, context->lpVtbl->DrawInstancedIndirect,
-	              DrawInstancedIndirect);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.Dispatch, context->lpVtbl->Dispatch, Dispatch);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.DispatchIndirect, context->lpVtbl->DispatchIndirect,
-	              DispatchIndirect);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.RSSetState, context->lpVtbl->RSSetState, RSSetState);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.RSSetViewports, context->lpVtbl->RSSetViewports, RSSetViewports);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.RSSetScissorRects, context->lpVtbl->RSSetScissorRects,
-	              RSSetScissorRects);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CopySubresourceRegion, context->lpVtbl->CopySubresourceRegion,
-	              CopySubresourceRegion);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CopyResource, context->lpVtbl->CopyResource, CopyResource);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.UpdateSubresource, context->lpVtbl->UpdateSubresource,
-	              UpdateSubresource);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CopyStructureCount, context->lpVtbl->CopyStructureCount,
-	              CopyStructureCount);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.ClearRenderTargetView, context->lpVtbl->ClearRenderTargetView,
-	              ClearRenderTargetView);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.ClearUnorderedAccessViewUint,
-	              context->lpVtbl->ClearUnorderedAccessViewUint, ClearUnorderedAccessViewUint);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.ClearUnorderedAccessViewFloat,
-	              context->lpVtbl->ClearUnorderedAccessViewFloat, ClearUnorderedAccessViewFloat);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.ClearDepthStencilView, context->lpVtbl->ClearDepthStencilView,
-	              ClearDepthStencilView);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.GenerateMips, context->lpVtbl->GenerateMips, GenerateMips);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.SetResourceMinLOD, context->lpVtbl->SetResourceMinLOD,
-	              SetResourceMinLOD);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.GetResourceMinLOD, context->lpVtbl->GetResourceMinLOD,
-	              GetResourceMinLOD);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.ResolveSubresource, context->lpVtbl->ResolveSubresource,
-	              ResolveSubresource);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.ExecuteCommandList, context->lpVtbl->ExecuteCommandList,
-	              ExecuteCommandList);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.HSSetShaderResources, context->lpVtbl->HSSetShaderResources,
-	              HSSetShaderResources);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.HSSetShader, context->lpVtbl->HSSetShader, HSSetShader);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.HSSetSamplers, context->lpVtbl->HSSetSamplers, HSSetSamplers);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.HSSetConstantBuffers, context->lpVtbl->HSSetConstantBuffers,
-	              HSSetConstantBuffers);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.DSSetShaderResources, context->lpVtbl->DSSetShaderResources,
-	              DSSetShaderResources);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.DSSetShader, context->lpVtbl->DSSetShader, DSSetShader);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.DSSetSamplers, context->lpVtbl->DSSetSamplers, DSSetSamplers);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.DSSetConstantBuffers, context->lpVtbl->DSSetConstantBuffers,
-	              DSSetConstantBuffers);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CSSetShaderResources, context->lpVtbl->CSSetShaderResources,
-	              CSSetShaderResources);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CSSetUnorderedAccessViews, context->lpVtbl->CSSetUnorderedAccessViews,
-	              CSSetUnorderedAccessViews);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CSSetShader, context->lpVtbl->CSSetShader, CSSetShader);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CSSetSamplers, context->lpVtbl->CSSetSamplers, CSSetSamplers);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CSSetConstantBuffers, context->lpVtbl->CSSetConstantBuffers,
-	              CSSetConstantBuffers);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.VSGetConstantBuffers, context->lpVtbl->VSGetConstantBuffers,
-	              VSGetConstantBuffers);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.PSGetShaderResources, context->lpVtbl->PSGetShaderResources,
-	              PSGetShaderResources);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.PSGetShader, context->lpVtbl->PSGetShader, PSGetShader);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.PSGetSamplers, context->lpVtbl->PSGetSamplers, PSGetSamplers);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.VSGetShader, context->lpVtbl->VSGetShader, VSGetShader);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.PSGetConstantBuffers, context->lpVtbl->PSGetConstantBuffers,
-	              PSGetConstantBuffers);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.IAGetInputLayout, context->lpVtbl->IAGetInputLayout,
-	              IAGetInputLayout);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.IAGetVertexBuffers, context->lpVtbl->IAGetVertexBuffers,
-	              IAGetVertexBuffers);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.IAGetIndexBuffer, context->lpVtbl->IAGetIndexBuffer,
-	              IAGetIndexBuffer);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.GSGetConstantBuffers, context->lpVtbl->GSGetConstantBuffers,
-	              GSGetConstantBuffers);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.GSGetShader, context->lpVtbl->GSGetShader, GSGetShader);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.IAGetPrimitiveTopology, context->lpVtbl->IAGetPrimitiveTopology,
-	              IAGetPrimitiveTopology);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.VSGetShaderResources, context->lpVtbl->VSGetShaderResources,
-	              VSGetShaderResources);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.VSGetSamplers, context->lpVtbl->VSGetSamplers, VSGetSamplers);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.GetPredication, context->lpVtbl->GetPredication, GetPredication);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.GSGetShaderResources, context->lpVtbl->GSGetShaderResources,
-	              GSGetShaderResources);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.GSGetSamplers, context->lpVtbl->GSGetSamplers, GSGetSamplers);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.OMGetRenderTargets, context->lpVtbl->OMGetRenderTargets,
-	              OMGetRenderTargets);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.OMGetRenderTargetsAndUnorderedAccessViews,
-	              context->lpVtbl->OMGetRenderTargetsAndUnorderedAccessViews,
-	              OMGetRenderTargetsAndUnorderedAccessViews);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.OMGetBlendState, context->lpVtbl->OMGetBlendState, OMGetBlendState);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.OMGetDepthStencilState, context->lpVtbl->OMGetDepthStencilState,
-	              OMGetDepthStencilState);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.SOGetTargets, context->lpVtbl->SOGetTargets, SOGetTargets);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.RSGetState, context->lpVtbl->RSGetState, RSGetState);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.RSGetViewports, context->lpVtbl->RSGetViewports, RSGetViewports);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.RSGetScissorRects, context->lpVtbl->RSGetScissorRects,
-	              RSGetScissorRects);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.HSGetShaderResources, context->lpVtbl->HSGetShaderResources,
-	              HSGetShaderResources);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.HSGetShader, context->lpVtbl->HSGetShader, HSGetShader);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.HSGetSamplers, context->lpVtbl->HSGetSamplers, HSGetSamplers);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.HSGetConstantBuffers, context->lpVtbl->HSGetConstantBuffers,
-	              HSGetConstantBuffers);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.DSGetShaderResources, context->lpVtbl->DSGetShaderResources,
-	              DSGetShaderResources);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.DSGetShader, context->lpVtbl->DSGetShader, DSGetShader);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.DSGetSamplers, context->lpVtbl->DSGetSamplers, DSGetSamplers);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.DSGetConstantBuffers, context->lpVtbl->DSGetConstantBuffers,
-	              DSGetConstantBuffers);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CSGetShaderResources, context->lpVtbl->CSGetShaderResources,
-	              CSGetShaderResources);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CSGetUnorderedAccessViews, context->lpVtbl->CSGetUnorderedAccessViews,
-	              CSGetUnorderedAccessViews);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CSGetShader, context->lpVtbl->CSGetShader, CSGetShader);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CSGetSamplers, context->lpVtbl->CSGetSamplers, CSGetSamplers);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CSGetConstantBuffers, context->lpVtbl->CSGetConstantBuffers,
-	              CSGetConstantBuffers);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.ClearState, context->lpVtbl->ClearState, ClearState);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.Flush, context->lpVtbl->Flush, Flush);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.GetType, context->lpVtbl->GetType, GetType);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.GetContextFlags, context->lpVtbl->GetContextFlags, GetContextFlags);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.FinishCommandList, context->lpVtbl->FinishCommandList,
-	              FinishCommandList);
+	return orig_vtable.CopySubresourceRegion1(This, pDstResource, DstSubresource, DstX, DstY, DstZ, pSrcResource,
+	                                          SrcSubresource, pSrcBox, CopyFlags);
+}
+
+static void STDMETHODCALLTYPE UpdateSubresource1(ID3D11DeviceContext1 *This, ID3D11Resource *pDstResource,
+                                                 UINT DstSubresource, const D3D11_BOX *pDstBox, const void *pSrcData,
+                                                 UINT SrcRowPitch, UINT SrcDepthPitch, UINT CopyFlags)
+{
+	ID3D11DeviceContext1 *context = lookup_hooked_context(This);
+
+	HookDebug("HookedContext::UpdateSubresource1()\n");
+
+	if (context)
+		return ID3D11DeviceContext1_UpdateSubresource1(context, pDstResource, DstSubresource, pDstBox, pSrcData,
+		                                               SrcRowPitch, SrcDepthPitch, CopyFlags);
+
+	return orig_vtable.UpdateSubresource1(This, pDstResource, DstSubresource, pDstBox, pSrcData, SrcRowPitch,
+	                                      SrcDepthPitch, CopyFlags);
+}
+
+static void STDMETHODCALLTYPE DiscardResource(ID3D11DeviceContext1 *This, ID3D11Resource *pResource)
+{
+	ID3D11DeviceContext1 *context = lookup_hooked_context(This);
+
+	HookDebug("HookedContext::DiscardResource()\n");
+
+	if (context)
+		return ID3D11DeviceContext1_DiscardResource(context, pResource);
+
+	return orig_vtable.DiscardResource(This, pResource);
+}
+
+static void STDMETHODCALLTYPE DiscardView(ID3D11DeviceContext1 *This, ID3D11View *pResourceView)
+{
+	ID3D11DeviceContext1 *context = lookup_hooked_context(This);
+
+	HookDebug("HookedContext::DiscardView()\n");
+
+	if (context)
+		return ID3D11DeviceContext1_DiscardView(context, pResourceView);
+
+	return orig_vtable.DiscardView(This, pResourceView);
+}
+
+static void STDMETHODCALLTYPE VSSetConstantBuffers1(ID3D11DeviceContext1 *This, UINT StartSlot, UINT NumBuffers,
+                                                    ID3D11Buffer *const *ppConstantBuffers, const UINT *pFirstConstant,
+                                                    const UINT *pNumConstants)
+{
+	ID3D11DeviceContext1 *context = lookup_hooked_context(This);
+
+	HookDebug("HookedContext::VSSetConstantBuffers1()\n");
+
+	if (context)
+		return ID3D11DeviceContext1_VSSetConstantBuffers1(context, StartSlot, NumBuffers, ppConstantBuffers,
+		                                                  pFirstConstant, pNumConstants);
+
+	return orig_vtable.VSSetConstantBuffers1(This, StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant,
+	                                         pNumConstants);
+}
+
+static void STDMETHODCALLTYPE HSSetConstantBuffers1(ID3D11DeviceContext1 *This, UINT StartSlot, UINT NumBuffers,
+                                                    ID3D11Buffer *const *ppConstantBuffers, const UINT *pFirstConstant,
+                                                    const UINT *pNumConstants)
+{
+	ID3D11DeviceContext1 *context = lookup_hooked_context(This);
+
+	HookDebug("HookedContext::HSSetConstantBuffers1()\n");
+
+	if (context)
+		return ID3D11DeviceContext1_HSSetConstantBuffers1(context, StartSlot, NumBuffers, ppConstantBuffers,
+		                                                  pFirstConstant, pNumConstants);
+
+	return orig_vtable.HSSetConstantBuffers1(This, StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant,
+	                                         pNumConstants);
+}
+
+static void STDMETHODCALLTYPE DSSetConstantBuffers1(ID3D11DeviceContext1 *This, UINT StartSlot, UINT NumBuffers,
+                                                    ID3D11Buffer *const *ppConstantBuffers, const UINT *pFirstConstant,
+                                                    const UINT *pNumConstants)
+{
+	ID3D11DeviceContext1 *context = lookup_hooked_context(This);
+
+	HookDebug("HookedContext::DSSetConstantBuffers1()\n");
+
+	if (context)
+		return ID3D11DeviceContext1_DSSetConstantBuffers1(context, StartSlot, NumBuffers, ppConstantBuffers,
+		                                                  pFirstConstant, pNumConstants);
+
+	return orig_vtable.DSSetConstantBuffers1(This, StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant,
+	                                         pNumConstants);
+}
+
+static void STDMETHODCALLTYPE GSSetConstantBuffers1(ID3D11DeviceContext1 *This, UINT StartSlot, UINT NumBuffers,
+                                                    ID3D11Buffer *const *ppConstantBuffers, const UINT *pFirstConstant,
+                                                    const UINT *pNumConstants)
+{
+	ID3D11DeviceContext1 *context = lookup_hooked_context(This);
+
+	HookDebug("HookedContext::GSSetConstantBuffers1()\n");
+
+	if (context)
+		return ID3D11DeviceContext1_GSSetConstantBuffers1(context, StartSlot, NumBuffers, ppConstantBuffers,
+		                                                  pFirstConstant, pNumConstants);
+
+	return orig_vtable.GSSetConstantBuffers1(This, StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant,
+	                                         pNumConstants);
+}
+
+static void STDMETHODCALLTYPE PSSetConstantBuffers1(ID3D11DeviceContext1 *This, UINT StartSlot, UINT NumBuffers,
+                                                    ID3D11Buffer *const *ppConstantBuffers, const UINT *pFirstConstant,
+                                                    const UINT *pNumConstants)
+{
+	ID3D11DeviceContext1 *context = lookup_hooked_context(This);
+
+	HookDebug("HookedContext::PSSetConstantBuffers1()\n");
+
+	if (context)
+		return ID3D11DeviceContext1_PSSetConstantBuffers1(context, StartSlot, NumBuffers, ppConstantBuffers,
+		                                                  pFirstConstant, pNumConstants);
+
+	return orig_vtable.PSSetConstantBuffers1(This, StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant,
+	                                         pNumConstants);
+}
+
+static void STDMETHODCALLTYPE CSSetConstantBuffers1(ID3D11DeviceContext1 *This, UINT StartSlot, UINT NumBuffers,
+                                                    ID3D11Buffer *const *ppConstantBuffers, const UINT *pFirstConstant,
+                                                    const UINT *pNumConstants)
+{
+	ID3D11DeviceContext1 *context = lookup_hooked_context(This);
+
+	HookDebug("HookedContext::CSSetConstantBuffers1()\n");
+
+	if (context)
+		return ID3D11DeviceContext1_CSSetConstantBuffers1(context, StartSlot, NumBuffers, ppConstantBuffers,
+		                                                  pFirstConstant, pNumConstants);
+
+	return orig_vtable.CSSetConstantBuffers1(This, StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant,
+	                                         pNumConstants);
+}
+
+static void STDMETHODCALLTYPE VSGetConstantBuffers1(ID3D11DeviceContext1 *This, UINT StartSlot, UINT NumBuffers,
+                                                    ID3D11Buffer **ppConstantBuffers, UINT *pFirstConstant,
+                                                    UINT *pNumConstants)
+{
+	ID3D11DeviceContext1 *context = lookup_hooked_context(This);
+
+	HookDebug("HookedContext::VSGetConstantBuffers1()\n");
+
+	if (context)
+		return ID3D11DeviceContext1_VSGetConstantBuffers1(context, StartSlot, NumBuffers, ppConstantBuffers,
+		                                                  pFirstConstant, pNumConstants);
+
+	return orig_vtable.VSGetConstantBuffers1(This, StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant,
+	                                         pNumConstants);
+}
+
+static void STDMETHODCALLTYPE HSGetConstantBuffers1(ID3D11DeviceContext1 *This, UINT StartSlot, UINT NumBuffers,
+                                                    ID3D11Buffer **ppConstantBuffers, UINT *pFirstConstant,
+                                                    UINT *pNumConstants)
+{
+	ID3D11DeviceContext1 *context = lookup_hooked_context(This);
+
+	HookDebug("HookedContext::HSGetConstantBuffers1()\n");
+
+	if (context)
+		return ID3D11DeviceContext1_HSGetConstantBuffers1(context, StartSlot, NumBuffers, ppConstantBuffers,
+		                                                  pFirstConstant, pNumConstants);
+
+	return orig_vtable.HSGetConstantBuffers1(This, StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant,
+	                                         pNumConstants);
+}
+
+static void STDMETHODCALLTYPE DSGetConstantBuffers1(ID3D11DeviceContext1 *This, UINT StartSlot, UINT NumBuffers,
+                                                    ID3D11Buffer **ppConstantBuffers, UINT *pFirstConstant,
+                                                    UINT *pNumConstants)
+{
+	ID3D11DeviceContext1 *context = lookup_hooked_context(This);
+
+	HookDebug("HookedContext::DSGetConstantBuffers1()\n");
+
+	if (context)
+		return ID3D11DeviceContext1_DSGetConstantBuffers1(context, StartSlot, NumBuffers, ppConstantBuffers,
+		                                                  pFirstConstant, pNumConstants);
+
+	return orig_vtable.DSGetConstantBuffers1(This, StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant,
+	                                         pNumConstants);
+}
+
+static void STDMETHODCALLTYPE GSGetConstantBuffers1(ID3D11DeviceContext1 *This, UINT StartSlot, UINT NumBuffers,
+                                                    ID3D11Buffer **ppConstantBuffers, UINT *pFirstConstant,
+                                                    UINT *pNumConstants)
+{
+	ID3D11DeviceContext1 *context = lookup_hooked_context(This);
+
+	HookDebug("HookedContext::GSGetConstantBuffers1()\n");
+
+	if (context)
+		return ID3D11DeviceContext1_GSGetConstantBuffers1(context, StartSlot, NumBuffers, ppConstantBuffers,
+		                                                  pFirstConstant, pNumConstants);
+
+	return orig_vtable.GSGetConstantBuffers1(This, StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant,
+	                                         pNumConstants);
+}
+
+static void STDMETHODCALLTYPE PSGetConstantBuffers1(ID3D11DeviceContext1 *This, UINT StartSlot, UINT NumBuffers,
+                                                    ID3D11Buffer **ppConstantBuffers, UINT *pFirstConstant,
+                                                    UINT *pNumConstants)
+{
+	ID3D11DeviceContext1 *context = lookup_hooked_context(This);
+
+	HookDebug("HookedContext::PSGetConstantBuffers1()\n");
+
+	if (context)
+		return ID3D11DeviceContext1_PSGetConstantBuffers1(context, StartSlot, NumBuffers, ppConstantBuffers,
+		                                                  pFirstConstant, pNumConstants);
+
+	return orig_vtable.PSGetConstantBuffers1(This, StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant,
+	                                         pNumConstants);
+}
+
+static void STDMETHODCALLTYPE CSGetConstantBuffers1(ID3D11DeviceContext1 *This, UINT StartSlot, UINT NumBuffers,
+                                                    ID3D11Buffer **ppConstantBuffers, UINT *pFirstConstant,
+                                                    UINT *pNumConstants)
+{
+	ID3D11DeviceContext1 *context = lookup_hooked_context(This);
+
+	HookDebug("HookedContext::CSGetConstantBuffers1()\n");
+
+	if (context)
+		return ID3D11DeviceContext1_CSGetConstantBuffers1(context, StartSlot, NumBuffers, ppConstantBuffers,
+		                                                  pFirstConstant, pNumConstants);
+
+	return orig_vtable.CSGetConstantBuffers1(This, StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant,
+	                                         pNumConstants);
+}
+
+static void STDMETHODCALLTYPE SwapDeviceContextState(ID3D11DeviceContext1 *This, ID3DDeviceContextState *pState,
+                                                     ID3DDeviceContextState **ppPreviousState)
+{
+	ID3D11DeviceContext1 *context = lookup_hooked_context(This);
+
+	HookDebug("HookedContext::SwapDeviceContextState()\n");
+
+	if (context)
+		return ID3D11DeviceContext1_SwapDeviceContextState(context, pState, ppPreviousState);
+
+	return orig_vtable.SwapDeviceContextState(This, pState, ppPreviousState);
+}
+
+static void STDMETHODCALLTYPE ClearView(ID3D11DeviceContext1 *This, ID3D11View *pView, const FLOAT Color[4],
+                                        const D3D11_RECT *pRect, UINT NumRects)
+{
+	ID3D11DeviceContext1 *context = lookup_hooked_context(This);
+
+	HookDebug("HookedContext::ClearView()\n");
+
+	if (context)
+		return ID3D11DeviceContext1_ClearView(context, pView, Color, pRect, NumRects);
+
+	return orig_vtable.ClearView(This, pView, Color, pRect, NumRects);
+}
+
+static void STDMETHODCALLTYPE DiscardView1(ID3D11DeviceContext1 *This, ID3D11View *pResourceView,
+                                           const D3D11_RECT *pRects, UINT NumRects)
+{
+	ID3D11DeviceContext1 *context = lookup_hooked_context(This);
+
+	HookDebug("HookedContext::DiscardView1()\n");
+
+	if (context)
+		return ID3D11DeviceContext1_DiscardView1(context, pResourceView, pRects, NumRects);
+
+	return orig_vtable.DiscardView1(This, pResourceView, pRects, NumRects);
+}
+
+static bool supports_context1(ID3D11DeviceContext1 *context)
+{
+	if (context == nullptr || context->lpVtbl == nullptr || context->lpVtbl->QueryInterface == nullptr)
+		return false;
+
+	ID3D11DeviceContext1 *context1_probe = nullptr;
+	const HRESULT hr =
+	    context->lpVtbl->QueryInterface(context, IID_ID3D11DeviceContext1, reinterpret_cast<void **>(&context1_probe));
+	if (SUCCEEDED(hr) && context1_probe != nullptr)
+	{
+		context1_probe->lpVtbl->Release(context1_probe);
+		return true;
+	}
+	return false;
+}
+
+static bool install_hooks(ID3D11DeviceContext1 *context)
+{
+	if (hooks_rollback_incomplete.load(std::memory_order_acquire))
+		return false;
+
+	// Hooks should only be installed once as they will affect all contexts.
+	return hooks_once.Execute(
+	    [context]() -> bool
+	    {
+		    if (hooks_rollback_incomplete.load(std::memory_order_acquire))
+			    return false;
+		    ensure_context_map_lock();
+
+		    // Probe whether the underlying context actually implements
+		    // ID3D11DeviceContext1 so downlevel ID3D11DeviceContext vtables are
+		    // never read past sizeof(ID3D11DeviceContextVtbl).
+		    const bool has_context1 = supports_context1(context);
+		    SnapshotVtable<struct ID3D11DeviceContextVtbl>(orig_vtable, context->lpVtbl, has_context1);
+
+		    // Deduplicate COM target addresses so Win32 MSVC ICF entry points
+		    // folded across vtable slots are never hooked twice.
+		    VtableHookInstaller<CNktHookLib> installer(cHookMgr, 144);
+		    installer.HookSlot(orig_vtable.QueryInterface, context->lpVtbl->QueryInterface, QueryInterface);
+		    installer.HookSlot(orig_vtable.AddRef, context->lpVtbl->AddRef, AddRef);
+		    installer.HookSlot(orig_vtable.Release, context->lpVtbl->Release, Release);
+		    installer.HookSlot(orig_vtable.GetDevice, context->lpVtbl->GetDevice, GetDevice);
+		    installer.HookSlot(orig_vtable.GetPrivateData, context->lpVtbl->GetPrivateData, GetPrivateData);
+		    installer.HookSlot(orig_vtable.SetPrivateData, context->lpVtbl->SetPrivateData, SetPrivateData);
+		    installer.HookSlot(orig_vtable.SetPrivateDataInterface, context->lpVtbl->SetPrivateDataInterface,
+			                   SetPrivateDataInterface);
+		    installer.HookSlot(orig_vtable.VSSetConstantBuffers, context->lpVtbl->VSSetConstantBuffers,
+			                   VSSetConstantBuffers);
+		    installer.HookSlot(orig_vtable.PSSetShaderResources, context->lpVtbl->PSSetShaderResources,
+			                   PSSetShaderResources);
+		    installer.HookSlot(orig_vtable.PSSetShader, context->lpVtbl->PSSetShader, PSSetShader);
+		    installer.HookSlot(orig_vtable.PSSetSamplers, context->lpVtbl->PSSetSamplers, PSSetSamplers);
+		    installer.HookSlot(orig_vtable.VSSetShader, context->lpVtbl->VSSetShader, VSSetShader);
+		    installer.HookSlot(orig_vtable.DrawIndexed, context->lpVtbl->DrawIndexed, DrawIndexed);
+		    installer.HookSlot(orig_vtable.Draw, context->lpVtbl->Draw, Draw);
+		    installer.HookSlot(orig_vtable.Map, context->lpVtbl->Map, Map);
+		    installer.HookSlot(orig_vtable.Unmap, context->lpVtbl->Unmap, Unmap);
+		    installer.HookSlot(orig_vtable.PSSetConstantBuffers, context->lpVtbl->PSSetConstantBuffers,
+			                   PSSetConstantBuffers);
+		    installer.HookSlot(orig_vtable.IASetInputLayout, context->lpVtbl->IASetInputLayout, IASetInputLayout);
+		    installer.HookSlot(orig_vtable.IASetVertexBuffers, context->lpVtbl->IASetVertexBuffers, IASetVertexBuffers);
+		    installer.HookSlot(orig_vtable.IASetIndexBuffer, context->lpVtbl->IASetIndexBuffer, IASetIndexBuffer);
+		    installer.HookSlot(orig_vtable.DrawIndexedInstanced, context->lpVtbl->DrawIndexedInstanced,
+			                   DrawIndexedInstanced);
+		    installer.HookSlot(orig_vtable.DrawInstanced, context->lpVtbl->DrawInstanced, DrawInstanced);
+		    installer.HookSlot(orig_vtable.GSSetConstantBuffers, context->lpVtbl->GSSetConstantBuffers,
+			                   GSSetConstantBuffers);
+		    installer.HookSlot(orig_vtable.GSSetShader, context->lpVtbl->GSSetShader, GSSetShader);
+		    installer.HookSlot(orig_vtable.IASetPrimitiveTopology, context->lpVtbl->IASetPrimitiveTopology,
+			                   IASetPrimitiveTopology);
+		    installer.HookSlot(orig_vtable.VSSetShaderResources, context->lpVtbl->VSSetShaderResources,
+			                   VSSetShaderResources);
+		    installer.HookSlot(orig_vtable.VSSetSamplers, context->lpVtbl->VSSetSamplers, VSSetSamplers);
+		    installer.HookSlot(orig_vtable.Begin, context->lpVtbl->Begin, Begin);
+		    installer.HookSlot(orig_vtable.End, context->lpVtbl->End, End);
+		    installer.HookSlot(orig_vtable.GetData, context->lpVtbl->GetData, GetData);
+		    installer.HookSlot(orig_vtable.SetPredication, context->lpVtbl->SetPredication, SetPredication);
+		    installer.HookSlot(orig_vtable.GSSetShaderResources, context->lpVtbl->GSSetShaderResources,
+			                   GSSetShaderResources);
+		    installer.HookSlot(orig_vtable.GSSetSamplers, context->lpVtbl->GSSetSamplers, GSSetSamplers);
+		    installer.HookSlot(orig_vtable.OMSetRenderTargets, context->lpVtbl->OMSetRenderTargets, OMSetRenderTargets);
+		    installer.HookSlot(orig_vtable.OMSetRenderTargetsAndUnorderedAccessViews,
+			                   context->lpVtbl->OMSetRenderTargetsAndUnorderedAccessViews,
+			                   OMSetRenderTargetsAndUnorderedAccessViews);
+		    installer.HookSlot(orig_vtable.OMSetBlendState, context->lpVtbl->OMSetBlendState, OMSetBlendState);
+		    installer.HookSlot(orig_vtable.OMSetDepthStencilState, context->lpVtbl->OMSetDepthStencilState,
+			                   OMSetDepthStencilState);
+		    installer.HookSlot(orig_vtable.SOSetTargets, context->lpVtbl->SOSetTargets, SOSetTargets);
+		    installer.HookSlot(orig_vtable.DrawAuto, context->lpVtbl->DrawAuto, DrawAuto);
+		    installer.HookSlot(orig_vtable.DrawIndexedInstancedIndirect, context->lpVtbl->DrawIndexedInstancedIndirect,
+			                   DrawIndexedInstancedIndirect);
+		    installer.HookSlot(orig_vtable.DrawInstancedIndirect, context->lpVtbl->DrawInstancedIndirect,
+			                   DrawInstancedIndirect);
+		    installer.HookSlot(orig_vtable.Dispatch, context->lpVtbl->Dispatch, Dispatch);
+		    installer.HookSlot(orig_vtable.DispatchIndirect, context->lpVtbl->DispatchIndirect, DispatchIndirect);
+		    installer.HookSlot(orig_vtable.RSSetState, context->lpVtbl->RSSetState, RSSetState);
+		    installer.HookSlot(orig_vtable.RSSetViewports, context->lpVtbl->RSSetViewports, RSSetViewports);
+		    installer.HookSlot(orig_vtable.RSSetScissorRects, context->lpVtbl->RSSetScissorRects, RSSetScissorRects);
+		    installer.HookSlot(orig_vtable.CopySubresourceRegion, context->lpVtbl->CopySubresourceRegion,
+			                   CopySubresourceRegion);
+		    installer.HookSlot(orig_vtable.CopyResource, context->lpVtbl->CopyResource, CopyResource);
+		    installer.HookSlot(orig_vtable.UpdateSubresource, context->lpVtbl->UpdateSubresource, UpdateSubresource);
+		    installer.HookSlot(orig_vtable.CopyStructureCount, context->lpVtbl->CopyStructureCount, CopyStructureCount);
+		    installer.HookSlot(orig_vtable.ClearRenderTargetView, context->lpVtbl->ClearRenderTargetView,
+			                   ClearRenderTargetView);
+		    installer.HookSlot(orig_vtable.ClearUnorderedAccessViewUint, context->lpVtbl->ClearUnorderedAccessViewUint,
+			                   ClearUnorderedAccessViewUint);
+		    installer.HookSlot(orig_vtable.ClearUnorderedAccessViewFloat,
+			                   context->lpVtbl->ClearUnorderedAccessViewFloat, ClearUnorderedAccessViewFloat);
+		    installer.HookSlot(orig_vtable.ClearDepthStencilView, context->lpVtbl->ClearDepthStencilView,
+			                   ClearDepthStencilView);
+		    installer.HookSlot(orig_vtable.GenerateMips, context->lpVtbl->GenerateMips, GenerateMips);
+		    installer.HookSlot(orig_vtable.SetResourceMinLOD, context->lpVtbl->SetResourceMinLOD, SetResourceMinLOD);
+		    installer.HookSlot(orig_vtable.GetResourceMinLOD, context->lpVtbl->GetResourceMinLOD, GetResourceMinLOD);
+		    installer.HookSlot(orig_vtable.ResolveSubresource, context->lpVtbl->ResolveSubresource, ResolveSubresource);
+		    installer.HookSlot(orig_vtable.ExecuteCommandList, context->lpVtbl->ExecuteCommandList, ExecuteCommandList);
+		    installer.HookSlot(orig_vtable.HSSetShaderResources, context->lpVtbl->HSSetShaderResources,
+			                   HSSetShaderResources);
+		    installer.HookSlot(orig_vtable.HSSetShader, context->lpVtbl->HSSetShader, HSSetShader);
+		    installer.HookSlot(orig_vtable.HSSetSamplers, context->lpVtbl->HSSetSamplers, HSSetSamplers);
+		    installer.HookSlot(orig_vtable.HSSetConstantBuffers, context->lpVtbl->HSSetConstantBuffers,
+			                   HSSetConstantBuffers);
+		    installer.HookSlot(orig_vtable.DSSetShaderResources, context->lpVtbl->DSSetShaderResources,
+			                   DSSetShaderResources);
+		    installer.HookSlot(orig_vtable.DSSetShader, context->lpVtbl->DSSetShader, DSSetShader);
+		    installer.HookSlot(orig_vtable.DSSetSamplers, context->lpVtbl->DSSetSamplers, DSSetSamplers);
+		    installer.HookSlot(orig_vtable.DSSetConstantBuffers, context->lpVtbl->DSSetConstantBuffers,
+			                   DSSetConstantBuffers);
+		    installer.HookSlot(orig_vtable.CSSetShaderResources, context->lpVtbl->CSSetShaderResources,
+			                   CSSetShaderResources);
+		    installer.HookSlot(orig_vtable.CSSetUnorderedAccessViews, context->lpVtbl->CSSetUnorderedAccessViews,
+			                   CSSetUnorderedAccessViews);
+		    installer.HookSlot(orig_vtable.CSSetShader, context->lpVtbl->CSSetShader, CSSetShader);
+		    installer.HookSlot(orig_vtable.CSSetSamplers, context->lpVtbl->CSSetSamplers, CSSetSamplers);
+		    installer.HookSlot(orig_vtable.CSSetConstantBuffers, context->lpVtbl->CSSetConstantBuffers,
+			                   CSSetConstantBuffers);
+		    installer.HookSlot(orig_vtable.VSGetConstantBuffers, context->lpVtbl->VSGetConstantBuffers,
+			                   VSGetConstantBuffers);
+		    installer.HookSlot(orig_vtable.PSGetShaderResources, context->lpVtbl->PSGetShaderResources,
+			                   PSGetShaderResources);
+		    installer.HookSlot(orig_vtable.PSGetShader, context->lpVtbl->PSGetShader, PSGetShader);
+		    installer.HookSlot(orig_vtable.PSGetSamplers, context->lpVtbl->PSGetSamplers, PSGetSamplers);
+		    installer.HookSlot(orig_vtable.VSGetShader, context->lpVtbl->VSGetShader, VSGetShader);
+		    installer.HookSlot(orig_vtable.PSGetConstantBuffers, context->lpVtbl->PSGetConstantBuffers,
+			                   PSGetConstantBuffers);
+		    installer.HookSlot(orig_vtable.IAGetInputLayout, context->lpVtbl->IAGetInputLayout, IAGetInputLayout);
+		    installer.HookSlot(orig_vtable.IAGetVertexBuffers, context->lpVtbl->IAGetVertexBuffers, IAGetVertexBuffers);
+		    installer.HookSlot(orig_vtable.IAGetIndexBuffer, context->lpVtbl->IAGetIndexBuffer, IAGetIndexBuffer);
+		    installer.HookSlot(orig_vtable.GSGetConstantBuffers, context->lpVtbl->GSGetConstantBuffers,
+			                   GSGetConstantBuffers);
+		    installer.HookSlot(orig_vtable.GSGetShader, context->lpVtbl->GSGetShader, GSGetShader);
+		    installer.HookSlot(orig_vtable.IAGetPrimitiveTopology, context->lpVtbl->IAGetPrimitiveTopology,
+			                   IAGetPrimitiveTopology);
+		    installer.HookSlot(orig_vtable.VSGetShaderResources, context->lpVtbl->VSGetShaderResources,
+			                   VSGetShaderResources);
+		    installer.HookSlot(orig_vtable.VSGetSamplers, context->lpVtbl->VSGetSamplers, VSGetSamplers);
+		    installer.HookSlot(orig_vtable.GetPredication, context->lpVtbl->GetPredication, GetPredication);
+		    installer.HookSlot(orig_vtable.GSGetShaderResources, context->lpVtbl->GSGetShaderResources,
+			                   GSGetShaderResources);
+		    installer.HookSlot(orig_vtable.GSGetSamplers, context->lpVtbl->GSGetSamplers, GSGetSamplers);
+		    installer.HookSlot(orig_vtable.OMGetRenderTargets, context->lpVtbl->OMGetRenderTargets, OMGetRenderTargets);
+		    installer.HookSlot(orig_vtable.OMGetRenderTargetsAndUnorderedAccessViews,
+			                   context->lpVtbl->OMGetRenderTargetsAndUnorderedAccessViews,
+			                   OMGetRenderTargetsAndUnorderedAccessViews);
+		    installer.HookSlot(orig_vtable.OMGetBlendState, context->lpVtbl->OMGetBlendState, OMGetBlendState);
+		    installer.HookSlot(orig_vtable.OMGetDepthStencilState, context->lpVtbl->OMGetDepthStencilState,
+			                   OMGetDepthStencilState);
+		    installer.HookSlot(orig_vtable.SOGetTargets, context->lpVtbl->SOGetTargets, SOGetTargets);
+		    installer.HookSlot(orig_vtable.RSGetState, context->lpVtbl->RSGetState, RSGetState);
+		    installer.HookSlot(orig_vtable.RSGetViewports, context->lpVtbl->RSGetViewports, RSGetViewports);
+		    installer.HookSlot(orig_vtable.RSGetScissorRects, context->lpVtbl->RSGetScissorRects, RSGetScissorRects);
+		    installer.HookSlot(orig_vtable.HSGetShaderResources, context->lpVtbl->HSGetShaderResources,
+			                   HSGetShaderResources);
+		    installer.HookSlot(orig_vtable.HSGetShader, context->lpVtbl->HSGetShader, HSGetShader);
+		    installer.HookSlot(orig_vtable.HSGetSamplers, context->lpVtbl->HSGetSamplers, HSGetSamplers);
+		    installer.HookSlot(orig_vtable.HSGetConstantBuffers, context->lpVtbl->HSGetConstantBuffers,
+			                   HSGetConstantBuffers);
+		    installer.HookSlot(orig_vtable.DSGetShaderResources, context->lpVtbl->DSGetShaderResources,
+			                   DSGetShaderResources);
+		    installer.HookSlot(orig_vtable.DSGetShader, context->lpVtbl->DSGetShader, DSGetShader);
+		    installer.HookSlot(orig_vtable.DSGetSamplers, context->lpVtbl->DSGetSamplers, DSGetSamplers);
+		    installer.HookSlot(orig_vtable.DSGetConstantBuffers, context->lpVtbl->DSGetConstantBuffers,
+			                   DSGetConstantBuffers);
+		    installer.HookSlot(orig_vtable.CSGetShaderResources, context->lpVtbl->CSGetShaderResources,
+			                   CSGetShaderResources);
+		    installer.HookSlot(orig_vtable.CSGetUnorderedAccessViews, context->lpVtbl->CSGetUnorderedAccessViews,
+			                   CSGetUnorderedAccessViews);
+		    installer.HookSlot(orig_vtable.CSGetShader, context->lpVtbl->CSGetShader, CSGetShader);
+		    installer.HookSlot(orig_vtable.CSGetSamplers, context->lpVtbl->CSGetSamplers, CSGetSamplers);
+		    installer.HookSlot(orig_vtable.CSGetConstantBuffers, context->lpVtbl->CSGetConstantBuffers,
+			                   CSGetConstantBuffers);
+		    installer.HookSlot(orig_vtable.ClearState, context->lpVtbl->ClearState, ClearState);
+		    installer.HookSlot(orig_vtable.Flush, context->lpVtbl->Flush, Flush);
+		    installer.HookSlot(orig_vtable.GetType, context->lpVtbl->GetType, GetType);
+		    installer.HookSlot(orig_vtable.GetContextFlags, context->lpVtbl->GetContextFlags, GetContextFlags);
+		    installer.HookSlot(orig_vtable.FinishCommandList, context->lpVtbl->FinishCommandList, FinishCommandList);
+
+		    if (has_context1)
+		    {
+			    installer.HookSlot(orig_vtable.CopySubresourceRegion1, context->lpVtbl->CopySubresourceRegion1,
+				                   CopySubresourceRegion1);
+			    installer.HookSlot(orig_vtable.UpdateSubresource1, context->lpVtbl->UpdateSubresource1,
+				                   UpdateSubresource1);
+			    installer.HookSlot(orig_vtable.DiscardResource, context->lpVtbl->DiscardResource, DiscardResource);
+			    installer.HookSlot(orig_vtable.DiscardView, context->lpVtbl->DiscardView, DiscardView);
+			    installer.HookSlot(orig_vtable.VSSetConstantBuffers1, context->lpVtbl->VSSetConstantBuffers1,
+				                   VSSetConstantBuffers1);
+			    installer.HookSlot(orig_vtable.HSSetConstantBuffers1, context->lpVtbl->HSSetConstantBuffers1,
+				                   HSSetConstantBuffers1);
+			    installer.HookSlot(orig_vtable.DSSetConstantBuffers1, context->lpVtbl->DSSetConstantBuffers1,
+				                   DSSetConstantBuffers1);
+			    installer.HookSlot(orig_vtable.GSSetConstantBuffers1, context->lpVtbl->GSSetConstantBuffers1,
+				                   GSSetConstantBuffers1);
+			    installer.HookSlot(orig_vtable.PSSetConstantBuffers1, context->lpVtbl->PSSetConstantBuffers1,
+				                   PSSetConstantBuffers1);
+			    installer.HookSlot(orig_vtable.CSSetConstantBuffers1, context->lpVtbl->CSSetConstantBuffers1,
+				                   CSSetConstantBuffers1);
+			    installer.HookSlot(orig_vtable.VSGetConstantBuffers1, context->lpVtbl->VSGetConstantBuffers1,
+				                   VSGetConstantBuffers1);
+			    installer.HookSlot(orig_vtable.HSGetConstantBuffers1, context->lpVtbl->HSGetConstantBuffers1,
+				                   HSGetConstantBuffers1);
+			    installer.HookSlot(orig_vtable.DSGetConstantBuffers1, context->lpVtbl->DSGetConstantBuffers1,
+				                   DSGetConstantBuffers1);
+			    installer.HookSlot(orig_vtable.GSGetConstantBuffers1, context->lpVtbl->GSGetConstantBuffers1,
+				                   GSGetConstantBuffers1);
+			    installer.HookSlot(orig_vtable.PSGetConstantBuffers1, context->lpVtbl->PSGetConstantBuffers1,
+				                   PSGetConstantBuffers1);
+			    installer.HookSlot(orig_vtable.CSGetConstantBuffers1, context->lpVtbl->CSGetConstantBuffers1,
+				                   CSGetConstantBuffers1);
+			    installer.HookSlot(orig_vtable.SwapDeviceContextState, context->lpVtbl->SwapDeviceContextState,
+				                   SwapDeviceContextState);
+			    installer.HookSlot(orig_vtable.ClearView, context->lpVtbl->ClearView, ClearView);
+			    installer.HookSlot(orig_vtable.DiscardView1, context->lpVtbl->DiscardView1, DiscardView1);
+		    }
+
+		    if (installer.Failed())
+		    {
+			    if (!installer.Rollback())
+			    {
+				    hooks_rollback_incomplete.store(true, std::memory_order_release);
+				    LogInfo("HookedContext::install_hooks: partial rollback left %zu active hook(s); disabling retry\n",
+					        installer.HookedTargetCount());
+			    }
+			    return false;
+		    }
+		    return true;
+	    });
 }
 
 // This provides another ID3D11DeviceContext1 interface for calling the original
@@ -2405,9 +2780,7 @@ static ULONG STDMETHODCALLTYPE TrampolineRelease(ID3D11DeviceContext1 *This)
 	if (!ref)
 	{
 		EnterCriticalSectionPretty(&context_map_lock);
-		auto i = context_map.find(orig_this);
-		if (i != context_map.end() && i->second == hacker_this)
-			context_map.erase(i);
+		erase_hooked_context_entries_locked(hacker_this);
 		LeaveCriticalSection(&context_map_lock);
 		delete trampoline;
 	}
@@ -3743,169 +4116,153 @@ static HRESULT STDMETHODCALLTYPE TrampolineFinishCommandList(ID3D11DeviceContext
 	                                     RestoreDeferredContextState, ppCommandList);
 }
 
-// ID3D11DeviceContext1 extended methods are not detoured by install_hooks(),
-// so trampoline calls can forward directly through orig_this->lpVtbl.
+// ID3D11DeviceContext1 extended methods are detoured by install_hooks() when
+// has_context1 is true, so trampoline calls must forward through orig_vtable.
 static void STDMETHODCALLTYPE TrampolineCopySubresourceRegion1(ID3D11DeviceContext1 *This, ID3D11Resource *pDstResource,
                                                                UINT DstSubresource, UINT DstX, UINT DstY, UINT DstZ,
                                                                ID3D11Resource *pSrcResource, UINT SrcSubresource,
                                                                const D3D11_BOX *pSrcBox, UINT CopyFlags)
 {
-	ID3D11DeviceContext1 *orig_this = ((ID3D11DeviceContext1Trampoline *)This)->orig_this;
 	HookDebug("TrampolineContext::CopySubresourceRegion1()\n");
-	orig_this->lpVtbl->CopySubresourceRegion1(orig_this, pDstResource, DstSubresource, DstX, DstY, DstZ, pSrcResource,
-	                                          SrcSubresource, pSrcBox, CopyFlags);
+	return orig_vtable.CopySubresourceRegion1(((ID3D11DeviceContext1Trampoline *)This)->orig_this, pDstResource,
+	                                          DstSubresource, DstX, DstY, DstZ, pSrcResource, SrcSubresource, pSrcBox,
+	                                          CopyFlags);
 }
 static void STDMETHODCALLTYPE TrampolineUpdateSubresource1(ID3D11DeviceContext1 *This, ID3D11Resource *pDstResource,
                                                            UINT DstSubresource, const D3D11_BOX *pDstBox,
                                                            const void *pSrcData, UINT SrcRowPitch, UINT SrcDepthPitch,
                                                            UINT CopyFlags)
 {
-	ID3D11DeviceContext1 *orig_this = ((ID3D11DeviceContext1Trampoline *)This)->orig_this;
 	HookDebug("TrampolineContext::UpdateSubresource1()\n");
-	orig_this->lpVtbl->UpdateSubresource1(orig_this, pDstResource, DstSubresource, pDstBox, pSrcData, SrcRowPitch,
-	                                      SrcDepthPitch, CopyFlags);
+	return orig_vtable.UpdateSubresource1(((ID3D11DeviceContext1Trampoline *)This)->orig_this, pDstResource,
+	                                      DstSubresource, pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch, CopyFlags);
 }
 static void STDMETHODCALLTYPE TrampolineDiscardResource(ID3D11DeviceContext1 *This, ID3D11Resource *pResource)
 {
-	ID3D11DeviceContext1 *orig_this = ((ID3D11DeviceContext1Trampoline *)This)->orig_this;
 	HookDebug("TrampolineContext::DiscardResource()\n");
-	orig_this->lpVtbl->DiscardResource(orig_this, pResource);
+	return orig_vtable.DiscardResource(((ID3D11DeviceContext1Trampoline *)This)->orig_this, pResource);
 }
 static void STDMETHODCALLTYPE TrampolineDiscardView(ID3D11DeviceContext1 *This, ID3D11View *pResourceView)
 {
-	ID3D11DeviceContext1 *orig_this = ((ID3D11DeviceContext1Trampoline *)This)->orig_this;
 	HookDebug("TrampolineContext::DiscardView()\n");
-	orig_this->lpVtbl->DiscardView(orig_this, pResourceView);
+	return orig_vtable.DiscardView(((ID3D11DeviceContext1Trampoline *)This)->orig_this, pResourceView);
 }
 static void STDMETHODCALLTYPE TrampolineVSSetConstantBuffers1(ID3D11DeviceContext1 *This, UINT StartSlot,
                                                               UINT NumBuffers, ID3D11Buffer *const *ppConstantBuffers,
                                                               const UINT *pFirstConstant, const UINT *pNumConstants)
 {
-	ID3D11DeviceContext1 *orig_this = ((ID3D11DeviceContext1Trampoline *)This)->orig_this;
 	HookDebug("TrampolineContext::VSSetConstantBuffers1()\n");
-	orig_this->lpVtbl->VSSetConstantBuffers1(orig_this, StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant,
-	                                         pNumConstants);
+	return orig_vtable.VSSetConstantBuffers1(((ID3D11DeviceContext1Trampoline *)This)->orig_this, StartSlot, NumBuffers,
+	                                         ppConstantBuffers, pFirstConstant, pNumConstants);
 }
 static void STDMETHODCALLTYPE TrampolineHSSetConstantBuffers1(ID3D11DeviceContext1 *This, UINT StartSlot,
                                                               UINT NumBuffers, ID3D11Buffer *const *ppConstantBuffers,
                                                               const UINT *pFirstConstant, const UINT *pNumConstants)
 {
-	ID3D11DeviceContext1 *orig_this = ((ID3D11DeviceContext1Trampoline *)This)->orig_this;
 	HookDebug("TrampolineContext::HSSetConstantBuffers1()\n");
-	orig_this->lpVtbl->HSSetConstantBuffers1(orig_this, StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant,
-	                                         pNumConstants);
+	return orig_vtable.HSSetConstantBuffers1(((ID3D11DeviceContext1Trampoline *)This)->orig_this, StartSlot, NumBuffers,
+	                                         ppConstantBuffers, pFirstConstant, pNumConstants);
 }
 static void STDMETHODCALLTYPE TrampolineDSSetConstantBuffers1(ID3D11DeviceContext1 *This, UINT StartSlot,
                                                               UINT NumBuffers, ID3D11Buffer *const *ppConstantBuffers,
                                                               const UINT *pFirstConstant, const UINT *pNumConstants)
 {
-	ID3D11DeviceContext1 *orig_this = ((ID3D11DeviceContext1Trampoline *)This)->orig_this;
 	HookDebug("TrampolineContext::DSSetConstantBuffers1()\n");
-	orig_this->lpVtbl->DSSetConstantBuffers1(orig_this, StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant,
-	                                         pNumConstants);
+	return orig_vtable.DSSetConstantBuffers1(((ID3D11DeviceContext1Trampoline *)This)->orig_this, StartSlot, NumBuffers,
+	                                         ppConstantBuffers, pFirstConstant, pNumConstants);
 }
 static void STDMETHODCALLTYPE TrampolineGSSetConstantBuffers1(ID3D11DeviceContext1 *This, UINT StartSlot,
                                                               UINT NumBuffers, ID3D11Buffer *const *ppConstantBuffers,
                                                               const UINT *pFirstConstant, const UINT *pNumConstants)
 {
-	ID3D11DeviceContext1 *orig_this = ((ID3D11DeviceContext1Trampoline *)This)->orig_this;
 	HookDebug("TrampolineContext::GSSetConstantBuffers1()\n");
-	orig_this->lpVtbl->GSSetConstantBuffers1(orig_this, StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant,
-	                                         pNumConstants);
+	return orig_vtable.GSSetConstantBuffers1(((ID3D11DeviceContext1Trampoline *)This)->orig_this, StartSlot, NumBuffers,
+	                                         ppConstantBuffers, pFirstConstant, pNumConstants);
 }
 static void STDMETHODCALLTYPE TrampolinePSSetConstantBuffers1(ID3D11DeviceContext1 *This, UINT StartSlot,
                                                               UINT NumBuffers, ID3D11Buffer *const *ppConstantBuffers,
                                                               const UINT *pFirstConstant, const UINT *pNumConstants)
 {
-	ID3D11DeviceContext1 *orig_this = ((ID3D11DeviceContext1Trampoline *)This)->orig_this;
 	HookDebug("TrampolineContext::PSSetConstantBuffers1()\n");
-	orig_this->lpVtbl->PSSetConstantBuffers1(orig_this, StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant,
-	                                         pNumConstants);
+	return orig_vtable.PSSetConstantBuffers1(((ID3D11DeviceContext1Trampoline *)This)->orig_this, StartSlot, NumBuffers,
+	                                         ppConstantBuffers, pFirstConstant, pNumConstants);
 }
 static void STDMETHODCALLTYPE TrampolineCSSetConstantBuffers1(ID3D11DeviceContext1 *This, UINT StartSlot,
                                                               UINT NumBuffers, ID3D11Buffer *const *ppConstantBuffers,
                                                               const UINT *pFirstConstant, const UINT *pNumConstants)
 {
-	ID3D11DeviceContext1 *orig_this = ((ID3D11DeviceContext1Trampoline *)This)->orig_this;
 	HookDebug("TrampolineContext::CSSetConstantBuffers1()\n");
-	orig_this->lpVtbl->CSSetConstantBuffers1(orig_this, StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant,
-	                                         pNumConstants);
+	return orig_vtable.CSSetConstantBuffers1(((ID3D11DeviceContext1Trampoline *)This)->orig_this, StartSlot, NumBuffers,
+	                                         ppConstantBuffers, pFirstConstant, pNumConstants);
 }
 static void STDMETHODCALLTYPE TrampolineVSGetConstantBuffers1(ID3D11DeviceContext1 *This, UINT StartSlot,
                                                               UINT NumBuffers, ID3D11Buffer **ppConstantBuffers,
                                                               UINT *pFirstConstant, UINT *pNumConstants)
 {
-	ID3D11DeviceContext1 *orig_this = ((ID3D11DeviceContext1Trampoline *)This)->orig_this;
 	HookDebug("TrampolineContext::VSGetConstantBuffers1()\n");
-	orig_this->lpVtbl->VSGetConstantBuffers1(orig_this, StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant,
-	                                         pNumConstants);
+	return orig_vtable.VSGetConstantBuffers1(((ID3D11DeviceContext1Trampoline *)This)->orig_this, StartSlot, NumBuffers,
+	                                         ppConstantBuffers, pFirstConstant, pNumConstants);
 }
 static void STDMETHODCALLTYPE TrampolineHSGetConstantBuffers1(ID3D11DeviceContext1 *This, UINT StartSlot,
                                                               UINT NumBuffers, ID3D11Buffer **ppConstantBuffers,
                                                               UINT *pFirstConstant, UINT *pNumConstants)
 {
-	ID3D11DeviceContext1 *orig_this = ((ID3D11DeviceContext1Trampoline *)This)->orig_this;
 	HookDebug("TrampolineContext::HSGetConstantBuffers1()\n");
-	orig_this->lpVtbl->HSGetConstantBuffers1(orig_this, StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant,
-	                                         pNumConstants);
+	return orig_vtable.HSGetConstantBuffers1(((ID3D11DeviceContext1Trampoline *)This)->orig_this, StartSlot, NumBuffers,
+	                                         ppConstantBuffers, pFirstConstant, pNumConstants);
 }
 static void STDMETHODCALLTYPE TrampolineDSGetConstantBuffers1(ID3D11DeviceContext1 *This, UINT StartSlot,
                                                               UINT NumBuffers, ID3D11Buffer **ppConstantBuffers,
                                                               UINT *pFirstConstant, UINT *pNumConstants)
 {
-	ID3D11DeviceContext1 *orig_this = ((ID3D11DeviceContext1Trampoline *)This)->orig_this;
 	HookDebug("TrampolineContext::DSGetConstantBuffers1()\n");
-	orig_this->lpVtbl->DSGetConstantBuffers1(orig_this, StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant,
-	                                         pNumConstants);
+	return orig_vtable.DSGetConstantBuffers1(((ID3D11DeviceContext1Trampoline *)This)->orig_this, StartSlot, NumBuffers,
+	                                         ppConstantBuffers, pFirstConstant, pNumConstants);
 }
 static void STDMETHODCALLTYPE TrampolineGSGetConstantBuffers1(ID3D11DeviceContext1 *This, UINT StartSlot,
                                                               UINT NumBuffers, ID3D11Buffer **ppConstantBuffers,
                                                               UINT *pFirstConstant, UINT *pNumConstants)
 {
-	ID3D11DeviceContext1 *orig_this = ((ID3D11DeviceContext1Trampoline *)This)->orig_this;
 	HookDebug("TrampolineContext::GSGetConstantBuffers1()\n");
-	orig_this->lpVtbl->GSGetConstantBuffers1(orig_this, StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant,
-	                                         pNumConstants);
+	return orig_vtable.GSGetConstantBuffers1(((ID3D11DeviceContext1Trampoline *)This)->orig_this, StartSlot, NumBuffers,
+	                                         ppConstantBuffers, pFirstConstant, pNumConstants);
 }
 static void STDMETHODCALLTYPE TrampolinePSGetConstantBuffers1(ID3D11DeviceContext1 *This, UINT StartSlot,
                                                               UINT NumBuffers, ID3D11Buffer **ppConstantBuffers,
                                                               UINT *pFirstConstant, UINT *pNumConstants)
 {
-	ID3D11DeviceContext1 *orig_this = ((ID3D11DeviceContext1Trampoline *)This)->orig_this;
 	HookDebug("TrampolineContext::PSGetConstantBuffers1()\n");
-	orig_this->lpVtbl->PSGetConstantBuffers1(orig_this, StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant,
-	                                         pNumConstants);
+	return orig_vtable.PSGetConstantBuffers1(((ID3D11DeviceContext1Trampoline *)This)->orig_this, StartSlot, NumBuffers,
+	                                         ppConstantBuffers, pFirstConstant, pNumConstants);
 }
 static void STDMETHODCALLTYPE TrampolineCSGetConstantBuffers1(ID3D11DeviceContext1 *This, UINT StartSlot,
                                                               UINT NumBuffers, ID3D11Buffer **ppConstantBuffers,
                                                               UINT *pFirstConstant, UINT *pNumConstants)
 {
-	ID3D11DeviceContext1 *orig_this = ((ID3D11DeviceContext1Trampoline *)This)->orig_this;
 	HookDebug("TrampolineContext::CSGetConstantBuffers1()\n");
-	orig_this->lpVtbl->CSGetConstantBuffers1(orig_this, StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant,
-	                                         pNumConstants);
+	return orig_vtable.CSGetConstantBuffers1(((ID3D11DeviceContext1Trampoline *)This)->orig_this, StartSlot, NumBuffers,
+	                                         ppConstantBuffers, pFirstConstant, pNumConstants);
 }
 static void STDMETHODCALLTYPE TrampolineSwapDeviceContextState(ID3D11DeviceContext1 *This,
                                                                ID3DDeviceContextState *pState,
                                                                ID3DDeviceContextState **ppPreviousState)
 {
-	ID3D11DeviceContext1 *orig_this = ((ID3D11DeviceContext1Trampoline *)This)->orig_this;
 	HookDebug("TrampolineContext::SwapDeviceContextState()\n");
-	orig_this->lpVtbl->SwapDeviceContextState(orig_this, pState, ppPreviousState);
+	return orig_vtable.SwapDeviceContextState(((ID3D11DeviceContext1Trampoline *)This)->orig_this, pState,
+	                                          ppPreviousState);
 }
 static void STDMETHODCALLTYPE TrampolineClearView(ID3D11DeviceContext1 *This, ID3D11View *pView, const FLOAT Color[4],
                                                   const D3D11_RECT *pRect, UINT NumRects)
 {
-	ID3D11DeviceContext1 *orig_this = ((ID3D11DeviceContext1Trampoline *)This)->orig_this;
 	HookDebug("TrampolineContext::ClearView()\n");
-	orig_this->lpVtbl->ClearView(orig_this, pView, Color, pRect, NumRects);
+	return orig_vtable.ClearView(((ID3D11DeviceContext1Trampoline *)This)->orig_this, pView, Color, pRect, NumRects);
 }
 static void STDMETHODCALLTYPE TrampolineDiscardView1(ID3D11DeviceContext1 *This, ID3D11View *pResourceView,
                                                      const D3D11_RECT *pRects, UINT NumRects)
 {
-	ID3D11DeviceContext1 *orig_this = ((ID3D11DeviceContext1Trampoline *)This)->orig_this;
 	HookDebug("TrampolineContext::DiscardView1()\n");
-	orig_this->lpVtbl->DiscardView1(orig_this, pResourceView, pRects, NumRects);
+	return orig_vtable.DiscardView1(((ID3D11DeviceContext1Trampoline *)This)->orig_this, pResourceView, pRects,
+	                                NumRects);
 }
 
 static CONST_VTBL struct ID3D11DeviceContext1Vtbl trampoline_vtable = {
@@ -4047,12 +4404,14 @@ static CONST_VTBL struct ID3D11DeviceContext1Vtbl trampoline_vtable = {
 
 ID3D11DeviceContext1 *hook_context(ID3D11DeviceContext1 *orig_context, ID3D11DeviceContext1 *hacker_context)
 {
+	if (!install_hooks(orig_context))
+		return nullptr;
+
 	auto *trampoline_context = new ID3D11DeviceContext1Trampoline();
 	trampoline_context->lpVtbl = &trampoline_vtable;
 	trampoline_context->orig_this = orig_context;
 	trampoline_context->hacker_this = hacker_context;
 
-	install_hooks(orig_context);
 	EnterCriticalSectionPretty(&context_map_lock);
 	context_map[orig_context] = hacker_context;
 	LeaveCriticalSection(&context_map_lock);

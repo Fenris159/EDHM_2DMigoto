@@ -19,7 +19,6 @@
 #include "CommandList.h"
 #include "profiling.h"
 #include "lock.h"
-#include "TypedUavLoadGuard.h"
 
 extern HINSTANCE migoto_handle;
 
@@ -400,14 +399,12 @@ struct Globals
 	bool bIntendedTargetExe;
 	std::atomic<bool> gReloadConfigPending;
 	bool gConfigInitialized;
-	bool gWipeUserConfig;
 	bool gLogInput;
 	bool gShowWarnings;
 	bool gShowReloadMessage;
 	bool dump_all_profiles;
 	unsigned gSystemTickCount;
 	float gTime;
-	float gSettingsSaveTime;
 	// 64-bit so elapsed-time arithmetic does not wrap after ~49.7 days:
 	ULONGLONG ticks_at_launch;
 	std::wstring additionalForegroundWindowTitle;
@@ -417,10 +414,6 @@ struct Globals
 	wchar_t SHADER_CACHE_PATH[MAX_PATH];
 	wchar_t CHAIN_DLL_PATH[MAX_PATH];
 	int load_library_redirect;
-
-	std::wstring user_config;
-	std::atomic<int> user_config_dirty;
-	bool clear_unknown_settings = true;
 
 	EnableHooks enable_hooks;
 
@@ -507,7 +500,6 @@ struct Globals
 	bool cursor_upscaling_bypass;
 	bool check_foreground_window;
 	int gDllInitializationDelay;
-	int gSettingsAutoSaveInterval;
 	int gConfigInitializationDelay;
 	// Wine/Proton: -1 auto, 0 off, 1 force on (see WineCompat.h).
 	int wine_compat;
@@ -573,9 +565,7 @@ struct Globals
 	    mSelectedPixelShader_VertexBuffer; // std::set so that index buffers used with a shader will be sorted in log when marked
 	ID3D11PixelShader *mPinkingShader; // Special pixels shader to mark a selection with hot pink.
 
-	ShaderMap mShaders; // All shaders ever registered with CreateXXXShader
-	// Borrowed shader handles, protected by mCriticalSection and cleared on reuse.
-	std::unordered_map<ID3D11DeviceChild *, TypedUavLoadShader> mTypedUavLoadShaders;
+	ShaderMap mShaders;               // All shaders ever registered with CreateXXXShader
 	ShaderReloadMap mReloadedShaders; // Shaders that were reloaded live from ShaderFixes
 	ShaderReplacementMap
 	    mOriginalShaders; // When MarkingMode=Original, switch to original. Also used for show_original and shader reversion
@@ -710,9 +700,8 @@ struct Globals
 
 	      load_library_redirect(2), enable_hooks(EnableHooks::INVALID), enable_check_interface(false),
 	      enable_create_device(0), enable_platform_update(true), gInitialized(false), bIntendedTargetExe(false),
-	      gReloadConfigPending(false), gConfigInitialized(false), gWipeUserConfig(false), user_config_dirty(0),
-	      gLogInput(false), gShowWarnings(true), gShowReloadMessage(true), gDllInitializationDelay(0),
-	      gSettingsAutoSaveInterval(0), gConfigInitializationDelay(0),
+	      gReloadConfigPending(false), gConfigInitialized(false), gLogInput(false), gShowWarnings(true),
+	      gShowReloadMessage(true), gDllInitializationDelay(0), gConfigInitializationDelay(0),
 	      // Classic 3Dmigoto / EDHM: load [Include] files on first parse.
 	      // XXMI defaulted this to true for launcher boot; that leaves EDHM's
 	      // EDHM-ini/* TextureOverrides and Constants unloaded until a delayed reload.
@@ -788,7 +777,15 @@ struct TLS
 
 	bool com_initialized;
 
-	TLS() : hooking_quirk_protection(false), suppress_d3d11_redirect_once(false), com_initialized(false) {}
+	// Active outer-proxy swap-chain pointer for Present/Present1 nesting and
+	// forwarding suppression on this thread.
+	void *outer_present_chain;
+
+	TLS()
+	    : hooking_quirk_protection(false), suppress_d3d11_redirect_once(false), com_initialized(false),
+	      outer_present_chain(nullptr)
+	{
+	}
 };
 
 extern DWORD tls_idx;

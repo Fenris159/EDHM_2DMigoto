@@ -103,13 +103,13 @@ static void cto_warn_post_commands(CommandList *command_list)
 void Profiling::update_cto_warning(bool warn)
 {
 	Profiling::cto_warning.clear();
+	warned_cto_command_lists.clear();
 
 	if (!warn)
 		return;
 
 	Profiling::cto_warning =
 	    L"\nThe following commands prevented optimising out all implicit post checktextureoverrides:\n";
-	warned_cto_command_lists.clear();
 
 	for (auto &tolkv : G->mTextureOverrideMap)
 	{
@@ -120,6 +120,7 @@ void Profiling::update_cto_warning(bool warn)
 		cto_warn_post_commands(&tof->texture_override->post_command_list);
 
 	LogInfoNoNL("%S", Profiling::cto_warning.c_str());
+	warned_cto_command_lists.clear();
 }
 
 static void update_txt_cto_warning()
@@ -464,6 +465,7 @@ void Profiling::update_txt()
 void Profiling::clear()
 {
 	clear_command_list_profiling();
+	warned_cto_command_lists.clear();
 	present_overhead.clear();
 	overlay_overhead.clear();
 	draw_overhead.clear();

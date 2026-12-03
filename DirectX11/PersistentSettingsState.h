@@ -7,6 +7,7 @@
 // Keep temporarily unavailable settings across reloads without applying them to
 // variables that are absent or no longer persistent. Compare complete values,
 // rather than counts or a lossy hash, when deciding whether the grace expired.
+// Composed inside PersistentSettingsStore as its unknown-settings grace tracker.
 class PersistentSettingsState
 {
   public:
@@ -38,7 +39,7 @@ class PersistentSettingsState
 			auto old = previous.begin();
 			for (const auto &entry : values)
 			{
-				if (entry.first != old->first || memcmp(&entry.second, &old->second, sizeof(float)) != 0)
+				if (entry.first != old->first || std::memcmp(&entry.second, &old->second, sizeof(float)) != 0)
 				{
 					unchanged = false;
 					break;
@@ -61,9 +62,19 @@ class PersistentSettingsState
 		loading = false;
 	}
 
-	const Values &UnknownValues() const
+	const Values &UnknownValues() const noexcept
 	{
 		return values;
+	}
+
+	const std::wstring &Path() const noexcept
+	{
+		return file;
+	}
+
+	bool IsLoading() const noexcept
+	{
+		return loading;
 	}
 
   private:

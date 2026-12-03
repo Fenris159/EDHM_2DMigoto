@@ -2,48 +2,22 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <wrl/client.h>
-#include "ClockBoundary.h"
+#include "ProductHarness.h"
 
 #include <cstdio>
 #include <cstring>
-#include <cwchar>
 #include <stdexcept>
 
 namespace
 {
 using Microsoft::WRL::ComPtr;
-
-void require(bool condition, const char *message)
-{
-	if (!condition)
-		throw std::runtime_error(message);
-}
+using namespace product_harness;
 
 void check_reloaded_constants(ID3D11Device *device, ID3D11DeviceContext *context)
 {
-	ComPtr<ID3D11ShaderResourceView> view;
-	context->PSGetShaderResources(120, 1, &view);
-	require(view != nullptr, "reloaded IniParams are not bound");
-	ComPtr<ID3D11Resource> resource;
-	view->GetResource(&resource);
-	ComPtr<ID3D11Texture1D> texture;
-	require(SUCCEEDED(resource.As(&texture)), "IniParams are not a texture");
-	D3D11_TEXTURE1D_DESC description = {};
-	texture->GetDesc(&description);
-	require(description.Width == 302, "reload did not apply the new IniParams extent");
-	description.Usage = D3D11_USAGE_STAGING;
-	description.BindFlags = 0;
-	description.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-	description.MiscFlags = 0;
-	ComPtr<ID3D11Texture1D> staging;
-	require(SUCCEEDED(device->CreateTexture1D(&description, nullptr, &staging)), "IniParams staging failed");
-	context->CopyResource(staging.Get(), texture.Get());
-	D3D11_MAPPED_SUBRESOURCE mapped = {};
-	require(SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "IniParams readback failed");
-	float value = 0;
-	std::memcpy(&value, mapped.pData, sizeof(value));
-	context->Unmap(staging.Get(), 0);
-	require(value == 7.0f, "reload did not apply the new constant value");
+	const auto ini = ReadIniParams(device, context);
+	require(ini.desc.Width == 302, "reload did not apply the new IniParams extent");
+	require(ini.values[0] == 7.0f, "reload did not apply the new constant value");
 }
 
 void check_image(ID3D11Device *device, ID3D11DeviceContext *context, ID3D11Texture2D *back_buffer, bool show,
@@ -92,30 +66,11 @@ void run(const char *mode, bool hardware)
 	const bool show = std::strcmp(mode, "default") == 0;
 	const bool warnings = std::strcmp(mode, "warnings") == 0;
 	require(show || warnings || std::strcmp(mode, "quiet") == 0, "unknown notification case");
-	wchar_t path[MAX_PATH] = {};
-	require(GetSystemDirectoryW(path, MAX_PATH) != 0 && wcscat_s(path, L"\\dxgi.dll") == 0,
-	        "system DXGI path unavailable");
-	require(LoadLibraryW(path) != nullptr, "system DXGI unavailable");
-	require(GetModuleFileNameW(nullptr, path, MAX_PATH) != 0, "executable path unavailable");
-	wchar_t *leaf = wcsrchr(path, L'\\');
-	require(leaf != nullptr, "executable directory unavailable");
-	*(leaf + 1) = L'\0';
-	require(wcscat_s(path, L"d3d11.dll") == 0, "product path overflow");
-	HMODULE module = LoadLibraryW(path);
-	require(module != nullptr, "product DLL did not load");
-	FARPROC address = GetProcAddress(module, "D3D11CreateDeviceAndSwapChain");
-	PFN_D3D11_CREATE_DEVICE_AND_SWAP_CHAIN create = nullptr;
-	static_assert(sizeof(create) == sizeof(address));
-	std::memcpy(&create, &address, sizeof(create));
-	require(create != nullptr, "creation export missing");
-	WNDCLASSW window_class = {};
-	window_class.lpfnWndProc = DefWindowProcW;
-	window_class.hInstance = GetModuleHandleW(nullptr);
-	window_class.lpszClassName = L"EdhmReloadNoticeFixture";
-	require(RegisterClassW(&window_class) != 0, "window registration failed");
-	HWND window = CreateWindowW(window_class.lpszClassName, L"EDHM notification check", WS_OVERLAPPEDWINDOW, 0, 0, 640,
-	                            160, nullptr, nullptr, window_class.hInstance, nullptr);
-	require(window != nullptr, "hidden test window unavailable");
+	LoadSystemModule(L"dxgi.dll", "system DXGI unavailable");
+	HMODULE module = LoadExecutableModule(L"d3d11.dll", "product DLL did not load");
+	auto create = exported<PFN_D3D11_CREATE_DEVICE_AND_SWAP_CHAIN>(module, "D3D11CreateDeviceAndSwapChain",
+	                                                               "creation export missing");
+	HiddenWindow window(L"EdhmReloadNoticeFixture", L"EDHM notification check", 640, 160);
 	DXGI_SWAP_CHAIN_DESC description = {};
 	description.BufferDesc.Width = 640;
 	description.BufferDesc.Height = 160;
@@ -140,11 +95,10 @@ void run(const char *mode, bool hardware)
 	const float black[] = {0, 0, 0, 1};
 	context->ClearRenderTargetView(target.Get(), black);
 	require(CopyFileW(L"reload.ini", L"d3dx.ini", FALSE) != FALSE, "reload input copy failed");
-	ClockBoundary clock(module);
+	FrozenClock clock(module);
 	require(SUCCEEDED(swap_chain->Present(0, 0)), "notification Present failed");
 	check_reloaded_constants(device.Get(), context.Get());
 	check_image(device.Get(), context.Get(), back_buffer.Get(), show, warnings);
-	DestroyWindow(window);
 }
 } // namespace
 
@@ -152,7 +106,8 @@ int main(int argc, char **argv)
 {
 	try
 	{
-		require(argc == 2 || (argc == 3 && std::strcmp(argv[2], "hardware") == 0), "expected mode [hardware]");
+		product_harness::require(argc == 2 || (argc == 3 && std::strcmp(argv[2], "hardware") == 0),
+		                         "expected mode [hardware]");
 		run(argv[1], argc == 3);
 		std::printf("PASS reload notification %s\n", argv[1]);
 		return 0;

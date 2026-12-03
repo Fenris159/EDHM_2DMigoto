@@ -7,17 +7,22 @@
 #include "ImportBoundary.h"
 #include "../DirectX11/input.h"
 #include "../DirectX11/profiling.h"
+#include "../DirectX11/FeatureLevelPolicy.h"
+#include "../DirectX11/SwapChainFrameCoordinator.h"
 #include "../DirectX11/TypedUavLoadGuard.h"
 
 #include <atomic>
 #include <chrono>
 #include <clocale>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 #include <d3d11sdklayers.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -104,28 +109,36 @@ struct D3DFixture
 	Microsoft::WRL::ComPtr<ID3D11Device1> device;
 	Microsoft::WRL::ComPtr<ID3D11DeviceContext1> context;
 	Microsoft::WRL::ComPtr<ID3D11InfoQueue> messages;
+	Microsoft::WRL::ComPtr<D3DDeviceBoundary> boundary;
 	std::unique_ptr<HackerContext> hacker_context;
 	CommandListState state;
 
-	explicit D3DFixture(bool validation = true)
+	explicit D3DFixture(bool validation = true, std::optional<D3D_FEATURE_LEVEL> required_level = std::nullopt)
 	{
 		require(module != nullptr, "could not load system D3D11");
 		auto address = GetProcAddress(module, "D3D11CreateDevice");
 		decltype(&D3D11CreateDevice) create = nullptr;
 		static_assert(sizeof(create) == sizeof(address), "unexpected function pointer size");
-		memcpy(&create, &address, sizeof(create));
+		std::memcpy(&create, &address, sizeof(create));
 		require(create != nullptr, "system D3D11CreateDevice is unavailable");
+		const D3D_FEATURE_LEVEL requested = required_level.value_or(static_cast<D3D_FEATURE_LEVEL>(0));
+		const D3D_FEATURE_LEVEL *levels = required_level ? &requested : nullptr;
+		const UINT level_count = required_level ? 1u : 0u;
+		D3D_FEATURE_LEVEL actual_level = static_cast<D3D_FEATURE_LEVEL>(0);
 		Microsoft::WRL::ComPtr<ID3D11Device> base_device;
 		Microsoft::WRL::ComPtr<ID3D11DeviceContext> base_context;
 		HRESULT result = create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, validation ? D3D11_CREATE_DEVICE_DEBUG : 0,
-		                        nullptr, 0, D3D11_SDK_VERSION, &base_device, nullptr, &base_context);
+		                        levels, level_count, D3D11_SDK_VERSION, &base_device,
+		                        required_level ? &actual_level : nullptr, &base_context);
 		if (result == DXGI_ERROR_SDK_COMPONENT_MISSING)
 		{
 			std::cout << "LIMITATION D3D debug layer is unavailable\n";
-			result = create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &base_device,
-			                nullptr, &base_context);
+			result = create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels, level_count, D3D11_SDK_VERSION,
+			                &base_device, required_level ? &actual_level : nullptr, &base_context);
 		}
 		require(SUCCEEDED(result), "could not create WARP device");
+		if (required_level)
+			require(actual_level == *required_level, "WARP device did not negotiate the requested feature level");
 		require(SUCCEEDED(base_device.As(&device)), "D3D11.1 device unavailable");
 		require(SUCCEEDED(base_context.As(&context)), "D3D11.1 context unavailable");
 		state.mOrigDevice1 = device.Get();
@@ -133,6 +146,53 @@ struct D3DFixture
 		hacker_context = std::make_unique<HackerContext>(device.Get(), context.Get());
 		state.mHackerContext = hacker_context.get();
 		device.As(&messages);
+	}
+
+	D3DFixture(const D3DFixture &) = delete;
+	D3DFixture &operator=(const D3DFixture &) = delete;
+	D3DFixture(D3DFixture &&) = delete;
+	D3DFixture &operator=(D3DFixture &&) = delete;
+
+	D3DDeviceBoundary *attach_boundary(bool rebind_hacker_context = false)
+	{
+		boundary.Attach(new D3DDeviceBoundary(device.Get()));
+		state.mOrigDevice1 = boundary.Get();
+		if (rebind_hacker_context)
+		{
+			hacker_context = std::make_unique<HackerContext>(boundary.Get(), context.Get());
+			state.mHackerContext = hacker_context.get();
+		}
+		return boundary.Get();
+	}
+
+	template <typename Texel> std::vector<Texel> read_texture2d(ID3D11Texture2D *texture) const
+	{
+		D3D11_TEXTURE2D_DESC desc{};
+		texture->GetDesc(&desc);
+		desc.Usage = D3D11_USAGE_STAGING;
+		desc.BindFlags = 0;
+		desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+		desc.MiscFlags = 0;
+		Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+		require(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &staging)), "staging texture creation failed");
+		context->CopyResource(staging.Get(), texture);
+		std::vector<Texel> texels(static_cast<size_t>(desc.Width) * desc.Height);
+		const size_t row_bytes = static_cast<size_t>(desc.Width) * sizeof(Texel);
+		D3D11_MAPPED_SUBRESOURCE mapped{};
+		require(SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "texture readback failed");
+		const bool valid = mapped.pData != nullptr && mapped.RowPitch >= row_bytes;
+		if (valid)
+		{
+			for (UINT row = 0; row < desc.Height; ++row)
+			{
+				const auto *source =
+				    static_cast<const unsigned char *>(mapped.pData) + static_cast<size_t>(row) * mapped.RowPitch;
+				std::memcpy(texels.data() + static_cast<size_t>(row) * desc.Width, source, row_bytes);
+			}
+		}
+		context->Unmap(staging.Get(), 0);
+		require(valid, "texture readback returned invalid pitch or data");
+		return texels;
 	}
 
 	void require_no_errors()
@@ -157,6 +217,7 @@ struct D3DFixture
 		if (context)
 			context->ClearState();
 		hacker_context.reset();
+		boundary.Reset();
 		messages.Reset();
 		context.Reset();
 		device.Reset();
@@ -388,26 +449,30 @@ void classifies_typed_uav_formats_and_old_runtimes()
 {
 	TypedUavFixture fixture;
 	for (const auto format : {DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_SINT})
-		require(fixture.device->SupportsTypedUavLoadFormat(format), "baseline typed load format was blocked");
+		require(fixture.device->GetTypedUavGuard().SupportsFormat(format), "baseline typed load format was blocked");
 	D3D11_UNORDERED_ACCESS_VIEW_DESC desc{};
 	desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
 	desc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
-	require(!fixture.device->SupportsTypedUavLoadFormat(desc), "unsupported typed texture was allowed");
+	require(!fixture.device->GetTypedUavGuard().SupportsFormat(desc), "unsupported typed texture was allowed");
 	desc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
 	desc.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
-	require(fixture.device->SupportsTypedUavLoadFormat(desc), "raw UAV was blocked");
+	require(fixture.device->GetTypedUavGuard().SupportsFormat(desc), "raw UAV was blocked");
 	desc.Buffer.Flags = 0;
 	desc.Format = DXGI_FORMAT_UNKNOWN;
-	require(fixture.device->SupportsTypedUavLoadFormat(desc), "structured UAV was blocked");
+	require(fixture.device->GetTypedUavGuard().SupportsFormat(desc), "structured UAV was blocked");
 	desc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
-	require(fixture.device->SupportsTypedUavLoadFormat(desc), "unknown inherited format was blocked");
-	require(fixture.device->SupportsTypedUavLoadFormat(DXGI_FORMAT_R8G8B8A8_UNORM), "supported RGBA8 was blocked");
+	require(fixture.device->GetTypedUavGuard().SupportsFormat(desc), "unknown inherited format was blocked");
+	require(fixture.device->GetTypedUavGuard().SupportsFormat(DXGI_FORMAT_R8G8B8A8_UNORM),
+	        "supported RGBA8 was blocked");
 	TypedUavFixture rgba8(false, DXGI_FORMAT_R8G8B8A8_UNORM);
-	require(!rgba8.device->SupportsTypedUavLoadFormat(DXGI_FORMAT_R8G8B8A8_UNORM), "unsupported RGBA8 was allowed");
-	require(rgba8.device->SupportsTypedUavLoadFormat(DXGI_FORMAT_R32G32B32A32_FLOAT), "supported float4 was blocked");
+	require(!rgba8.device->GetTypedUavGuard().SupportsFormat(DXGI_FORMAT_R8G8B8A8_UNORM),
+	        "unsupported RGBA8 was allowed");
+	require(rgba8.device->GetTypedUavGuard().SupportsFormat(DXGI_FORMAT_R32G32B32A32_FLOAT),
+	        "supported float4 was blocked");
 	TypedUavFixture old_runtime(false, DXGI_FORMAT_UNKNOWN, true);
-	require(old_runtime.device->SupportsTypedUavLoadFormat(DXGI_FORMAT_R32_FLOAT), "old runtime lost R32 support");
-	require(!old_runtime.device->SupportsTypedUavLoadFormat(DXGI_FORMAT_R32G32B32A32_FLOAT),
+	require(old_runtime.device->GetTypedUavGuard().SupportsFormat(DXGI_FORMAT_R32_FLOAT),
+	        "old runtime lost R32 support");
+	require(!old_runtime.device->GetTypedUavGuard().SupportsFormat(DXGI_FORMAT_R32G32B32A32_FLOAT),
 	        "failed format query allowed an unsupported additional format");
 }
 
@@ -512,9 +577,9 @@ void arms_late_and_checks_effective_shaders()
 {
 	TypedUavFixture fixture(true);
 	const auto unsafe = fixture.compute(typed_uav_compute);
-	require(!fixture.device->ShouldCheckTypedUavGuard(), "capable device armed before an unsupported UAV existed");
+	require(!fixture.device->GetTypedUavGuard().IsActive(), "capable device armed before an unsupported UAV existed");
 	const auto target = fixture.texture(DXGI_FORMAT_R32G32B32A32_FLOAT);
-	require(fixture.device->ShouldCheckTypedUavGuard(), "late unsupported UAV failed to arm the guard");
+	require(fixture.device->GetTypedUavGuard().IsActive(), "late unsupported UAV failed to arm the guard");
 	const auto safe = fixture.compute(typed_uav_store);
 	ID3D11UnorderedAccessView *view = target.Get();
 	fixture.context->CSSetUnorderedAccessViews(0, 1, &view, nullptr);
@@ -531,7 +596,7 @@ void arms_late_and_checks_effective_shaders()
 	TypedUavFixture compliant(true, DXGI_FORMAT_UNKNOWN);
 	const auto supported_shader = compliant.compute(typed_uav_compute);
 	const auto supported_target = compliant.texture(DXGI_FORMAT_R32G32B32A32_FLOAT);
-	require(!compliant.device->ShouldCheckTypedUavGuard(), "compliant device armed the guard");
+	require(!compliant.device->GetTypedUavGuard().IsActive(), "compliant device armed the guard");
 	view = supported_target.Get();
 	compliant.context->CSSetUnorderedAccessViews(0, 1, &view, nullptr);
 	compliant.context->CSSetShader(supported_shader.Get(), nullptr, 0);
@@ -587,7 +652,7 @@ void guards_command_list_resources_and_custom_shaders()
 	custom.cs_bytecode = compile_typed_uav_shader(typed_uav_compute, "cs_5_0").Detach();
 	custom.cs_override = true;
 	custom.substantiate(fixture.boundary, fixture.device);
-	require(!fixture.device->ShouldCheckTypedUavGuard(), "custom shader armed a capable device");
+	require(!fixture.device->GetTypedUavGuard().IsActive(), "custom shader armed a capable device");
 	fixture.d3d.context->CSSetShader(custom.cs, nullptr, 0);
 	D3D11_TEXTURE2D_DESC desc{};
 	desc.Width = desc.Height = desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
@@ -607,7 +672,7 @@ void guards_command_list_resources_and_custom_shaders()
 	Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> view;
 	fixture.d3d.context->CSGetUnorderedAccessViews(0, 1, &view);
 	require(view != nullptr, "command list did not create/bind its UAV");
-	require(fixture.device->ShouldCheckTypedUavGuard(), "internal UAV creation failed to arm the guard");
+	require(fixture.device->GetTypedUavGuard().IsActive(), "internal UAV creation failed to arm the guard");
 	const float initial[] = {2, 2, 2, 2};
 	fixture.d3d.context->ClearUnorderedAccessViewFloat(view.Get(), initial);
 	CommandList commands;
@@ -1007,9 +1072,7 @@ void resource_release_survives_registry_destruction()
 void recreates_structured_data_as_a_constant_buffer()
 {
 	D3DFixture fixture;
-	Microsoft::WRL::ComPtr<D3DDeviceBoundary> boundary;
-	boundary.Attach(new D3DDeviceBoundary(fixture.device.Get()));
-	fixture.state.mOrigDevice1 = boundary.Get();
+	auto *boundary = fixture.attach_boundary();
 	const float data[] = {2.0f, 4.0f, 6.0f, 8.0f};
 	D3D11_BUFFER_DESC desc{};
 	desc.ByteWidth = sizeof(data);
@@ -1054,12 +1117,8 @@ void recreates_structured_data_as_a_constant_buffer()
 void preserves_store_values_when_readback_allocation_fails()
 {
 	D3DFixture fixture;
-	Microsoft::WRL::ComPtr<D3DDeviceBoundary> boundary;
-	boundary.Attach(new D3DDeviceBoundary(fixture.device.Get()));
+	auto *boundary = fixture.attach_boundary(true);
 	boundary->fail_staging = true;
-	HackerContext context(boundary.Get(), fixture.context.Get());
-	fixture.state.mOrigDevice1 = boundary.Get();
-	fixture.state.mHackerContext = &context;
 	const float values[] = {7, 8, 9, 10};
 	D3D11_BUFFER_DESC desc{};
 	desc.ByteWidth = sizeof(values);
@@ -1071,7 +1130,7 @@ void preserves_store_values_when_readback_allocation_fails()
 	require(SUCCEEDED(fixture.device->CreateBuffer(&desc, &initial, &buffer)), "readback source creation failed");
 	CustomResource source;
 	source.resource = buffer.Detach();
-	source.device = boundary.Get();
+	source.device = boundary;
 	source.is_null = false;
 	CommandListVariable value(L"$result", 42.0f, VariableFlags::NONE);
 	StoreCommand command;
@@ -1089,13 +1148,15 @@ void preserves_store_values_when_readback_allocation_fails()
 
 struct ConfigFixture
 {
+	ConfigFixture() = default;
+	ConfigFixture(const ConfigFixture &) = delete;
+	ConfigFixture &operator=(const ConfigFixture &) = delete;
+	ConfigFixture(ConfigFixture &&) = delete;
+	ConfigFixture &operator=(ConfigFixture &&) = delete;
+
 	~ConfigFixture()
 	{
-		ClearDeferredBindFlags();
-		customResourcePools.clear();
-		customResources.clear();
-		persistent_variables.clear();
-		command_list_globals.clear();
+		ResetLoadedConfiguration();
 	}
 };
 
@@ -1231,6 +1292,14 @@ void metadata_queries_do_not_extend_pool_lifetime()
 	require(target.ParseTarget(L"poolstatic[0]", true, &config_namespace, nullptr), "static pool target was rejected");
 	require(target.BindFlags(&fixture.state) == D3D11_BIND_VERTEX_BUFFER,
 	        "metadata query replaced a statically resolved element with its template");
+	auto &persist_src = make_pool(L"poolpersistsrc", 1.0f);
+	auto &persist_dst = make_pool(L"poolpersistdst", 2.0f);
+	persist_src.variable_template->flags = VariableFlags::PERSIST;
+	persist_dst.variable_template->flags = VariableFlags::PERSIST;
+	const size_t registered_before = GetPersistentSettingsStore().RegisteredVariableCount();
+	persist_dst.CopyMetadataFrom(persist_src);
+	require(GetPersistentSettingsStore().RegisteredVariableCount() == registered_before,
+	        "CopyMetadataFrom registered an internal pool variable_template for persistence");
 	fixture.require_no_errors();
 }
 
@@ -1679,33 +1748,46 @@ void copies_cb_regions_beyond_the_bound_window()
 
 void preserves_pending_save()
 {
+	auto &store = GetPersistentSettingsStore();
 	const std::filesystem::path root = std::filesystem::current_path() / L".quality" / L"settings-test";
 	std::filesystem::remove_all(root);
 	std::filesystem::create_directories(root);
+	struct ScopeCleanup
+	{
+		PersistentSettingsStore &store;
+		const std::filesystem::path &root;
+		~ScopeCleanup()
+		{
+			store.ClearVariables();
+			std::error_code ignored;
+			std::filesystem::remove_all(root, ignored);
+		}
+	} cleanup{store, root};
 	const auto blocker = root / L"not-a-directory";
 	std::ofstream(blocker) << "block";
 	CommandListVariable variable(L"$test", 7.5f, VariableFlags::PERSIST);
-	persistent_variables.push_back(&variable);
-	G->user_config = (blocker / L"settings.ini").wstring();
-	G->user_config_dirty = 3;
+	store.RegisterVariable(&variable);
+	store.SetUserConfigPath((blocker / L"settings.ini").wstring());
+	store.MarkValueChanged();
+	store.MarkRewriteRequired();
 	G->gTime = 12.0f;
 	G->gDefaultLocale = "C";
 	setlocale(LC_CTYPE, "C");
 	SavePersistentSettings();
-	const int dirty_after_failure = G->user_config_dirty;
+	const auto dirty_after_failure = store.DirtyFlags();
 	const std::string locale_after_failure = setlocale(LC_CTYPE, nullptr);
-	G->user_config = (root / L"settings.ini").wstring();
+	store.SetUserConfigPath((root / L"settings.ini").wstring());
 	SavePersistentSettings();
 	std::ifstream saved(root / L"settings.ini");
 	const std::string contents((std::istreambuf_iterator<char>(saved)), std::istreambuf_iterator<char>());
 	saved.close();
-	persistent_variables.clear();
-	std::filesystem::remove_all(root);
-	require(dirty_after_failure == 3, "failed save discarded pending settings");
+	const auto expected_both =
+	    PersistentSettingsDirtyFlags::ValueChanged | PersistentSettingsDirtyFlags::RewriteRequired;
+	require(dirty_after_failure == expected_both, "failed save discarded pending settings");
 	require(locale_after_failure == "C", "failed save changed the caller's locale");
 	require(contents.find("$test = 7.5\n") != std::string::npos, "retry did not save the pending value");
-	require(G->user_config_dirty == 0, "successful save left settings dirty");
-	require(G->gSettingsSaveTime == 12.0f, "save scheduling changed");
+	require(!store.NeedsSave(), "successful save left settings dirty");
+	require(store.LastSaveTimeSeconds() == 12.0f, "save scheduling changed");
 }
 
 std::string file_contents(const std::filesystem::path &path)
@@ -1716,9 +1798,21 @@ std::string file_contents(const std::filesystem::path &path)
 
 void failed_replacement_preserves_complete_file()
 {
+	auto &store = GetPersistentSettingsStore();
 	const auto root = std::filesystem::current_path() / L".quality" / L"atomic-settings-test";
 	std::filesystem::remove_all(root);
 	std::filesystem::create_directories(root);
+	struct ScopeCleanup
+	{
+		PersistentSettingsStore &store;
+		const std::filesystem::path &root;
+		~ScopeCleanup()
+		{
+			store.ClearVariables();
+			std::error_code ignored;
+			std::filesystem::remove_all(root, ignored);
+		}
+	} cleanup{store, root};
 	const auto path = root / L"settings.ini";
 	std::ofstream(path, std::ios::binary) << "previous complete settings\n";
 	struct FileLock
@@ -1734,47 +1828,60 @@ void failed_replacement_preserves_complete_file()
 	                          FILE_ATTRIBUTE_NORMAL, nullptr);
 	require(lock.handle != INVALID_HANDLE_VALUE, "could not prevent destination replacement");
 	CommandListVariable variable(L"$atomic", 1.25f, VariableFlags::PERSIST);
-	persistent_variables.push_back(&variable);
-	G->user_config = path.wstring();
-	G->user_config_dirty = 3;
+	store.RegisterVariable(&variable);
+	store.SetUserConfigPath(path.wstring());
+	store.MarkValueChanged();
+	store.MarkRewriteRequired();
 	setlocale(LC_CTYPE, "C");
 	const bool failed_wipe = WipeUserConfig();
 	const bool failed_save = SavePersistentSettings();
 	const auto old_contents = file_contents(path);
-	const int dirty_after_failure = G->user_config_dirty;
+	const auto dirty_after_failure = store.DirtyFlags();
 	const std::string locale_after_failure = setlocale(LC_CTYPE, nullptr);
 	CloseHandle(lock.handle);
 	lock.handle = INVALID_HANDLE_VALUE;
 	const bool retry = SavePersistentSettings();
 	const auto saved = file_contents(path);
-	persistent_variables.clear();
-	std::filesystem::remove_all(root);
+	const auto expected_both =
+	    PersistentSettingsDirtyFlags::ValueChanged | PersistentSettingsDirtyFlags::RewriteRequired;
 	require(!failed_save, "replacement unexpectedly succeeded while deletion was denied");
 	require(!failed_wipe, "wipe unexpectedly succeeded while deletion was denied");
 	require(old_contents == "previous complete settings\n", "failed replacement damaged the last complete file");
-	require(dirty_after_failure == 3, "failed replacement discarded pending settings");
+	require(dirty_after_failure == expected_both, "failed replacement discarded pending settings");
 	require(locale_after_failure == "C", "failed replacement changed the caller locale");
 	require(retry && saved.find("$atomic = 1.25") != std::string::npos, "replacement retry did not save the value");
 }
 
 struct SettingsConfigFixture
 {
+	std::filesystem::path directory;
 	std::filesystem::path config;
 	std::filesystem::path user;
 	std::vector<std::filesystem::path> includes;
+	std::optional<ScopedConfigDirectory> config_directory;
+	FILE *old_log = LogFile;
 
 	SettingsConfigFixture()
 	{
-		wchar_t executable[MAX_PATH];
-		require(GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable)) != 0,
-		        "could not locate test executable");
-		const auto directory = std::filesystem::path(executable).parent_path();
+		static std::atomic<unsigned long long> sequence{0};
+		const auto unique = std::to_wstring(GetCurrentProcessId()) + L"-" +
+		                    std::to_wstring(sequence.fetch_add(1, std::memory_order_relaxed));
+		directory = std::filesystem::temp_directory_path() / (L"edhm-rt-" + unique);
+		std::error_code error;
+		std::filesystem::remove_all(directory, error);
+		error.clear();
+		require(std::filesystem::create_directories(directory, error) && !error,
+		        "could not create isolated configuration directory");
 		config = directory / L"d3dx.ini";
 		user = directory / L"runtime-user.ini";
-		require(!std::filesystem::exists(config) && !std::filesystem::exists(user),
-		        "configuration checks require an isolated test directory");
+		config_directory.emplace(directory.c_str());
 		write_config(true);
 	}
+
+	SettingsConfigFixture(const SettingsConfigFixture &) = delete;
+	SettingsConfigFixture &operator=(const SettingsConfigFixture &) = delete;
+	SettingsConfigFixture(SettingsConfigFixture &&) = delete;
+	SettingsConfigFixture &operator=(SettingsConfigFixture &&) = delete;
 
 	void write_config(bool clear_unknown)
 	{
@@ -1785,13 +1892,21 @@ struct SettingsConfigFixture
 		                         "global persist $known = 1\nglobal $temporary = 5\n";
 	}
 
+	void load() const
+	{
+		LoadConfigFromDirectory(directory.c_str());
+	}
+
 	~SettingsConfigFixture()
 	{
+		config_directory.reset();
+		if (!old_log && LogFile)
+		{
+			fclose(LogFile);
+			LogFile = nullptr;
+		}
 		std::error_code error;
-		std::filesystem::remove(config, error);
-		std::filesystem::remove(user, error);
-		for (const auto &path : includes)
-			std::filesystem::remove(path, error);
+		std::filesystem::remove_all(directory, error);
 	}
 };
 
@@ -1808,15 +1923,16 @@ void deferred_initialization_preserves_unloaded_settings()
 	                               "[System]\nskip_early_includes_load=1\n"
 	                               "[Include]\nuser_config=runtime-user.ini\ninclude=runtime-deferred.ini\n"
 	                               "[Constants]\nglobal persist $boot = 0\npost $boot = 1\n";
-	G->user_config.clear();
+	auto &store = GetPersistentSettingsStore();
+	store.SetUserConfigPath(L"");
 	G->gConfigInitialized = false;
 	LoadConfigFile();
 	for (const auto &command : G->constants_command_list.commands)
 		command->run(&fixture.state);
-	G->user_config_dirty &= ~1;
+	store.AcknowledgeInitialConstantsLoad();
 	for (const auto &command : G->post_constants_command_list.commands)
 		command->run(&fixture.state);
-	require(G->user_config_dirty != 0, "post-Constants did not leave a pending startup change");
+	require(store.NeedsSave(), "post-Constants did not leave a pending startup change");
 	require(SavePersistentSettings(), "unresolved settings destination blocked deferred initialization");
 	G->gConfigInitialized = true;
 	LoadConfigFile();
@@ -1827,46 +1943,42 @@ void deferred_initialization_preserves_unloaded_settings()
 	        "startup save overwrote a persistent value whose include had not loaded yet");
 }
 
-VariableAssignment *assignment_during_replace = nullptr;
-CommandListState *state_during_replace = nullptr;
-decltype(&MoveFileExW) real_move_file = nullptr;
-
-BOOL WINAPI replace_with_pending_assignment(LPCWSTR existing, LPCWSTR replacement, DWORD flags)
-{
-	assignment_during_replace->run(state_during_replace);
-	return real_move_file(existing, replacement, flags);
-}
-
 void saves_acknowledge_only_the_captured_settings()
 {
 	D3DFixture fixture;
 	ConfigFixture resources;
 	SettingsConfigFixture files;
+	auto &store = GetPersistentSettingsStore();
 	CommandListVariable variable(L"$test", 7.0f, VariableFlags::PERSIST);
-	persistent_variables.push_back(&variable);
-	G->user_config = files.user.wstring();
-	G->user_config_dirty = 1;
+	store.RegisterVariable(&variable);
+	store.SetUserConfigPath(files.user.wstring());
+	store.MarkValueChanged();
 	VariableAssignment assignment;
 	assignment.var = &variable;
 	const std::wstring value = L"11";
 	require(assignment.expression.parse(&value, nullptr, nullptr), "save boundary assignment rejected");
-	assignment_during_replace = &assignment;
-	state_during_replace = &fixture.state;
-	auto address = GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "MoveFileExW");
-	static_assert(sizeof(address) == sizeof(real_move_file));
-	memcpy(&real_move_file, &address, sizeof(address));
-	require(real_move_file != nullptr, "filesystem replacement boundary unavailable");
+	struct ReplaceContext
 	{
-		ImportBoundary boundary(GetModuleHandleW(nullptr), "MoveFileExW", &replace_with_pending_assignment);
+		VariableAssignment *assignment;
+		CommandListState *state;
+	} replace_context{&assignment, &fixture.state};
+	PersistentSettingsFileOps ops{};
+	ops.context = &replace_context;
+	ops.replace_file = [](const wchar_t *temporary, const wchar_t *destination, void *ctx) -> bool
+	{
+		auto *rc = static_cast<ReplaceContext *>(ctx);
+		rc->assignment->run(rc->state);
+		return MoveFileExW(temporary, destination, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+	};
+	{
+		const PersistentSettingsStore::ScopedFileOps scoped_ops(store, ops);
 		require(SavePersistentSettings(), "first save failed");
 	}
 	require(file_contents(files.user).find("$test = 7\r\n") != std::string::npos, "save did not write its snapshot");
-	require(variable.fval == 11.0f && G->user_config_dirty != 0, "completed save erased a newer pending change");
+	require(variable.fval == 11.0f && store.NeedsSave(), "completed save erased a newer pending change");
 	require(SavePersistentSettings(), "save of the newer change failed");
-	require(file_contents(files.user).find("$test = 11\r\n") != std::string::npos && G->user_config_dirty == 0,
+	require(file_contents(files.user).find("$test = 11\r\n") != std::string::npos && !store.NeedsSave(),
 	        "next save did not commit the newer pending value");
-	assignment_during_replace = nullptr;
-	state_during_replace = nullptr;
 }
 
 void reload_defers_until_deferred_command_batches_finish()
@@ -1899,7 +2011,7 @@ void reload_defers_until_deferred_command_batches_finish()
 			require(assignment.expression.parse(&value, nullptr, nullptr), "deferred assignment rejected");
 			assignment.run(&state);
 			command_list_globals.at(L"$temporary").SetValue(9.0f);
-			G->gWipeUserConfig = wipe;
+			GetPersistentSettingsStore().SetWipeRequested(wipe);
 			std::thread reload(
 			    [&]()
 			    {
@@ -1932,36 +2044,6 @@ void reload_defers_until_deferred_command_batches_finish()
 	}
 }
 
-HANDLE save_ready = nullptr;
-HANDLE finish_save = nullptr;
-std::atomic<DWORD> saving_thread{0};
-std::atomic<PSRWLOCK> save_file_lock{nullptr};
-decltype(&AcquireSRWLockExclusive) real_acquire_srw = nullptr;
-
-void WINAPI acquire_after_releasing_file_operation(PSRWLOCK lock)
-{
-	if (GetCurrentThreadId() == saving_thread.load())
-	{
-		PSRWLOCK empty = nullptr;
-		save_file_lock.compare_exchange_strong(empty, lock);
-	}
-	else if (lock == save_file_lock.load())
-		SetEvent(finish_save);
-	real_acquire_srw(lock);
-}
-
-BOOL WINAPI hold_first_file_replacement(LPCWSTR existing, LPCWSTR replacement, DWORD flags)
-{
-	if (GetCurrentThreadId() == saving_thread.load())
-	{
-		SetEvent(save_ready);
-		if (!save_file_lock.load())
-			return FALSE;
-		WaitForSingleObject(finish_save, INFINITE);
-	}
-	return real_move_file(existing, replacement, flags);
-}
-
 void reload_waits_for_an_inflight_autosave()
 {
 	D3DFixture fixture;
@@ -1975,42 +2057,67 @@ void reload_waits_for_an_inflight_autosave()
 	HackerDevice device(fixture.device.Get(), fixture.context.Get());
 	device.SetHackerContext(fixture.hacker_context.get());
 	fixture.hacker_context->SetHackerDevice(&device, false);
-	struct CloseEvents
+	struct SyncState
 	{
-		CloseEvents() = default;
-		CloseEvents(const CloseEvents &) = delete;
-		CloseEvents &operator=(const CloseEvents &) = delete;
-		CloseEvents(CloseEvents &&) = delete;
-		CloseEvents &operator=(CloseEvents &&) = delete;
-		~CloseEvents()
+		HANDLE save_ready = nullptr;
+		HANDLE finish_save = nullptr;
+		std::atomic<DWORD> saving_thread{0};
+		std::atomic<const void *> save_lock{nullptr};
+		std::atomic<bool> reload_contended_on_save_lock{false};
+
+		SyncState() = default;
+		SyncState(const SyncState &) = delete;
+		SyncState &operator=(const SyncState &) = delete;
+		SyncState(SyncState &&) = delete;
+		SyncState &operator=(SyncState &&) = delete;
+		~SyncState()
 		{
 			if (save_ready)
 				CloseHandle(save_ready);
 			if (finish_save)
 				CloseHandle(finish_save);
-			save_ready = finish_save = nullptr;
-			save_file_lock = nullptr;
-			saving_thread = 0;
 		}
-	} close_events;
-	save_ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-	finish_save = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-	require(save_ready && finish_save, "save boundary events unavailable");
-	auto address = GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "MoveFileExW");
-	memcpy(&real_move_file, &address, sizeof(address));
-	address = GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "AcquireSRWLockExclusive");
-	static_assert(sizeof(address) == sizeof(real_acquire_srw));
-	memcpy(&real_acquire_srw, &address, sizeof(address));
-	require(real_move_file && real_acquire_srw, "save boundary imports unavailable");
-	ImportBoundary file_boundary(GetModuleHandleW(nullptr), "MoveFileExW", &hold_first_file_replacement);
-	ImportBoundary lock_boundary(GetModuleHandleW(nullptr), "AcquireSRWLockExclusive",
-	                             &acquire_after_releasing_file_operation);
+	} sync;
+	sync.save_ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	sync.finish_save = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	require(sync.save_ready && sync.finish_save, "save boundary events unavailable");
+	PersistentSettingsFileOps ops{};
+	ops.context = &sync;
+	ops.before_lock = [](const void *lock, bool contended, void *ctx) noexcept
+	{
+		auto *s = static_cast<SyncState *>(ctx);
+		const DWORD saving = s->saving_thread.load(std::memory_order_acquire);
+		if (saving != 0 && GetCurrentThreadId() == saving)
+		{
+			if (!contended)
+				s->save_lock.store(lock, std::memory_order_release);
+			return;
+		}
+		if (saving != 0 && lock != nullptr && lock == s->save_lock.load(std::memory_order_acquire))
+		{
+			if (contended)
+				s->reload_contended_on_save_lock.store(true, std::memory_order_release);
+			SetEvent(s->finish_save);
+		}
+	};
+	ops.replace_file = [](const wchar_t *temporary, const wchar_t *destination, void *ctx) -> bool
+	{
+		auto *s = static_cast<SyncState *>(ctx);
+		if (GetCurrentThreadId() == s->saving_thread.load(std::memory_order_acquire))
+		{
+			SetEvent(s->save_ready);
+			WaitForSingleObject(s->finish_save, INFINITE);
+		}
+		return MoveFileExW(temporary, destination, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+	};
+	auto &store = GetPersistentSettingsStore();
+	const PersistentSettingsStore::ScopedFileOps scoped_ops(store, ops);
 	bool saved = false;
 	std::exception_ptr save_error;
 	std::thread worker(
 	    [&]()
 	    {
-		    saving_thread = GetCurrentThreadId();
+		    sync.saving_thread.store(GetCurrentThreadId(), std::memory_order_release);
 		    try
 		    {
 			    saved = SavePersistentSettings();
@@ -2018,29 +2125,30 @@ void reload_waits_for_an_inflight_autosave()
 		    catch (...)
 		    {
 			    save_error = std::current_exception();
-			    SetEvent(save_ready);
+			    SetEvent(sync.save_ready);
 		    }
-		    SetEvent(save_ready);
+		    SetEvent(sync.save_ready);
 	    });
-	WaitForSingleObject(save_ready, INFINITE);
+	WaitForSingleObject(sync.save_ready, INFINITE);
 	try
 	{
 		ReloadConfig(&device);
 	}
 	catch (...)
 	{
-		SetEvent(finish_save);
+		SetEvent(sync.finish_save);
 		worker.join();
 		throw;
 	}
 	// A bypassed preflight reaches here while the old file is still in place;
-	// a correct preflight releases the filesystem boundary when it waits on
-	// the in-flight operation's real OS lock. No sleeps or clock thresholds.
-	SetEvent(finish_save);
+	// a correct preflight releases the file-replacement seam when it waits on
+	// the store's save lock. No sleeps or clock thresholds.
+	SetEvent(sync.finish_save);
 	worker.join();
 	if (save_error)
 		std::rethrow_exception(save_error);
-	require(saved && save_file_lock.load(), "in-flight save/lock boundary failed");
+	require(saved && sync.reload_contended_on_save_lock.load(std::memory_order_acquire),
+	        "reload did not contend on the active autosave SRWLOCK");
 	require(command_list_globals.at(L"$known").fval == 7.0f, "reload read the file before the autosave committed");
 	require(file_contents(files.user).find("$known = 7") != std::string::npos,
 	        "autosave did not preserve its snapshot");
@@ -2247,10 +2355,11 @@ void preserves_only_eligible_settings_across_reload()
 		for (const auto &command : G->constants_command_list.commands)
 			command->run(&fixture.state);
 	};
+	auto &store = GetPersistentSettingsStore();
 	load();
 	require(command_list_globals.at(L"$known").fval == 7.0f, "known persistent value was not restored");
 	require(command_list_globals.at(L"$temporary").fval == 5.0f, "old value was restored after persist was removed");
-	G->user_config_dirty |= 1;
+	store.MarkValueChanged();
 	require(SavePersistentSettings(), "first settings save failed");
 	auto saved = file_contents(files.user);
 	require(saved.find("$unknown = 9") != std::string::npos, "first load did not preserve unknown settings");
@@ -2261,17 +2370,17 @@ void preserves_only_eligible_settings_across_reload()
 	require(SavePersistentSettings(), "save after returning variable failed");
 	files.write_config(true);
 	load();
-	G->user_config_dirty |= 1;
+	store.MarkValueChanged();
 	require(SavePersistentSettings(), "save after removing variable failed");
 	std::ofstream(files.user) << "[Constants]\n$known = 7\n$replacement = 9\n";
 	load();
-	G->user_config_dirty |= 1;
+	store.MarkValueChanged();
 	require(SavePersistentSettings(), "renamed-unknown save failed");
 	require(file_contents(files.user).find("$replacement = 9") != std::string::npos,
 	        "changed unknown name with the same count lost its grace period");
 	std::ofstream(files.user) << "[Constants]\n$known = 7\n$replacement = 10\n";
 	load();
-	G->user_config_dirty |= 1;
+	store.MarkValueChanged();
 	require(SavePersistentSettings(), "changed-unknown save failed");
 	require(file_contents(files.user).find("$replacement = 10") != std::string::npos,
 	        "changed unknown value with the same count lost its grace period");
@@ -2283,13 +2392,13 @@ void preserves_only_eligible_settings_across_reload()
 	std::ofstream(files.user) << "[Constants]\n$known = 7\n$unknown = 11\n";
 	load();
 	load();
-	G->user_config_dirty |= 1;
+	store.MarkValueChanged();
 	require(SavePersistentSettings(), "retained-unknown save failed");
 	require(file_contents(files.user).find("$unknown = 11") != std::string::npos,
 	        "cleanup-disabled policy lost unknown settings");
 	require(WipeUserConfig(), "explicit wipe failed");
 	require(!std::filesystem::exists(files.user), "wipe left the user configuration file");
-	G->user_config_dirty |= 1;
+	store.MarkValueChanged();
 	require(SavePersistentSettings(), "save after wipe failed");
 	require(file_contents(files.user).find("$unknown") == std::string::npos, "wipe left cached unknown settings");
 	fixture.require_no_errors();
@@ -2765,9 +2874,7 @@ void reuses_matching_views_with_owned_lifetimes()
 {
 	D3DFixture fixture;
 	ProfilingFixture profiling;
-	Microsoft::WRL::ComPtr<D3DDeviceBoundary> boundary;
-	boundary.Attach(new D3DDeviceBoundary(fixture.device.Get()));
-	fixture.state.mOrigDevice1 = boundary.Get();
+	auto *boundary = fixture.attach_boundary();
 	for (auto kind : {ResourceCopyTargetType::SHADER_RESOURCE, ResourceCopyTargetType::RENDER_TARGET,
 	                  ResourceCopyTargetType::DEPTH_STENCIL_TARGET, ResourceCopyTargetType::UNORDERED_ACCESS_VIEW})
 	{
@@ -2878,9 +2985,7 @@ void incompatible_views_use_correct_factory_descriptors()
 	D3DFixture fixture;
 	BufferViewFixture input(fixture);
 	CustomResource source;
-	Microsoft::WRL::ComPtr<D3DDeviceBoundary> boundary;
-	boundary.Attach(new D3DDeviceBoundary(fixture.device.Get()));
-	fixture.state.mOrigDevice1 = boundary.Get();
+	auto *boundary = fixture.attach_boundary();
 	for (int example = 0; example < 4; ++example)
 	{
 		ResourceCopyOperation operation;
@@ -3023,9 +3128,7 @@ void failed_view_creation_preserves_bindings_and_selected_metrics()
 {
 	D3DFixture fixture;
 	ProfilingFixture profiling;
-	Microsoft::WRL::ComPtr<D3DDeviceBoundary> boundary;
-	boundary.Attach(new D3DDeviceBoundary(fixture.device.Get()));
-	fixture.state.mOrigDevice1 = boundary.Get();
+	auto *boundary = fixture.attach_boundary();
 	for (auto kind : {ResourceCopyTargetType::SHADER_RESOURCE, ResourceCopyTargetType::RENDER_TARGET,
 	                  ResourceCopyTargetType::DEPTH_STENCIL_TARGET, ResourceCopyTargetType::UNORDERED_ACCESS_VIEW})
 	{
@@ -3151,19 +3254,8 @@ void clears_saved_shader_resource_contents()
 		        "saved clear target rejected");
 		clear.fval[0] = 9.0f;
 		clear.run(&fixture.state);
-		desc.Usage = D3D11_USAGE_STAGING;
-		desc.BindFlags = 0;
-		desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-		Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
-		require(SUCCEEDED(fixture.device->CreateTexture2D(&desc, nullptr, &staging)), "clear staging texture failed");
-		fixture.context->CopyResource(staging.Get(), texture.Get());
-		D3D11_MAPPED_SUBRESOURCE mapped{};
-		require(SUCCEEDED(fixture.context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "clear readback failed");
-		const auto *row0 = static_cast<const float *>(mapped.pData);
-		const auto *row1 = reinterpret_cast<const float *>(static_cast<const char *>(mapped.pData) + mapped.RowPitch);
-		const bool correct = row0[0] == 9.0f && row0[1] == 9.0f && row1[0] == 9.0f && row1[1] == 9.0f;
-		fixture.context->Unmap(staging.Get(), 0);
-		require(correct, "saved SRV prevented clearing the underlying writable resource");
+		require(fixture.read_texture2d<float>(texture.Get()) == std::vector<float>{9.0f, 9.0f, 9.0f, 9.0f},
+		        "saved SRV prevented clearing the underlying writable resource");
 	}
 	fixture.require_no_errors();
 }
@@ -3196,20 +3288,9 @@ void integer_clears_override_saved_render_target_views()
 	clear.uval[0] = 0x3f800000;
 	clear.fval[0] = 1.0f;
 	clear.run(&fixture.state);
-	desc.Usage = D3D11_USAGE_STAGING;
-	desc.BindFlags = 0;
-	desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-	Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
-	require(SUCCEEDED(fixture.device->CreateTexture2D(&desc, nullptr, &staging)), "integer clear staging failed");
-	fixture.context->CopyResource(staging.Get(), texture.Get());
-	D3D11_MAPPED_SUBRESOURCE mapped{};
-	require(SUCCEEDED(fixture.context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)),
-	        "integer clear readback failed");
-	const auto *row0 = static_cast<const UINT *>(mapped.pData);
-	const auto *row1 = reinterpret_cast<const UINT *>(static_cast<const char *>(mapped.pData) + mapped.RowPitch);
-	const bool exact = row0[0] == 0x3f800000 && row0[1] == 0x3f800000 && row1[0] == 0x3f800000 && row1[1] == 0x3f800000;
-	fixture.context->Unmap(staging.Get(), 0);
-	require(exact, "saved RTV converted an explicit integer clear instead of using the UAV");
+	require(fixture.read_texture2d<UINT>(texture.Get()) ==
+	            std::vector<UINT>{0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000},
+	        "saved RTV converted an explicit integer clear instead of using the UAV");
 	fixture.require_no_errors();
 }
 
@@ -3239,20 +3320,9 @@ void hexadecimal_stencil_clear_keeps_its_explicit_view_kind()
 	RunLinkedCommandList clear(&explicitCommandListSections.at(L"commandliststencil").command_list);
 	clear.run(&fixture.state);
 	fixture.context->OMSetRenderTargets(0, nullptr, nullptr);
-	desc.Usage = D3D11_USAGE_STAGING;
-	desc.BindFlags = 0;
-	desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-	Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
-	require(SUCCEEDED(fixture.device->CreateTexture2D(&desc, nullptr, &staging)), "stencil staging texture failed");
-	fixture.context->CopyResource(staging.Get(), texture.Get());
-	D3D11_MAPPED_SUBRESOURCE mapped{};
-	require(SUCCEEDED(fixture.context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "stencil readback failed");
-	const auto *row0 = static_cast<const UINT *>(mapped.pData);
-	const auto *row1 = reinterpret_cast<const UINT *>(static_cast<const char *>(mapped.pData) + mapped.RowPitch);
-	const bool cleared =
-	    row0[0] == 0xff000000 && row0[1] == 0xff000000 && row1[0] == 0xff000000 && row1[1] == 0xff000000;
-	fixture.context->Unmap(staging.Get(), 0);
-	require(cleared, "hexadecimal stencil clear was treated as an integer UAV request or changed depth");
+	require(fixture.read_texture2d<UINT>(texture.Get()) ==
+	            std::vector<UINT>{0xff000000, 0xff000000, 0xff000000, 0xff000000},
+	        "hexadecimal stencil clear was treated as an integer UAV request or changed depth");
 	fixture.require_no_errors();
 }
 
@@ -3456,11 +3526,7 @@ void metadata_lazy_indexes_match_assignment()
 void metadata_resource_identities_survive_acceptance()
 {
 	MetadataFixture fixture;
-	Microsoft::WRL::ComPtr<D3DDeviceBoundary> boundary;
-	boundary.Attach(new D3DDeviceBoundary(fixture.d3d.device.Get()));
-	HackerContext context(boundary.Get(), fixture.d3d.context.Get());
-	fixture.d3d.state.mOrigDevice1 = boundary.Get();
-	fixture.d3d.state.mHackerContext = &context;
+	auto *boundary = fixture.d3d.attach_boundary(true);
 	auto &keys = make_pool(L"poolkeys", 0.0f);
 	keys.index_type = PoolIndexType::FIFO;
 	keys.Initialize(2);
@@ -3606,11 +3672,7 @@ void verify_shared_alias(bool expire_on_dynamic_read, bool reverse_operands = fa
 {
 	MetadataFixture fixture;
 	G->frame_no = 10;
-	Microsoft::WRL::ComPtr<D3DDeviceBoundary> boundary;
-	boundary.Attach(new D3DDeviceBoundary(fixture.d3d.device.Get()));
-	HackerContext context(boundary.Get(), fixture.d3d.context.Get());
-	fixture.d3d.state.mOrigDevice1 = boundary.Get();
-	fixture.d3d.state.mHackerContext = &context;
+	auto *boundary = fixture.d3d.attach_boundary(true);
 	auto &pinned = make_pool(L"poolstaticalias", 0.0f);
 	pinned.index_type = PoolIndexType::STATIC;
 	MetadataFixture::configure_buffer(*pinned.resource_template);
@@ -3835,9 +3897,7 @@ void this_references_reuse_views_until_the_kind_changes()
 	D3DFixture fixture;
 	BufferViewFixture input(fixture);
 	CustomResource source;
-	Microsoft::WRL::ComPtr<D3DDeviceBoundary> boundary;
-	boundary.Attach(new D3DDeviceBoundary(fixture.device.Get()));
-	fixture.state.mOrigDevice1 = boundary.Get();
+	auto *boundary = fixture.attach_boundary();
 	ResourceCopyTarget current;
 	current.type = ResourceCopyTargetType::SHADER_RESOURCE;
 	current.shader_type = L'p';
@@ -3940,9 +4000,7 @@ void benchmark_command_lists(int samples)
 void benchmark_resource_views(int samples)
 {
 	D3DFixture fixture(false);
-	Microsoft::WRL::ComPtr<D3DDeviceBoundary> boundary;
-	boundary.Attach(new D3DDeviceBoundary(fixture.device.Get()));
-	fixture.state.mOrigDevice1 = boundary.Get();
+	auto *boundary = fixture.attach_boundary();
 	std::array<Microsoft::WRL::ComPtr<ID3D11Buffer>, 32> buffers;
 	std::array<Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>, 32> views;
 	D3D11_BUFFER_DESC desc{};
@@ -4004,34 +4062,7 @@ void benchmark_resource_views(int samples)
 
 void save_om_state_preserves_fl11_1_uavs()
 {
-	struct ModuleGuard
-	{
-		HMODULE handle;
-		~ModuleGuard()
-		{
-			if (handle)
-				FreeLibrary(handle);
-		}
-	} module{LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)};
-	require(module.handle != nullptr, "could not load system D3D11");
-	auto address = GetProcAddress(module.handle, "D3D11CreateDevice");
-	decltype(&D3D11CreateDevice) create = nullptr;
-	static_assert(sizeof(create) == sizeof(address), "unexpected function pointer size");
-	memcpy(&create, &address, sizeof(create));
-	require(create != nullptr, "system D3D11CreateDevice is unavailable");
-
-	const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1};
-	D3D_FEATURE_LEVEL actual_level = static_cast<D3D_FEATURE_LEVEL>(0);
-	Microsoft::WRL::ComPtr<ID3D11Device> device;
-	Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
-	HRESULT result = create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_DEBUG, levels, 1,
-	                        D3D11_SDK_VERSION, &device, &actual_level, &context);
-	if (result == DXGI_ERROR_SDK_COMPONENT_MISSING)
-	{
-		result = create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels, 1, D3D11_SDK_VERSION, &device, &actual_level,
-		                &context);
-	}
-	require(SUCCEEDED(result) && actual_level == D3D_FEATURE_LEVEL_11_1, "could not create FL 11.1 WARP device");
+	D3DFixture fixture(true, D3D_FEATURE_LEVEL_11_1);
 
 	D3D11_TEXTURE2D_DESC tex_desc = {};
 	tex_desc.Width = 4;
@@ -4043,48 +4074,364 @@ void save_om_state_preserves_fl11_1_uavs()
 	tex_desc.Usage = D3D11_USAGE_DEFAULT;
 	tex_desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
 	Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
-	require(SUCCEEDED(device->CreateTexture2D(&tex_desc, nullptr, &texture)), "could not create UAV texture");
+	require(SUCCEEDED(fixture.device->CreateTexture2D(&tex_desc, nullptr, &texture)), "could not create UAV texture");
 
 	Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> uav;
-	require(SUCCEEDED(device->CreateUnorderedAccessView(texture.Get(), nullptr, &uav)), "could not create UAV");
+	require(SUCCEEDED(fixture.device->CreateUnorderedAccessView(texture.Get(), nullptr, &uav)), "could not create UAV");
 
 	const UINT keep_count = static_cast<UINT>(-1);
 	ID3D11UnorderedAccessView *const bound_uav = uav.Get();
-	context->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 10, 1, &bound_uav, &keep_count);
+	fixture.context->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 10, 1, &bound_uav, &keep_count);
 
 	OMState saved = {};
-	save_om_state(context.Get(), &saved);
+	save_om_state(fixture.context.Get(), &saved);
 	require(saved.UAVStartSlot == 0 && saved.NumUAVs == D3D11_1_UAV_SLOT_COUNT,
 	        "save_om_state did not capture 64 FL 11.1 UAV slots");
 	require(saved.uavs[10] == uav.Get(), "save_om_state missed UAV bound at slot 10");
 
-	context->ClearState();
+	fixture.context->ClearState();
 	Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> cleared;
-	context->OMGetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 10, 1, &cleared);
+	fixture.context->OMGetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 10, 1, &cleared);
 	require(cleared == nullptr, "ClearState did not unbind UAV slot 10");
 
-	restore_om_state(context.Get(), &saved);
+	restore_om_state(fixture.context.Get(), &saved);
 	Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> restored;
-	context->OMGetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 10, 1, &restored);
+	fixture.context->OMGetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 10, 1, &restored);
 	require(restored.Get() == uav.Get(), "restore_om_state did not restore UAV at slot 10");
 
-	Microsoft::WRL::ComPtr<ID3D11InfoQueue> messages;
-	if (SUCCEEDED(device.As(&messages)) && messages)
+	fixture.require_no_errors();
+}
+
+void verifies_feature_level_policy_modes_and_step_down()
+{
+	const D3D_FEATURE_LEVEL downlevel[] = {D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
+	const auto rejected = EvaluateFeatureLevelPolicy(0, downlevel, 2);
+	require(rejected.Rejected() && rejected.decision == FeatureLevelDecision::RejectAllDownlevel,
+	        "mode 0 did not reject all-downlevel requests");
+	const auto allowed = EvaluateFeatureLevelPolicy(1, downlevel, 2);
+	require(!allowed.Rejected() && allowed.Levels() == downlevel && allowed.Count() == 2,
+	        "mode 1 altered caller feature levels");
+	const auto forced = EvaluateFeatureLevelPolicy(2, downlevel, 2);
+	require(forced.decision == FeatureLevelDecision::ForcedTo11_0 && forced.Count() == 1 &&
+	            forced.Levels()[0] == D3D_FEATURE_LEVEL_11_0,
+	        "mode 2 did not upgrade downlevel requests to 11.0");
+	const D3D_FEATURE_LEVEL mixed[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_10_0};
+	const auto filtered0 = EvaluateFeatureLevelPolicy(0, mixed, 2);
+	require(filtered0.Count() == 1 && filtered0.Levels()[0] == D3D_FEATURE_LEVEL_11_1,
+	        "mode 0 mixed filtering changed");
+	const auto filtered2 = EvaluateFeatureLevelPolicy(2, mixed, 2);
+	require(filtered2.Count() == 2 && filtered2.Levels()[0] == D3D_FEATURE_LEVEL_11_1 &&
+	            filtered2.Levels()[1] == D3D_FEATURE_LEVEL_11_0,
+	        "mode 2 mixed filtering did not append 11.0 fallback");
+	const D3D_FEATURE_LEVEL higher[] = {static_cast<D3D_FEATURE_LEVEL>(0xf000), D3D_FEATURE_LEVEL_11_1,
+	                                    D3D_FEATURE_LEVEL_11_0};
+	std::vector<D3D_FEATURE_LEVEL> retry;
+	require(BuildNextMode2RetryLevels(higher, 3, retry) && retry.size() == 2 && retry[0] == D3D_FEATURE_LEVEL_11_1 &&
+	            retry[1] == D3D_FEATURE_LEVEL_11_0,
+	        "mode 2 step-down did not preserve intermediate 11.1 level");
+	require(BuildNextMode2RetryLevels(retry.data(), static_cast<UINT>(retry.size()), retry) && retry.size() == 1 &&
+	            retry[0] == D3D_FEATURE_LEVEL_11_0,
+	        "mode 2 step-down did not reach 11.0");
+	require(!BuildNextMode2RetryLevels(retry.data(), static_cast<UINT>(retry.size()), retry),
+	        "mode 2 step-down continued past 11.0");
+}
+
+void verifies_swap_chain_frame_coordinator_invariants()
+{
+	struct FakePresentAdapter
 	{
-		for (UINT64 index = 0; index < messages->GetNumStoredMessagesAllowedByRetrievalFilter(); ++index)
+		uint32_t thread_id = 1;
+		void *thread_outer = nullptr;
+		bool quirk = true;
+		bool quirk_during_present = false;
+		HRESULT result = S_OK;
+		int pre_count = 0;
+		int post_count = 0;
+		int result_count = 0;
+		SwapChainFrameCoordinatorCore *core = nullptr;
+		SwapChainFrameState *forward_state = nullptr;
+
+		uint32_t CurrentThreadId() const noexcept
 		{
-			SIZE_T size = 0;
-			require(SUCCEEDED(messages->GetMessage(index, nullptr, &size)), "could not query D3D diagnostics");
-			std::vector<unsigned char> storage(size);
-			auto *message = reinterpret_cast<D3D11_MESSAGE *>(storage.data());
-			require(SUCCEEDED(messages->GetMessage(index, message, &size)), "could not read D3D diagnostic");
-			if (message->Severity == D3D11_MESSAGE_SEVERITY_ERROR ||
-			    message->Severity == D3D11_MESSAGE_SEVERITY_CORRUPTION)
-				throw std::runtime_error(message->pDescription);
+			return thread_id;
 		}
+		void *GetThreadOuterChain() const noexcept
+		{
+			return thread_outer;
+		}
+		bool SetThreadOuterChain(void *chain) noexcept
+		{
+			thread_outer = chain;
+			return true;
+		}
+		bool GetHookingQuirkProtection() const noexcept
+		{
+			return quirk;
+		}
+		void SetHookingQuirkProtection(bool value) noexcept
+		{
+			quirk = value;
+		}
+		void RunPrePresent()
+		{
+			++pre_count;
+		}
+		void RunPostPresent()
+		{
+			++post_count;
+		}
+		void OnPresentResult(HRESULT)
+		{
+			++result_count;
+		}
+		HRESULT InvokePresent()
+		{
+			quirk_during_present = quirk;
+			if (core && forward_state)
+			{
+				SwapChainFrameState *target = forward_state;
+				forward_state = nullptr;
+				core->ExecuteDirectPresent(*target, false, *this);
+			}
+			return result;
+		}
+	};
+
+	SwapChainFrameCoordinatorCore core;
+	SwapChainFrameState primary_state;
+	SwapChainFrameState secondary_state;
+	int primary_tag = 0;
+	int secondary_tag = 0;
+	require(core.RegisterChain(&primary_tag, primary_state, true), "primary chain claim failed");
+	require(!core.RegisterChain(&secondary_tag, secondary_state, true), "secondary chain stole primary ownership");
+
+	FakePresentAdapter adapter;
+	adapter.quirk = true;
+	adapter.result = E_FAIL;
+	adapter.core = &core;
+	adapter.forward_state = &primary_state;
+	require(core.ExecuteOuterPresent(&primary_tag, primary_state, false, adapter) == E_FAIL,
+	        "outer Present did not propagate failure HRESULT");
+	require(adapter.pre_count == 1 && adapter.post_count == 1 && adapter.result_count == 2 &&
+	            adapter.quirk_during_present && adapter.quirk,
+	        "outer Present lost failure post-commands, forwarding suppression, or quirk preservation");
+
+	adapter.core = nullptr;
+	adapter.result = S_OK;
+	adapter.thread_id = 2;
+	core.ExecuteOuterPresent(&primary_tag, primary_state, false, adapter);
+	require(adapter.pre_count == 1 && adapter.post_count == 1, "foreign thread advanced primary frame");
+
+	// A rejected secondary call on helper thread 4 must not advance the frame or
+	// pin the secondary chain's thread affinity before it actually acquires
+	// ownership.
+	SwapChainFrameState deferred_takeover_state;
+	int deferred_takeover_tag = 0;
+	require(!core.RegisterChain(&deferred_takeover_tag, deferred_takeover_state, true),
+	        "deferred takeover chain stole primary ownership");
+	adapter.thread_id = 4;
+	core.ExecuteOuterPresent(&secondary_tag, secondary_state, false, adapter);
+	require(adapter.pre_count == 1 && adapter.post_count == 1 && secondary_state.FrameThreadId() == 0,
+	        "rejected secondary chain advanced primary frame or pinned thread affinity");
+	core.ExecuteOuterPresent(&deferred_takeover_tag, deferred_takeover_state, false, adapter);
+	require(adapter.pre_count == 1 && adapter.post_count == 1 && deferred_takeover_state.FrameThreadId() == 0,
+	        "rejected secondary chain pinned affinity on helper thread");
+
+	core.RetireChain(&primary_tag);
+
+	// A chain whose frame thread is already established (e.g. T1) must not claim
+	// ownership when rejected on a different thread (T2), leaving replacement
+	// chains free to acquire ownership.
+	SwapChainFrameCoordinatorCore::RecordFrameThread(secondary_state, 1);
+	adapter.thread_id = 2;
+	core.ExecuteOuterPresent(&secondary_tag, secondary_state, false, adapter);
+	require(adapter.pre_count == 1 && adapter.post_count == 1 && core.PrimaryOwner() == nullptr,
+	        "thread-rejected secondary chain claimed primary ownership");
+
+	// The previously rejected secondary chain (rejected on helper thread 4) must
+	// cleanly acquire ownership on its actual render thread (thread 5).
+	adapter.thread_id = 5;
+	core.ExecuteOuterPresent(&deferred_takeover_tag, deferred_takeover_state, false, adapter);
+	require(adapter.pre_count == 2 && adapter.post_count == 2 && core.PrimaryOwner() == &deferred_takeover_tag &&
+	            deferred_takeover_state.FrameThreadId() == 5,
+	        "previously rejected secondary chain could not take over on a different render thread");
+	core.RetireChain(&deferred_takeover_tag);
+
+	SwapChainFrameState replacement_state;
+	int replacement_tag = 0;
+	require(core.RegisterChain(&replacement_tag, replacement_state, true),
+	        "replacement chain could not claim ownership after deferred takeover retirement");
+	adapter.thread_id = 3;
+	core.ExecuteOuterPresent(&replacement_tag, replacement_state, false, adapter);
+	require(adapter.pre_count == 3 && adapter.post_count == 3,
+	        "replacement chain did not advance frame after primary retirement");
+
+	core.RetireChain(&replacement_tag);
+	adapter.thread_id = 1;
+	core.ExecuteOuterPresent(&secondary_tag, secondary_state, false, adapter);
+	require(adapter.pre_count == 4 && adapter.post_count == 4,
+	        "secondary chain did not acquire ownership on its established frame thread");
+
+	// When TLS is unavailable (SetThreadOuterChain returns false), the first
+	// outer Present must still run primary frame actions while both same-chain
+	// and cross-chain nested outer/direct Presents on the same thread remain
+	// suppressed.
+	struct NoTlsPresentAdapter : FakePresentAdapter
+	{
+		void *forward_outer_chain = nullptr;
+		SwapChainFrameState *forward_outer_state = nullptr;
+
+		bool SetThreadOuterChain(void *) noexcept
+		{
+			return false;
+		}
+		HRESULT InvokePresent()
+		{
+			quirk_during_present = quirk;
+			if (core && forward_outer_chain && forward_outer_state)
+			{
+				void *outer_chain = forward_outer_chain;
+				SwapChainFrameState *outer_state = forward_outer_state;
+				forward_outer_chain = nullptr;
+				forward_outer_state = nullptr;
+				core->ExecuteOuterPresent(outer_chain, *outer_state, false, *this);
+			}
+			else if (core && forward_state)
+			{
+				SwapChainFrameState *target = forward_state;
+				forward_state = nullptr;
+				core->ExecuteDirectPresent(*target, false, *this);
+			}
+			return result;
+		}
+	};
+
+	SwapChainFrameState cross_state;
+	int cross_tag = 0;
+	require(!core.RegisterChain(&cross_tag, cross_state, true), "cross chain stole primary ownership");
+
+	{
+		NoTlsPresentAdapter cross_outer_adapter;
+		cross_outer_adapter.thread_id = 1;
+		cross_outer_adapter.core = &core;
+		cross_outer_adapter.forward_outer_chain = &secondary_tag;
+		cross_outer_adapter.forward_outer_state = &secondary_state;
+		core.ExecuteOuterPresent(&cross_tag, cross_state, false, cross_outer_adapter);
+		require(cross_outer_adapter.pre_count == 0 && cross_outer_adapter.post_count == 0 &&
+		            cross_outer_adapter.result_count == 2,
+		        "TLS-unavailable fallback failed to suppress cross-chain nested outer Present on primary chain");
+	}
+	{
+		NoTlsPresentAdapter cross_direct_adapter;
+		cross_direct_adapter.thread_id = 1;
+		cross_direct_adapter.core = &core;
+		cross_direct_adapter.forward_state = &secondary_state;
+		core.ExecuteOuterPresent(&cross_tag, cross_state, false, cross_direct_adapter);
+		require(cross_direct_adapter.pre_count == 0 && cross_direct_adapter.post_count == 0 &&
+		            cross_direct_adapter.result_count == 2,
+		        "TLS-unavailable fallback failed to suppress cross-chain nested direct Present on primary chain");
+	}
+	{
+		NoTlsPresentAdapter no_tls_adapter;
+		no_tls_adapter.thread_id = 1;
+		no_tls_adapter.core = &core;
+		no_tls_adapter.forward_state = &secondary_state;
+		core.ExecuteOuterPresent(&secondary_tag, secondary_state, false, no_tls_adapter);
+		require(no_tls_adapter.pre_count == 1 && no_tls_adapter.post_count == 1 && no_tls_adapter.result_count == 2,
+		        "TLS-unavailable fallback failed to preserve primary frame actions or suppress direct Present");
 	}
 
-	context->ClearState();
+	// Even when SetThreadOuterChain reports true without publishing to OS TLS
+	// (so a fresh nested adapter still reads nullptr), ScopedOuterFrame must
+	// detect the unpublished marker and engage the per-thread fallback.
+	struct UnpublishedTlsAdapter : FakePresentAdapter
+	{
+		void *forward_outer_chain = nullptr;
+		SwapChainFrameState *forward_outer_state = nullptr;
+		int *shared_pre_count = nullptr;
+		int *shared_post_count = nullptr;
+		int *shared_result_count = nullptr;
+
+		void *GetThreadOuterChain() const noexcept
+		{
+			return nullptr;
+		}
+		bool SetThreadOuterChain(void *) noexcept
+		{
+			return true;
+		}
+		void RunPrePresent()
+		{
+			++pre_count;
+			if (shared_pre_count)
+				++(*shared_pre_count);
+		}
+		void RunPostPresent()
+		{
+			++post_count;
+			if (shared_post_count)
+				++(*shared_post_count);
+		}
+		void OnPresentResult(HRESULT)
+		{
+			++result_count;
+			if (shared_result_count)
+				++(*shared_result_count);
+		}
+		HRESULT InvokePresent()
+		{
+			if (core && forward_outer_chain && forward_outer_state)
+			{
+				UnpublishedTlsAdapter nested_adapter;
+				nested_adapter.thread_id = thread_id;
+				nested_adapter.shared_pre_count = shared_pre_count;
+				nested_adapter.shared_post_count = shared_post_count;
+				nested_adapter.shared_result_count = shared_result_count;
+				core->ExecuteOuterPresent(forward_outer_chain, *forward_outer_state, false, nested_adapter);
+			}
+			else if (core && forward_state)
+			{
+				UnpublishedTlsAdapter nested_adapter;
+				nested_adapter.thread_id = thread_id;
+				nested_adapter.shared_pre_count = shared_pre_count;
+				nested_adapter.shared_post_count = shared_post_count;
+				nested_adapter.shared_result_count = shared_result_count;
+				core->ExecuteDirectPresent(*forward_state, false, nested_adapter);
+			}
+			return result;
+		}
+	};
+	{
+		int pre = 0;
+		int post = 0;
+		int results = 0;
+		UnpublishedTlsAdapter outer_adapter;
+		outer_adapter.thread_id = 1;
+		outer_adapter.core = &core;
+		outer_adapter.forward_outer_chain = &secondary_tag;
+		outer_adapter.forward_outer_state = &secondary_state;
+		outer_adapter.shared_pre_count = &pre;
+		outer_adapter.shared_post_count = &post;
+		outer_adapter.shared_result_count = &results;
+		core.ExecuteOuterPresent(&cross_tag, cross_state, false, outer_adapter);
+		require(pre == 0 && post == 0 && results == 2,
+		        "unpublished TLS marker failed to suppress cross-chain nested outer Present on a fresh adapter");
+	}
+	{
+		int pre = 0;
+		int post = 0;
+		int results = 0;
+		UnpublishedTlsAdapter outer_adapter;
+		outer_adapter.thread_id = 1;
+		outer_adapter.core = &core;
+		outer_adapter.forward_state = &secondary_state;
+		outer_adapter.shared_pre_count = &pre;
+		outer_adapter.shared_post_count = &post;
+		outer_adapter.shared_result_count = &results;
+		core.ExecuteOuterPresent(&cross_tag, cross_state, false, outer_adapter);
+		require(pre == 0 && post == 0 && results == 2,
+		        "unpublished TLS marker failed to suppress cross-chain nested direct Present on a fresh adapter");
+	}
 }
 
 }
@@ -4215,8 +4562,17 @@ int main(int argc, char **argv)
 	             {"view-this-cache", this_references_reuse_views_until_the_kind_changes},
 	             {"profiling-zero-frame", zero_frame_updates_preserve_reload_measurements},
 	             {"resource-final-release", final_resource_release_removes_live_metadata},
-	             {"resource-retirement", resource_release_survives_registry_destruction},
-	             {"save-om-state-uavs", save_om_state_preserves_fl11_1_uavs}};
+	             {"save-om-state-uavs", save_om_state_preserves_fl11_1_uavs},
+	             {"feature-level-policy", verifies_feature_level_policy_modes_and_step_down},
+	             {"proxy-frame-coordinator", verifies_swap_chain_frame_coordinator_invariants},
+	             // Keep resource-retirement last: retiring the global registry is irreversible in-process.
+	             {"resource-retirement", resource_release_survives_registry_destruction}};
+	if (argc == 2 && std::string(argv[1]) == "--list")
+	{
+		for (const auto &test : tests)
+			std::cout << test.name << '\n';
+		return 0;
+	}
 	int failures = 0;
 	int selected = 0;
 	for (const auto &test : tests)

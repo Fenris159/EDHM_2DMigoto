@@ -51,8 +51,8 @@ jobs:
       - uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3
         with:
           vs-version: '[17.0,18.0)'
-      - name: Verify reload-runner timeout evidence
-        run: python -m unittest discover -s RuntimeTests -p test_reload_notification_runner.py -v
+      - name: Verify Python runners and process-tree cleanup
+        run: python -m unittest discover -s RuntimeTests -p 'test_*.py' -v
       - name: Build product and proxy boundary fixtures
         shell: pwsh
         env:
@@ -306,8 +306,12 @@ jobs:
           TEST_PLATFORM: ${{ matrix.platform }}
         run: |
           $exe = ".quality/runtime-tests/$env:TEST_PLATFORM/Release/RuntimeTests.exe"
+          $discovered = & $exe --list
+          if ($LASTEXITCODE -ne 0) { throw "Runtime case discovery failed (exit $LASTEXITCODE)" }
+          $cases = @($discovered | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+          if ($cases.Count -eq 0) { throw 'Runtime case discovery returned no cases' }
           $failures = @()
-          foreach ($case in @('typed-uav-scan', 'typed-uav-malformed', 'typed-uav-formats', 'typed-uav-compute', 'typed-uav-mixed', 'typed-uav-pixel', 'typed-uav-effective', 'typed-uav-lifetime', 'typed-uav-commands', 'typed-uav-replacement', 'typed-uav-deferred', 'typed-uav-duplicate', 'empty-groups', 'leading-dot', 'pending-save', 'pool-reset', 'constant-stride', 'reference-order', 'reference-cycles', 'pool-metadata', 'missing-metadata', 'nested-metadata', 'metadata-resource', 'metadata-resource-identity', 'metadata-lazy-index', 'metadata-fifo', 'metadata-expiration', 'metadata-hot-identity', 'metadata-cached-spatial', 'metadata-static-pin', 'metadata-alias', 'metadata-alias-expiration', 'metadata-destination-key-spatial', 'metadata-destination-key-fifo', 'pool-identifiers', 'store-values', 'store-views', 'store-failure', 'region-copy', 'region-vertex-bytes', 'region-views', 'region-cb', 'settings-atomic', 'settings-lifecycle', 'settings-deferred', 'settings-save-update', 'settings-batch-reload', 'settings-save-reload', 'analysis-reload', 'constants-order', 'ini-sections', 'if-conditions', 'expression-grammar', 'profiling-collections', 'profiling-reload', 'matching-diagnostics', 'view-reuse', 'view-descriptors', 'view-cache-metadata', 'view-ownership', 'view-failure', 'region-cb-small', 'view-clear', 'view-clear-integer', 'view-clear-stencil', 'metadata-static-variable', 'pool-learned-flags', 'pool-scalar-precedence', 'view-this-cache', 'profiling-zero-frame', 'resource-final-release', 'resource-retirement', 'save-om-state-uavs')) {
+          foreach ($case in $cases) {
             & $exe $case
             if ($LASTEXITCODE -ne 0) { $failures += "$case (exit $LASTEXITCODE)" }
           }

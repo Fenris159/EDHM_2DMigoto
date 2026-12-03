@@ -4,7 +4,7 @@
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <wrl/client.h>
-#include "ImportBoundary.h"
+#include "ProductHarness.h"
 
 #include <cstdio>
 #include <cstring>
@@ -13,64 +13,23 @@
 namespace
 {
 using Microsoft::WRL::ComPtr;
-ULONGLONG tick;
+using namespace product_harness;
 int held_key;
-
-ULONGLONG WINAPI frame_tick()
-{
-	return tick;
-}
 
 SHORT WINAPI key_state(int key)
 {
 	return key == held_key ? static_cast<SHORT>(0x8000) : 0;
 }
 
-void require(bool condition, const char *message)
-{
-	if (!condition)
-		throw std::runtime_error(message);
-}
-
-template <typename T> T exported(HMODULE module, const char *name)
-{
-	FARPROC address = GetProcAddress(module, name);
-	T result = nullptr;
-	static_assert(sizeof(result) == sizeof(address));
-	std::memcpy(&result, &address, sizeof(result));
-	require(result != nullptr, name);
-	return result;
-}
-
 void values(ID3D11Device *device, ID3D11DeviceContext *context, float x, float y, float z = 0, float w = 0)
 {
-	ComPtr<ID3D11ShaderResourceView> view;
-	context->PSGetShaderResources(120, 1, &view);
-	require(view != nullptr, "IniParams not bound");
-	ComPtr<ID3D11Resource> resource;
-	view->GetResource(&resource);
-	ComPtr<ID3D11Texture1D> texture;
-	require(SUCCEEDED(resource.As(&texture)), "IniParams not a texture");
-	D3D11_TEXTURE1D_DESC desc{};
-	texture->GetDesc(&desc);
-	desc.Usage = D3D11_USAGE_STAGING;
-	desc.BindFlags = 0;
-	desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-	desc.MiscFlags = 0;
-	ComPtr<ID3D11Texture1D> staging;
-	require(SUCCEEDED(device->CreateTexture1D(&desc, nullptr, &staging)), "staging failed");
-	context->CopyResource(staging.Get(), texture.Get());
-	D3D11_MAPPED_SUBRESOURCE mapped{};
-	require(SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)), "readback failed");
-	float actual[4]{};
-	std::memcpy(actual, mapped.pData, sizeof(actual));
-	context->Unmap(staging.Get(), 0);
-	std::printf("commands x=%.0f y=%.0f expected %.0f %.0f\n", actual[0], actual[1], x, y);
-	require(actual[0] == x, "Present commands were starved or duplicated");
-	require(actual[1] == y, "post-Present commands were starved or duplicated");
-	std::printf("inputs z=%.0f w=%.0f expected %.0f %.0f\n", actual[2], actual[3], z, w);
-	require(actual[2] == z, "hotkey or reload value did not apply");
-	require(actual[3] == w, "preset transition or reload value did not apply");
+	const auto ini = ReadIniParams(device, context);
+	std::printf("commands x=%.0f y=%.0f expected %.0f %.0f\n", ini.values[0], ini.values[1], x, y);
+	require(ini.values[0] == x, "Present commands were starved or duplicated");
+	require(ini.values[1] == y, "post-Present commands were starved or duplicated");
+	std::printf("inputs z=%.0f w=%.0f expected %.0f %.0f\n", ini.values[2], ini.values[3], z, w);
+	require(ini.values[2] == z, "hotkey or reload value did not apply");
+	require(ini.values[3] == w, "preset transition or reload value did not apply");
 }
 
 HRESULT present(IDXGISwapChain *chain, UINT flags, bool modern)
@@ -100,24 +59,15 @@ struct WorkerPresent
 
 void run(bool hardware, bool controls, bool modern)
 {
-	HMODULE product = LoadLibraryW(L".\\d3d11.dll");
-	require(product != nullptr, "product DLL unavailable");
+	HMODULE product = LoadExecutableModule(L"d3d11.dll", "product DLL unavailable");
 	auto create = exported<PFN_D3D11_CREATE_DEVICE_AND_SWAP_CHAIN>(product, "D3D11CreateDeviceAndSwapChain");
-	HMODULE proxy = LoadLibraryW(L".\\FrameProxyFixture.dll");
-	require(proxy != nullptr, "proxy fixture unavailable");
+	HMODULE proxy = LoadExecutableModule(L"FrameProxyFixture.dll", "proxy fixture unavailable");
 	auto install = exported<BOOL(WINAPI *)(IDXGISwapChain *)>(proxy, "InstallFrameProxy");
 	auto mode = exported<void(WINAPI *)(unsigned)>(proxy, "SetFrameProxyMode");
 	auto read = exported<HRESULT(WINAPI *)(IDXGISwapChain *)>(proxy, "ReadFrameProxyBuffer");
 	auto remove = exported<BOOL(WINAPI *)(IDXGISwapChain *)>(proxy, "RemoveFrameProxy");
 	auto nest = exported<void(WINAPI *)(IDXGISwapChain *)>(proxy, "SetFrameProxyNestedChain");
-	WNDCLASSW wc{};
-	wc.lpfnWndProc = DefWindowProcW;
-	wc.hInstance = GetModuleHandleW(nullptr);
-	wc.lpszClassName = L"EdhmProxyFrameFixture";
-	require(RegisterClassW(&wc) != 0, "window registration failed");
-	HWND window = CreateWindowW(wc.lpszClassName, L"EDHM frame probe", WS_OVERLAPPEDWINDOW, 0, 0, 64, 64, nullptr,
-	                            nullptr, wc.hInstance, nullptr);
-	require(window != nullptr, "window creation failed");
+	HiddenWindow window(L"EdhmProxyFrameFixture", L"EDHM frame probe", 64, 64);
 	DXGI_SWAP_CHAIN_DESC desc{};
 	desc.BufferDesc.Width = 64;
 	desc.BufferDesc.Height = 64;
@@ -136,8 +86,7 @@ void run(bool hardware, bool controls, bool modern)
 	require(install(chain.Get()) != FALSE, "proxy install failed");
 	ComPtr<ID3D11Texture2D> back;
 	require(SUCCEEDED(chain->GetBuffer(0, IID_PPV_ARGS(&back))), "back buffer unavailable");
-	tick = GetTickCount64() + 1;
-	ImportBoundary clock(product, "GetTickCount64", &frame_tick);
+	FrozenClock clock(product);
 	ImportBoundary keys(product, "GetAsyncKeyState", &key_state);
 	ComPtr<IDXGISwapChain> other;
 	ComPtr<ID3D11Device> other_device;
@@ -156,19 +105,18 @@ void run(bool hardware, bool controls, bool modern)
 	if (controls)
 	{
 		held_key = VK_F6;
-		tick += 500;
+		clock.advance(500);
 		require(SUCCEEDED(present(chain.Get(), 0, modern)), "hotkey Present failed");
 		values(device.Get(), context.Get(), 2, 2, 9, 4);
 		// Holding the toggle must not activate it twice. The preset reaches its
 		// hand-computed endpoint after the second controlled half-second.
-		tick += 500;
+		clock.advance(500);
 		require(SUCCEEDED(present(chain.Get(), 0, modern)), "transition Present failed");
 		values(device.Get(), context.Get(), 3, 3, 9, 8);
 		require(CopyFileW(L"reload.ini", L"d3dx.ini", FALSE) != FALSE, "reload input copy failed");
 		held_key = VK_F11;
 		require(SUCCEEDED(present(chain.Get(), 0, modern)), "reload hotkey Present failed");
 		values(device.Get(), context.Get(), 10, 21, 30, 40);
-		DestroyWindow(window);
 		return;
 	}
 	require(SUCCEEDED(read(chain.Get())) && SUCCEEDED(read(chain.Get())), "proxy buffer reads failed");
@@ -220,7 +168,6 @@ void run(bool hardware, bool controls, bool modern)
 	require(SUCCEEDED(other->GetBuffer(0, IID_PPV_ARGS(&back))), "replacement buffer unavailable");
 	require(SUCCEEDED(present(other.Get(), 0, modern)), "replacement chain Present failed");
 	values(other_device.Get(), other_context.Get(), 8, 8);
-	DestroyWindow(window);
 }
 } // namespace
 
@@ -228,10 +175,11 @@ int main(int argc, char **argv)
 {
 	try
 	{
-		require(argc == 2 || (argc == 3 && std::strcmp(argv[2], "hardware") == 0), "expected flow|controls [hardware]");
+		product_harness::require(argc == 2 || (argc == 3 && std::strcmp(argv[2], "hardware") == 0),
+		                         "expected flow|controls [hardware]");
 		bool modern = std::strcmp(argv[1], "flow1") == 0 || std::strcmp(argv[1], "controls1") == 0;
 		bool controls = std::strcmp(argv[1], "controls") == 0 || std::strcmp(argv[1], "controls1") == 0;
-		require(controls || modern || std::strcmp(argv[1], "flow") == 0, "unknown frame case");
+		product_harness::require(controls || modern || std::strcmp(argv[1], "flow") == 0, "unknown frame case");
 		run(argc == 3, controls, modern);
 		std::puts("PASS proxy frame actions");
 		return 0;

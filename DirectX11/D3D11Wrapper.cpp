@@ -7,6 +7,8 @@
 #include "IniHandler.h"
 #include "HookedDXGI.h"
 #include "WineCompat.h"
+#include "FeatureLevelPolicy.h"
+#include "ScopedQuirkProtection.h"
 
 #include <locale>
 #include <chrono>
@@ -564,114 +566,35 @@ static void ShowDebugInfo(ID3D11Device *origDevice)
 	d3dDebug->Release();
 }
 
-// Protect against down-level (< 11.0) device creation requests while preserving
-// Direct3D 11 and newer feature levels (11.0, 11.1, 12.0, 12.1, ...).
-//
-// Historically 3DMigoto returned E_INVALIDARG for anything != D3D_FEATURE_LEVEL_11_0
-// and allow_create_device=2 unconditionally replaced the requested array with 11.0.
-// That breaks modern D3D11 consumers such as FSR 3.1 (including under DXMT), which
-// require D3D_FEATURE_LEVEL_11_1 (64 compute UAV slots) when the caller requests 11.1+.
-//
-// Down-level requests (e.g. FarCry 4 requesting 9.2) still lack CreateTexture1D and
-// other D3D11 features we rely on when wrapping and generating IniParams:
-//   allow_create_device=0 (default): strip < 11.0 fallback levels; reject all-<11.0 with E_INVALIDARG
-//   allow_create_device=1: allow all feature levels through unchanged
-//   allow_create_device=2: strip < 11.0 fallback levels (adding 11.0 fallback if needed); upgrade all-<11.0 to 11.0
-//
-// If pFeatureLevels is null (or count is 0), pass through unchanged so the
-// runtime uses its standard default list.
-//
-// Returns true if we need to error out with E_INVALIDARG.
+// Log the outcome of EvaluateFeatureLevelPolicy().
+// Policy details (allow_create_device modes 0, 1, 2 and mode-2 step-down) live
+// in FeatureLevelPolicy.h so they can be verified independently of D3D11 init.
 
-static bool ForceDX11(const D3D_FEATURE_LEVEL **featureLevels, UINT *featureLevelCount,
-                      std::vector<D3D_FEATURE_LEVEL> *filteredFeatureLevels)
+static void LogFeatureLevelSelection(const FeatureLevelSelection &selection)
 {
-	if (!*featureLevels || !*featureLevelCount)
+	switch (selection.decision)
 	{
+	case FeatureLevelDecision::PassThroughNullOrEmpty:
 		LogInfo("->Feature level null, defaults to D3D_FEATURE_LEVEL_11_0.\n");
-		return false;
-	}
-
-	if (G->enable_create_device == 1)
-	{
-		LogInfo("->Feature level allowed through unchanged: %#x\n", **featureLevels);
-		return false;
-	}
-
-	filteredFeatureLevels->clear();
-	filteredFeatureLevels->reserve(*featureLevelCount);
-	bool has11_0 = false;
-	for (UINT i = 0; i < *featureLevelCount; ++i)
-	{
-		const D3D_FEATURE_LEVEL level = (*featureLevels)[i];
-		if (level >= D3D_FEATURE_LEVEL_11_0)
-		{
-			filteredFeatureLevels->push_back(level);
-			if (level == D3D_FEATURE_LEVEL_11_0)
-				has11_0 = true;
-		}
-	}
-
-	if (filteredFeatureLevels->size() == *featureLevelCount)
-	{
+		break;
+	case FeatureLevelDecision::PassThroughAllowedAll:
+		LogInfo("->Feature level allowed through unchanged: %#x\n", *selection.Levels());
+		break;
+	case FeatureLevelDecision::PassThroughAllSupported:
 		LogInfo("->All requested feature levels >= 11.0 allowed through unchanged (first=%#x, count=%u)\n",
-		        **featureLevels, *featureLevelCount);
-		return false;
+		        *selection.Levels(), selection.Count());
+		break;
+	case FeatureLevelDecision::FilteredDownlevel:
+		LogInfo("->Filtered down-level (< 11.0) feature levels from request (first=%#x, count=%u)\n",
+		        *selection.Levels(), selection.Count());
+		break;
+	case FeatureLevelDecision::ForcedTo11_0:
+		LogInfo("->Down-level feature level forced to 11.0: %#x\n", *selection.Levels());
+		break;
+	case FeatureLevelDecision::RejectAllDownlevel:
+		LogInfo("->All requested feature levels < 11.0 (first=%#x), returning E_INVALIDARG\n", *selection.Levels());
+		break;
 	}
-
-	if (!filteredFeatureLevels->empty())
-	{
-		if (G->enable_create_device == 2 && !has11_0)
-			filteredFeatureLevels->push_back(D3D_FEATURE_LEVEL_11_0);
-		*featureLevels = filteredFeatureLevels->data();
-		*featureLevelCount = static_cast<UINT>(filteredFeatureLevels->size());
-		LogInfo("->Filtered down-level (< 11.0) feature levels from request (first=%#x, count=%u)\n", **featureLevels,
-		        *featureLevelCount);
-		return false;
-	}
-
-	if (G->enable_create_device == 2)
-	{
-		filteredFeatureLevels->push_back(D3D_FEATURE_LEVEL_11_0);
-		*featureLevels = filteredFeatureLevels->data();
-		*featureLevelCount = 1;
-
-		LogInfo("->Down-level feature level forced to 11.0: %#x\n", **featureLevels);
-		return false;
-	}
-
-	// Error out if every requested feature level is down-level (< 11.0).
-	LogInfo("->All requested feature levels < 11.0 (first=%#x), returning E_INVALIDARG\n", **featureLevels);
-	return true;
-}
-
-static bool BuildNextMode2RetryLevels(const D3D_FEATURE_LEVEL *currentLevels, UINT currentCount,
-                                      std::vector<D3D_FEATURE_LEVEL> *nextLevels)
-{
-	if (!currentLevels || !currentCount)
-		return false;
-
-	D3D_FEATURE_LEVEL maxLevel = currentLevels[0];
-	for (UINT i = 1; i < currentCount; ++i)
-	{
-		if (currentLevels[i] > maxLevel)
-			maxLevel = currentLevels[i];
-	}
-	if (maxLevel <= D3D_FEATURE_LEVEL_11_0)
-		return false;
-
-	std::vector<D3D_FEATURE_LEVEL> reduced;
-	reduced.reserve(currentCount);
-	for (UINT i = 0; i < currentCount; ++i)
-	{
-		if (currentLevels[i] < maxLevel)
-			reduced.push_back(currentLevels[i]);
-	}
-	if (reduced.empty())
-		reduced.push_back(D3D_FEATURE_LEVEL_11_0);
-
-	*nextLevels = std::move(reduced);
-	return true;
 }
 
 static HackerDevice *wrap_d3d11_device_and_context(ID3D11Device **ppDevice, ID3D11DeviceContext **ppImmediateContext)
@@ -690,36 +613,27 @@ static HackerDevice *wrap_d3d11_device_and_context(ID3D11Device **ppDevice, ID3D
 		contextOwnsDeviceReference = retDevice != nullptr;
 	}
 
-	// We now want to always upconvert to ID3D11Device1 and ID3D11DeviceContext1,
-	// and will only use the downlevel objects if we get an error on QueryInterface.
+	// We now want to always upconvert to ID3D11Device1, and will only use the
+	// downlevel object if we get an error on QueryInterface. Immediate context
+	// upconversion, hooking, resource binding, and [Constants] initialization
+	// are unified in HackerDevice::AdoptImmediateContext().
 	ID3D11Device1 *origDevice1 = nullptr;
 	ID3D11DeviceContext1 *origContext1 = nullptr;
-	HRESULT res;
 	if (retDevice != nullptr)
 	{
-		res = retDevice->QueryInterface(IID_PPV_ARGS(&origDevice1));
+		HRESULT res = retDevice->QueryInterface(IID_PPV_ARGS(&origDevice1));
 		LogInfo("  QueryInterface(ID3D11Device1) returned result = %x, device1 handle = %p\n", res, origDevice1);
 		if (SUCCEEDED(res))
 			retDevice->Release();
 		else
 			origDevice1 = static_cast<ID3D11Device1 *>(retDevice);
 	}
-	if (retContext != nullptr)
-	{
-		res = retContext->QueryInterface(IID_PPV_ARGS(&origContext1));
-		LogInfo("  QueryInterface(ID3D11DeviceContext1) returned result = %x, context1 handle = %p\n", res,
-		        origContext1);
-		if (SUCCEEDED(res))
-			retContext->Release();
-		else
-			origContext1 = static_cast<ID3D11DeviceContext1 *>(retContext);
-	}
 
 	// Create a wrapped version of the original device to return to the game.
 	HackerDevice *deviceWrap = nullptr;
 	if (origDevice1 != nullptr)
 	{
-		deviceWrap = new HackerDevice(origDevice1, origContext1);
+		deviceWrap = new HackerDevice(origDevice1, nullptr);
 
 		if (G->enable_hooks & EnableHooks::DEVICE)
 			deviceWrap->HookDevice();
@@ -738,34 +652,22 @@ static HackerDevice *wrap_d3d11_device_and_context(ID3D11Device **ppDevice, ID3D
 		origDevice1->SetPrivateData(IID_HackerDevice, sizeof(HackerDevice *), static_cast<const void *>(&deviceWrap));
 	}
 
-	// Create a wrapped version of the original context to return to the game.
+	// Finish device-side resource creation before adopting the immediate context
+	// so Bind3DMigotoResources() and InitIniParams() see the created IniParams.
 	HackerContext *contextWrap = nullptr;
-	if (origContext1 != nullptr)
+	if (deviceWrap != nullptr)
 	{
-		contextWrap = HackerContextFactory(origDevice1, origContext1);
-
-		if (G->enable_hooks & EnableHooks::IMMEDIATE_CONTEXT)
-			contextWrap->HookContext();
-		else
-			*ppImmediateContext = contextWrap;
-		LogInfo("  HackerContext %p created to wrap %p\n", contextWrap, origContext1);
-	}
-
-	// Let each of the new Hacker objects know about the other, needed for unusual
-	// calls in the Hacker objects where we want to return the Hacker versions.
-	if (deviceWrap != nullptr)
-		deviceWrap->SetHackerContext(contextWrap);
-	if (contextWrap != nullptr)
-		contextWrap->SetHackerDevice(deviceWrap, contextOwnsDeviceReference);
-
-	// With all the interacting objects set up, we can now safely finish the HackerDevice init.
-	if (deviceWrap != nullptr)
 		deviceWrap->Create3DMigotoResources();
-	if (contextWrap != nullptr)
-	{
-		contextWrap->Bind3DMigotoResources();
-		if (!G->constants_run)
-			contextWrap->InitIniParams();
+		if (retContext != nullptr)
+		{
+			contextWrap = deviceWrap->AdoptImmediateContext(retContext, true, contextOwnsDeviceReference);
+			if (contextWrap != nullptr)
+			{
+				origContext1 = contextWrap->GetPossiblyHookedOrigContext1();
+				*ppImmediateContext = contextWrap->IsHooked() ? static_cast<ID3D11DeviceContext *>(origContext1)
+				                                              : static_cast<ID3D11DeviceContext *>(contextWrap);
+			}
+		}
 	}
 
 	LogInfo("-> device handle = %p, device wrapper = %p, context handle = %p, context wrapper = %p\n", origDevice1,
@@ -811,13 +713,15 @@ static HackerDevice *wrap_d3d11_device_and_context(ID3D11Device **ppDevice, ID3D
 //    calling one from the other, if the routines may have been hooked by an
 //    external tool (DLL exports or public COM methods).
 
-static HRESULT CreateDeviceThrough(PFN_D3D11_CREATE_DEVICE *next, _In_opt_ IDXGIAdapter *pAdapter,
-                                   D3D_DRIVER_TYPE DriverType, HMODULE Software, UINT Flags,
-                                   _In_reads_opt_(FeatureLevels) const D3D_FEATURE_LEVEL *pFeatureLevels,
-                                   UINT FeatureLevels, UINT SDKVersion, _Out_opt_ ID3D11Device **ppDevice,
-                                   _Out_opt_ D3D_FEATURE_LEVEL *pFeatureLevel,
-                                   _Out_opt_ ID3D11DeviceContext **ppImmediateContext)
+template <typename InvokeNextFn>
+static HRESULT CreateDevicePipeline(const char *apiName, InvokeNextFn &&invokeNext, IDXGIAdapter *pAdapter, UINT Flags,
+                                    const D3D_FEATURE_LEVEL *pFeatureLevels, UINT FeatureLevels, bool hasSwapChain,
+                                    DXGI_SWAP_CHAIN_DESC *pSwapChainDesc, IDXGISwapChain **ppSwapChain,
+                                    ID3D11Device **ppDevice, D3D_FEATURE_LEVEL *pFeatureLevel,
+                                    ID3D11DeviceContext **ppImmediateContext)
 {
+	if (ppSwapChain)
+		*ppSwapChain = nullptr;
 	if (ppDevice)
 		*ppDevice = nullptr;
 	if (pFeatureLevel)
@@ -827,23 +731,29 @@ static HRESULT CreateDeviceThrough(PFN_D3D11_CREATE_DEVICE *next, _In_opt_ IDXGI
 
 	if (get_tls()->hooking_quirk_protection)
 	{
-		LogInfo("Hooking Quirk: Unexpected call back into D3D11CreateDevice, passing through\n");
-		// Known case: Present() may call D3D11CreateDevice in Optimus laptops,
-		//             triggering this if we have hooked that call, as we do
-		//             when we have been injected from outside the game
-		//             directory. Cause of crash in DOA6:
-		//             https://github.com/bo3b/3Dmigoto/issues/106
-		return (*next)(pAdapter, DriverType, Software, Flags, pFeatureLevels, FeatureLevels, SDKVersion, ppDevice,
-		               pFeatureLevel, ppImmediateContext);
+		LogInfo("Hooking Quirk: Unexpected call back into %s, passing through\n", apiName);
+		// Known cases:
+		// - Present() may call D3D11CreateDevice on Optimus laptops when hooked
+		//   via external injection (https://github.com/bo3b/3Dmigoto/issues/106).
+		// - DirectX implements D3D11CreateDevice by calling
+		//   D3D11CreateDeviceAndSwapChain, re-entering if the latter is hooked.
+		return invokeNext(Flags, pFeatureLevels, FeatureLevels);
 	}
+
+	DXGI_SWAP_CHAIN_DESC origSwapChainDesc = {};
 
 	InitD311();
 
-	LogInfo("\n\n *** D3D11CreateDevice called with\n");
+	LogInfo("\n\n *** %s called with\n", apiName);
 	LogInfo("    pAdapter = %p\n", pAdapter);
 	LogInfo("    Flags = %#x\n", Flags);
 	LogInfo("    pFeatureLevels = %#x\n", pFeatureLevels && FeatureLevels ? *pFeatureLevels : 0);
 	LogInfo("    FeatureLevels = %d\n", FeatureLevels);
+	if (hasSwapChain)
+	{
+		LogInfo("    pSwapChainDesc = %p\n", pSwapChainDesc);
+		LogInfo("    ppSwapChain = %p\n", ppSwapChain);
+	}
 	LogInfo("    ppDevice = %p\n", ppDevice);
 	LogInfo("    pFeatureLevel = %p\n", pFeatureLevel);
 	LogInfo("    ppImmediateContext = %p\n", ppImmediateContext);
@@ -851,38 +761,44 @@ static HRESULT CreateDeviceThrough(PFN_D3D11_CREATE_DEVICE *next, _In_opt_ IDXGI
 	if (!G->bIntendedTargetExe)
 	{
 		LogInfo("   Not intended target exe, passing through to real DX\n");
-		return (*next)(pAdapter, DriverType, Software, Flags, pFeatureLevels, FeatureLevels, SDKVersion, ppDevice,
-		               pFeatureLevel, ppImmediateContext);
+		return invokeNext(Flags, pFeatureLevels, FeatureLevels);
 	}
 
-	std::vector<D3D_FEATURE_LEVEL> filteredFeatureLevels;
-	if (ForceDX11(&pFeatureLevels, &FeatureLevels, &filteredFeatureLevels))
+	FeatureLevelSelection featureLevelSelection =
+	    EvaluateFeatureLevelPolicy(G->enable_create_device, pFeatureLevels, FeatureLevels);
+	LogFeatureLevelSelection(featureLevelSelection);
+	if (featureLevelSelection.Rejected())
 		return E_INVALIDARG;
+	pFeatureLevels = featureLevelSelection.Levels();
+	FeatureLevels = featureLevelSelection.Count();
 
 #if _DEBUG_LAYER
 	Flags = EnableDebugFlags(Flags);
 #endif
 
-	get_tls()->hooking_quirk_protection = true;
-	HRESULT ret = (*next)(pAdapter, DriverType, Software, Flags, pFeatureLevels, FeatureLevels, SDKVersion, ppDevice,
-	                      pFeatureLevel, ppImmediateContext);
-	if (ret == E_INVALIDARG && G->enable_create_device == 2)
+	if (hasSwapChain)
+		override_swap_chain(pSwapChainDesc, &origSwapChainDesc);
+
+	HRESULT ret;
 	{
-		std::vector<D3D_FEATURE_LEVEL> retryLevels;
-		const D3D_FEATURE_LEVEL *attemptLevels = pFeatureLevels;
-		UINT attemptCount = FeatureLevels;
-		while (ret == E_INVALIDARG && BuildNextMode2RetryLevels(attemptLevels, attemptCount, &retryLevels))
+		ScopedHookingQuirkProtection quirkProtection;
+		ret = invokeNext(Flags, pFeatureLevels, FeatureLevels);
+		if (ret == E_INVALIDARG && G->enable_create_device == 2)
 		{
-			attemptLevels = retryLevels.data();
-			attemptCount = static_cast<UINT>(retryLevels.size());
-			LogInfo("  allow_create_device=2: runtime rejected feature level list with E_INVALIDARG; retrying "
-			        "(first=%#x, count=%u)\n",
-			        *attemptLevels, attemptCount);
-			ret = (*next)(pAdapter, DriverType, Software, Flags, attemptLevels, attemptCount, SDKVersion, ppDevice,
-			              pFeatureLevel, ppImmediateContext);
+			std::vector<D3D_FEATURE_LEVEL> retryLevels;
+			const D3D_FEATURE_LEVEL *attemptLevels = pFeatureLevels;
+			UINT attemptCount = FeatureLevels;
+			while (ret == E_INVALIDARG && BuildNextMode2RetryLevels(attemptLevels, attemptCount, retryLevels))
+			{
+				attemptLevels = retryLevels.data();
+				attemptCount = static_cast<UINT>(retryLevels.size());
+				LogInfo("  allow_create_device=2: runtime rejected feature level list with E_INVALIDARG; retrying "
+				        "(first=%#x, count=%u)\n",
+				        *attemptLevels, attemptCount);
+				ret = invokeNext(Flags, attemptLevels, attemptCount);
+			}
 		}
 	}
-	get_tls()->hooking_quirk_protection = false;
 
 	if (FAILED(ret))
 	{
@@ -893,20 +809,49 @@ static HRESULT CreateDeviceThrough(PFN_D3D11_CREATE_DEVICE *next, _In_opt_ IDXGI
 	// Optional parameters means these might be null.
 	ID3D11Device *retDevice = ppDevice ? *ppDevice : nullptr;
 	ID3D11DeviceContext *retContext = ppImmediateContext ? *ppImmediateContext : nullptr;
+	IDXGISwapChain *retSwapChain = ppSwapChain ? *ppSwapChain : nullptr;
 
-	LogInfo("  D3D11CreateDevice returned device handle = %p, context handle = %p\n", retDevice, retContext);
+	if (hasSwapChain)
+	{
+		LogInfo("  %s returned device handle = %p, context handle = %p, swap chain = %p\n", apiName, retDevice,
+		        retContext, retSwapChain);
+	}
+	else
+	{
+		LogInfo("  %s returned device handle = %p, context handle = %p\n", apiName, retDevice, retContext);
+	}
 	analyse_iunknown(retDevice);
 	analyse_iunknown(retContext);
+	if (hasSwapChain)
+		analyse_iunknown(retSwapChain);
 
 #if _DEBUG_LAYER
 	ShowDebugInfo(retDevice);
 #endif
 
-	wrap_d3d11_device_and_context(ppDevice, ppImmediateContext);
+	HackerDevice *deviceWrap = wrap_d3d11_device_and_context(ppDevice, ppImmediateContext);
+	if (hasSwapChain)
+		wrap_swap_chain(deviceWrap, ppSwapChain, pSwapChainDesc, &origSwapChainDesc);
 
-	LogInfo("->D3D11CreateDevice result = %x\n", ret);
+	LogInfo("->%s result = %x\n", apiName, ret);
 
 	return ret;
+}
+
+static HRESULT CreateDeviceThrough(PFN_D3D11_CREATE_DEVICE *next, _In_opt_ IDXGIAdapter *pAdapter,
+                                   D3D_DRIVER_TYPE DriverType, HMODULE Software, UINT Flags,
+                                   _In_reads_opt_(FeatureLevels) const D3D_FEATURE_LEVEL *pFeatureLevels,
+                                   UINT FeatureLevels, UINT SDKVersion, _Out_opt_ ID3D11Device **ppDevice,
+                                   _Out_opt_ D3D_FEATURE_LEVEL *pFeatureLevel,
+                                   _Out_opt_ ID3D11DeviceContext **ppImmediateContext)
+{
+	auto invokeNext = [&](UINT createFlags, const D3D_FEATURE_LEVEL *levels, UINT levelCount)
+	{
+		return (*next)(pAdapter, DriverType, Software, createFlags, levels, levelCount, SDKVersion, ppDevice,
+		               pFeatureLevel, ppImmediateContext);
+	};
+	return CreateDevicePipeline("D3D11CreateDevice", invokeNext, pAdapter, Flags, pFeatureLevels, FeatureLevels, false,
+	                            nullptr, nullptr, ppDevice, pFeatureLevel, ppImmediateContext);
 }
 
 HRESULT WINAPI D3D11CreateDevice(IDXGIAdapter *adapter, D3D_DRIVER_TYPE driverType, HMODULE software, UINT flags,
@@ -971,105 +916,14 @@ static HRESULT CreateDeviceAndSwapChainThrough(
     _Out_opt_ ID3D11Device **ppDevice, _Out_opt_ D3D_FEATURE_LEVEL *pFeatureLevel,
     _Out_opt_ ID3D11DeviceContext **ppImmediateContext)
 {
-	if (ppSwapChain)
-		*ppSwapChain = nullptr;
-	if (ppDevice)
-		*ppDevice = nullptr;
-	if (pFeatureLevel)
-		*pFeatureLevel = (D3D_FEATURE_LEVEL)0;
-	if (ppImmediateContext)
-		*ppImmediateContext = nullptr;
-
-	if (get_tls()->hooking_quirk_protection)
+	auto invokeNext = [&](UINT createFlags, const D3D_FEATURE_LEVEL *levels, UINT levelCount)
 	{
-		LogInfo("Hooking Quirk: Unexpected call back into D3D11CreateDeviceAndSwapChain, passing through\n");
-		// Known case: DirectX implements D3D11CreateDevice by calling
-		//             D3D11CreateDeviceAndSwapChain, triggering this
-		//             if we call the former and have hooked the later.
-		return (*next)(pAdapter, DriverType, Software, Flags, pFeatureLevels, FeatureLevels, SDKVersion, pSwapChainDesc,
+		return (*next)(pAdapter, DriverType, Software, createFlags, levels, levelCount, SDKVersion, pSwapChainDesc,
 		               ppSwapChain, ppDevice, pFeatureLevel, ppImmediateContext);
-	}
-
-	DXGI_SWAP_CHAIN_DESC origSwapChainDesc;
-
-	InitD311();
-
-	LogInfo("\n\n *** D3D11CreateDeviceAndSwapChain called with\n");
-	LogInfo("    pAdapter = %p\n", pAdapter);
-	LogInfo("    Flags = %#x\n", Flags);
-	LogInfo("    pFeatureLevels = %#x\n", pFeatureLevels && FeatureLevels ? *pFeatureLevels : 0);
-	LogInfo("    FeatureLevels = %d\n", FeatureLevels);
-	LogInfo("    pSwapChainDesc = %p\n", pSwapChainDesc);
-	LogInfo("    ppSwapChain = %p\n", ppSwapChain);
-	LogInfo("    ppDevice = %p\n", ppDevice);
-	LogInfo("    pFeatureLevel = %p\n", pFeatureLevel);
-	LogInfo("    ppImmediateContext = %p\n", ppImmediateContext);
-
-	if (!G->bIntendedTargetExe)
-	{
-		LogInfo("   Not intended target exe, passing through to real DX\n");
-		return (*next)(pAdapter, DriverType, Software, Flags, pFeatureLevels, FeatureLevels, SDKVersion, pSwapChainDesc,
-		               ppSwapChain, ppDevice, pFeatureLevel, ppImmediateContext);
-	}
-
-	std::vector<D3D_FEATURE_LEVEL> filteredFeatureLevels;
-	if (ForceDX11(&pFeatureLevels, &FeatureLevels, &filteredFeatureLevels))
-		return E_INVALIDARG;
-
-#if _DEBUG_LAYER
-	Flags = EnableDebugFlags(Flags);
-#endif
-
-	override_swap_chain(pSwapChainDesc, &origSwapChainDesc);
-
-	get_tls()->hooking_quirk_protection = true;
-	HRESULT ret = (*next)(pAdapter, DriverType, Software, Flags, pFeatureLevels, FeatureLevels, SDKVersion,
-	                      pSwapChainDesc, ppSwapChain, ppDevice, pFeatureLevel, ppImmediateContext);
-	if (ret == E_INVALIDARG && G->enable_create_device == 2)
-	{
-		std::vector<D3D_FEATURE_LEVEL> retryLevels;
-		const D3D_FEATURE_LEVEL *attemptLevels = pFeatureLevels;
-		UINT attemptCount = FeatureLevels;
-		while (ret == E_INVALIDARG && BuildNextMode2RetryLevels(attemptLevels, attemptCount, &retryLevels))
-		{
-			attemptLevels = retryLevels.data();
-			attemptCount = static_cast<UINT>(retryLevels.size());
-			LogInfo("  allow_create_device=2: runtime rejected feature level list with E_INVALIDARG; retrying "
-			        "(first=%#x, count=%u)\n",
-			        *attemptLevels, attemptCount);
-			ret = (*next)(pAdapter, DriverType, Software, Flags, attemptLevels, attemptCount, SDKVersion,
-			              pSwapChainDesc, ppSwapChain, ppDevice, pFeatureLevel, ppImmediateContext);
-		}
-	}
-	get_tls()->hooking_quirk_protection = false;
-
-	if (FAILED(ret))
-	{
-		LogInfo("->failed with HRESULT=%x\n", ret);
-		return ret;
-	}
-
-	// Optional parameters means these might be null.
-	ID3D11Device *retDevice = ppDevice ? *ppDevice : nullptr;
-	ID3D11DeviceContext *retContext = ppImmediateContext ? *ppImmediateContext : nullptr;
-	IDXGISwapChain *retSwapChain = ppSwapChain ? *ppSwapChain : nullptr;
-
-	LogInfo("  D3D11CreateDeviceAndSwapChain returned device handle = %p, context handle = %p, swap chain = %p\n",
-	        retDevice, retContext, retSwapChain);
-	analyse_iunknown(retDevice);
-	analyse_iunknown(retContext);
-	analyse_iunknown(retSwapChain);
-
-#if _DEBUG_LAYER
-	ShowDebugInfo(retDevice);
-#endif
-
-	HackerDevice *deviceWrap = wrap_d3d11_device_and_context(ppDevice, ppImmediateContext);
-	wrap_swap_chain(deviceWrap, ppSwapChain, pSwapChainDesc, &origSwapChainDesc);
-
-	LogInfo("->D3D11CreateDeviceAndSwapChain result = %x\n", ret);
-
-	return ret;
+	};
+	return CreateDevicePipeline("D3D11CreateDeviceAndSwapChain", invokeNext, pAdapter, Flags, pFeatureLevels,
+	                            FeatureLevels, true, pSwapChainDesc, ppSwapChain, ppDevice, pFeatureLevel,
+	                            ppImmediateContext);
 }
 
 HRESULT WINAPI D3D11CreateDeviceAndSwapChain(IDXGIAdapter *adapter, D3D_DRIVER_TYPE driverType, HMODULE software,
