@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstring>
@@ -102,10 +103,10 @@ template <typename HookMgr> class VtableHookInstaller
 		void *const slot_storage = reinterpret_cast<void *>(&orig_slot);
 		void *previous_ptr = nullptr;
 		std::memcpy(&previous_ptr, slot_storage, sizeof(previous_ptr));
-		if (void *const existing_trampoline = FindTrampoline(target_addr))
+		if (const HookedTarget *const existing = FindTarget(target_addr))
 		{
-			orig_slot = reinterpret_cast<OrigFn>(existing_trampoline);
-			slot_backups_.push_back({slot_storage, previous_ptr});
+			orig_slot = reinterpret_cast<OrigFn>(existing->orig_trampoline);
+			slot_backups_.push_back({slot_storage, previous_ptr, existing->hook_id, false});
 			return true;
 		}
 
@@ -125,8 +126,8 @@ template <typename HookMgr> class VtableHookInstaller
 			return false;
 		}
 
-		hooked_targets_.push_back({target_addr, written_trampoline, hook_id});
-		slot_backups_.push_back({slot_storage, previous_ptr});
+		hooked_targets_.push_back({target_addr, written_trampoline, hook_id, true});
+		slot_backups_.push_back({slot_storage, previous_ptr, hook_id, false});
 		return true;
 	}
 
@@ -135,14 +136,32 @@ template <typename HookMgr> class VtableHookInstaller
 		return failed_;
 	}
 
-	void Rollback() noexcept
+	bool Rollback() noexcept
 	{
+		bool all_unhooked = true;
 		for (auto it = hooked_targets_.rbegin(); it != hooked_targets_.rend(); ++it)
-			hook_mgr_.Unhook(it->hook_id);
+		{
+			if (!it->active)
+				continue;
+			if (hook_mgr_.Unhook(it->hook_id) == ERROR_SUCCESS)
+				it->active = false;
+			else
+				all_unhooked = false;
+		}
 		for (auto it = slot_backups_.rbegin(); it != slot_backups_.rend(); ++it)
+		{
+			if (it->restored || IsHookActive(it->hook_id))
+				continue;
 			std::memcpy(it->slot_storage, &it->previous_ptr, sizeof(it->previous_ptr));
-		hooked_targets_.clear();
-		slot_backups_.clear();
+			it->restored = true;
+		}
+		hooked_targets_.erase(std::remove_if(hooked_targets_.begin(), hooked_targets_.end(),
+		                                     [](const HookedTarget &entry) noexcept { return !entry.active; }),
+		                      hooked_targets_.end());
+		slot_backups_.erase(std::remove_if(slot_backups_.begin(), slot_backups_.end(),
+		                                   [](const SlotBackup &entry) noexcept { return entry.restored; }),
+		                    slot_backups_.end());
+		return all_unhooked;
 	}
 
 	size_t HookedTargetCount() const noexcept
@@ -156,22 +175,35 @@ template <typename HookMgr> class VtableHookInstaller
 		void *target_addr;
 		void *orig_trampoline;
 		SIZE_T hook_id;
+		bool active;
 	};
 
 	struct SlotBackup
 	{
 		void *slot_storage;
 		void *previous_ptr;
+		SIZE_T hook_id;
+		bool restored;
 	};
 
-	void *FindTrampoline(void *target_addr) const noexcept
+	const HookedTarget *FindTarget(void *target_addr) const noexcept
 	{
 		for (const auto &entry : hooked_targets_)
 		{
-			if (entry.target_addr == target_addr)
-				return entry.orig_trampoline;
+			if (entry.active && entry.target_addr == target_addr)
+				return &entry;
 		}
 		return nullptr;
+	}
+
+	bool IsHookActive(SIZE_T hook_id) const noexcept
+	{
+		for (const auto &entry : hooked_targets_)
+		{
+			if (entry.active && entry.hook_id == hook_id)
+				return true;
+		}
+		return false;
 	}
 
 	HookMgr &hook_mgr_;

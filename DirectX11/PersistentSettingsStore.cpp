@@ -342,8 +342,18 @@ void PersistentSettingsStore::RegisterVariableLocked(CommandListVariable *variab
 {
 	if (!variable)
 		return;
-	if (owned_variables_set_.insert(variable).second)
+	auto [it, inserted] = owned_variables_set_.insert(variable);
+	if (!inserted)
+		return;
+	try
+	{
 		VariablesStorage().push_back(variable);
+	}
+	catch (...)
+	{
+		owned_variables_set_.erase(it);
+		throw;
+	}
 }
 
 void PersistentSettingsStore::UnregisterVariableLocked(const CommandListVariable *variable)

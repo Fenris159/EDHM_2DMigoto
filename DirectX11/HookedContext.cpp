@@ -69,6 +69,7 @@ static CRITICAL_SECTION context_map_lock;
 static struct ID3D11DeviceContext1Vtbl orig_vtable;
 
 static VtableHookOnce hooks_once;
+static std::atomic<bool> hooks_rollback_incomplete{false};
 static INIT_ONCE context_map_lock_once = INIT_ONCE_STATIC_INIT;
 
 static BOOL WINAPI init_context_map_lock(PINIT_ONCE, PVOID, PVOID *)
@@ -2513,10 +2514,15 @@ static bool supports_context1(ID3D11DeviceContext1 *context)
 
 static bool install_hooks(ID3D11DeviceContext1 *context)
 {
+	if (hooks_rollback_incomplete.load(std::memory_order_acquire))
+		return false;
+
 	// Hooks should only be installed once as they will affect all contexts.
 	return hooks_once.Execute(
 	    [context]() -> bool
 	    {
+		    if (hooks_rollback_incomplete.load(std::memory_order_acquire))
+			    return false;
 		    ensure_context_map_lock();
 
 		    // Probe whether the underlying context actually implements
@@ -2727,7 +2733,12 @@ static bool install_hooks(ID3D11DeviceContext1 *context)
 
 		    if (installer.Failed())
 		    {
-			    installer.Rollback();
+			    if (!installer.Rollback())
+			    {
+				    hooks_rollback_incomplete.store(true, std::memory_order_release);
+				    LogInfo("HookedContext::install_hooks: partial rollback left %zu active hook(s); disabling retry\n",
+					        installer.HookedTargetCount());
+			    }
 			    return false;
 		    }
 		    return true;

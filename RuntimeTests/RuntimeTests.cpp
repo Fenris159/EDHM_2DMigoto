@@ -2093,9 +2093,10 @@ void reload_waits_for_an_inflight_autosave()
 				s->save_lock.store(lock, std::memory_order_release);
 			return;
 		}
-		if (saving != 0 && contended && lock != nullptr && lock == s->save_lock.load(std::memory_order_acquire))
+		if (saving != 0 && lock != nullptr && lock == s->save_lock.load(std::memory_order_acquire))
 		{
-			s->reload_contended_on_save_lock.store(true, std::memory_order_release);
+			if (contended)
+				s->reload_contended_on_save_lock.store(true, std::memory_order_release);
 			SetEvent(s->finish_save);
 		}
 	};

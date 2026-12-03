@@ -2158,10 +2158,16 @@ bool CustomShader::compile(char type, wchar_t *filename, const wstring *wname [[
 	found = false;
 	if (!namespace_path->empty() && GetActiveConfigDirectory(wpath, ARRAYSIZE(wpath)))
 	{
-		wcscat(wpath, namespace_path->c_str());
-		wcscat(wpath, filename);
-		if (GetFileAttributes(wpath) != INVALID_FILE_ATTRIBUTES)
-			found = true;
+		const size_t base_len = wcslen(wpath);
+		const size_t ns_len = namespace_path->size();
+		const size_t file_len = wcslen(filename);
+		if (ns_len < ARRAYSIZE(wpath) - base_len && file_len < ARRAYSIZE(wpath) - base_len - ns_len)
+		{
+			wmemcpy(wpath + base_len, namespace_path->c_str(), ns_len);
+			wmemcpy(wpath + base_len + ns_len, filename, file_len + 1);
+			if (GetFileAttributes(wpath) != INVALID_FILE_ATTRIBUTES)
+				found = true;
+		}
 	}
 	if (!found)
 	{
@@ -2170,7 +2176,14 @@ bool CustomShader::compile(char type, wchar_t *filename, const wstring *wname [[
 			LogOverlay(LOG_DIRE, "CustomShader::compile: GetActiveConfigDirectory failed\n");
 			goto err;
 		}
-		wcscat(wpath, filename);
+		const size_t base_len = wcslen(wpath);
+		const size_t file_len = wcslen(filename);
+		if (file_len >= ARRAYSIZE(wpath) - base_len)
+		{
+			LogOverlayW(LOG_WARNING, L"Shader path exceeds MAX_PATH: %ls%ls\n", wpath, filename);
+			goto err;
+		}
+		wmemcpy(wpath + base_len, filename, file_len + 1);
 	}
 
 	f = CreateFile(wpath, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
