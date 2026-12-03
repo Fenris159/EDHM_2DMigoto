@@ -64,7 +64,7 @@ class MutationEngineRuntimeExeTests(unittest.TestCase):
 
     def test_happy_path_deduplicates_baseline_and_restored_and_records_evidence(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             config, target, originals, exe = self._make_fixture(root)
             calls: list[tuple[tuple[str, ...], str]] = []
 
@@ -134,7 +134,7 @@ class MutationEngineRuntimeExeTests(unittest.TestCase):
             ("missing-run-marker", ProcessResult(1, "unexpected early exit\n")),
         ):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary)
+                root = Path(temporary).resolve()
                 config, target, originals, exe = self._make_fixture(root)
                 rebuilds = 0
 
@@ -162,7 +162,7 @@ class MutationEngineRuntimeExeTests(unittest.TestCase):
 
     def test_failed_mutant_build_restores_production_binary(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             config, target, originals, exe = self._make_fixture(root)
             rebuilds = 0
 
@@ -188,7 +188,7 @@ class MutationEngineRuntimeExeTests(unittest.TestCase):
 
     def test_timed_out_mutant_build_retains_partial_log_and_restores_production(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             config, target, originals, exe = self._make_fixture(root)
             timeout_error = subprocess.TimeoutExpired(
                 list(target.build_command),
@@ -229,7 +229,7 @@ class MutationEngineRuntimeExeTests(unittest.TestCase):
 
     def test_unwritable_timeout_log_preserves_unsafe_cleanup_marker_and_quarantines(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             config, target, originals, exe = self._make_fixture(root)
             timeout_error = subprocess.TimeoutExpired(
                 list(target.build_command),
@@ -270,7 +270,7 @@ class MutationEngineRuntimeExeTests(unittest.TestCase):
 
     def test_failed_restoration_quarantines_exe_and_preserves_original_error(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             config, target, originals, exe = self._make_fixture(root)
 
             def fake_executor(command, log_path: Path) -> ProcessResult:
@@ -295,7 +295,7 @@ class MutationEngineRuntimeExeTests(unittest.TestCase):
 
     def test_failed_restoration_after_detected_mutations_raises_and_quarantines(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             config, target, originals, exe = self._make_fixture(root)
 
             def fake_executor(command, log_path: Path) -> ProcessResult:
@@ -386,7 +386,7 @@ class MutationEngineProxyFrameTests(unittest.TestCase):
     def test_happy_path_scoped_mutations_deduplication_and_receipt_schemas(self):
         for schema in ("unified", "legacy"):
             with self.subTest(schema=schema), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary)
+                root = Path(temporary).resolve()
                 config, target, source, original_bytes, dll = self._make_fixture(root)
                 calls: list[tuple[tuple[str, ...], str]] = []
                 seen_mutated_sources: dict[str, str] = {}
@@ -479,7 +479,7 @@ class MutationEngineProxyFrameTests(unittest.TestCase):
         )
         for label, runner_rc, receipt, output in scenarios:
             with self.subTest(label=label), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary)
+                root = Path(temporary).resolve()
                 config, target, source, original_bytes, dll = self._make_fixture(root)
                 rebuilds = 0
 
@@ -511,7 +511,7 @@ class MutationEngineProxyFrameTests(unittest.TestCase):
     def test_failed_and_timed_out_mutant_builds_restore_d3d11_dll(self):
         for mode in ("build-fails", "build-times-out"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary)
+                root = Path(temporary).resolve()
                 config, target, source, original_bytes, dll = self._make_fixture(root)
                 timeout_error = subprocess.TimeoutExpired(
                     list(target.build_command),
@@ -554,7 +554,7 @@ class MutationEngineProxyFrameTests(unittest.TestCase):
 
     def test_failed_restoration_and_unsafe_timeout_quarantine_d3d11_dll(self):
         with self.subTest(mode="restoration-rebuild-fails"), tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             config, target, source, original_bytes, dll = self._make_fixture(root)
 
             def fake_executor(command, log_path: Path) -> ProcessResult:
@@ -584,7 +584,7 @@ class MutationEngineProxyFrameTests(unittest.TestCase):
             self.assertEqual(source.read_bytes(), original_bytes)
 
         with self.subTest(mode="unsafe-timeout-unwritable-log"), tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             config, target, source, original_bytes, dll = self._make_fixture(root)
             timeout_error = subprocess.TimeoutExpired(
                 list(target.build_command),
@@ -620,7 +620,7 @@ class MutationEngineProxyFrameTests(unittest.TestCase):
             self.assertEqual(source.read_bytes(), original_bytes)
 
         with self.subTest(mode="restored-case-fails"), tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             config, target, source, original_bytes, dll = self._make_fixture(root)
             rebuilt = False
 
@@ -658,7 +658,7 @@ class MutationEngineProxyFrameTests(unittest.TestCase):
 class MutationSpecAndCatalogTests(unittest.TestCase):
     def test_single_match_enforced_before_modifying_files(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary).resolve()
             source = root / "sample.cpp"
             original = b"void a() { dup(); }\nvoid b() { dup(); }\n"
             source.write_bytes(original)
@@ -777,7 +777,7 @@ class MutationSpecAndCatalogTests(unittest.TestCase):
 
     def test_failed_baseline_restores_or_quarantines_untrusted_binary(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary).resolve()
+            root = Path(temporary).resolve().resolve()
             src = root / "source.cpp"
             src.write_bytes(b"int ok = 1;\n")
             exe = root / "RuntimeTests.exe"
@@ -811,7 +811,7 @@ class MutationSpecAndCatalogTests(unittest.TestCase):
 
     def test_failed_quarantine_unlink_warns_instead_of_claiming_quarantine(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary).resolve()
+            root = Path(temporary).resolve().resolve()
             src = root / "source.cpp"
             src.write_bytes(b"int ok = 1;\n")
             # A non-empty directory at the artifact path causes Path.unlink to raise OSError/PermissionError.
