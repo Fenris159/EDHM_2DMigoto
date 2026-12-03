@@ -1292,6 +1292,14 @@ void metadata_queries_do_not_extend_pool_lifetime()
 	require(target.ParseTarget(L"poolstatic[0]", true, &config_namespace, nullptr), "static pool target was rejected");
 	require(target.BindFlags(&fixture.state) == D3D11_BIND_VERTEX_BUFFER,
 	        "metadata query replaced a statically resolved element with its template");
+	auto &persist_src = make_pool(L"poolpersistsrc", 1.0f);
+	auto &persist_dst = make_pool(L"poolpersistdst", 2.0f);
+	persist_src.variable_template->flags = VariableFlags::PERSIST;
+	persist_dst.variable_template->flags = VariableFlags::PERSIST;
+	const size_t registered_before = GetPersistentSettingsStore().RegisteredVariableCount();
+	persist_dst.CopyMetadataFrom(persist_src);
+	require(GetPersistentSettingsStore().RegisteredVariableCount() == registered_before,
+	        "CopyMetadataFrom registered an internal pool variable_template for persistence");
 	fixture.require_no_errors();
 }
 
@@ -2054,7 +2062,8 @@ void reload_waits_for_an_inflight_autosave()
 		HANDLE save_ready = nullptr;
 		HANDLE finish_save = nullptr;
 		std::atomic<DWORD> saving_thread{0};
-		std::atomic<bool> reload_acquired_lock{false};
+		std::atomic<const void *> save_lock{nullptr};
+		std::atomic<bool> reload_contended_on_save_lock{false};
 
 		SyncState() = default;
 		SyncState(const SyncState &) = delete;
@@ -2074,13 +2083,19 @@ void reload_waits_for_an_inflight_autosave()
 	require(sync.save_ready && sync.finish_save, "save boundary events unavailable");
 	PersistentSettingsFileOps ops{};
 	ops.context = &sync;
-	ops.before_lock = [](void *ctx) noexcept
+	ops.before_lock = [](const void *lock, bool contended, void *ctx) noexcept
 	{
 		auto *s = static_cast<SyncState *>(ctx);
 		const DWORD saving = s->saving_thread.load(std::memory_order_acquire);
-		if (saving != 0 && GetCurrentThreadId() != saving)
+		if (saving != 0 && GetCurrentThreadId() == saving)
 		{
-			s->reload_acquired_lock.store(true, std::memory_order_release);
+			if (!contended)
+				s->save_lock.store(lock, std::memory_order_release);
+			return;
+		}
+		if (saving != 0 && contended && lock != nullptr && lock == s->save_lock.load(std::memory_order_acquire))
+		{
+			s->reload_contended_on_save_lock.store(true, std::memory_order_release);
 			SetEvent(s->finish_save);
 		}
 	};
@@ -2131,8 +2146,8 @@ void reload_waits_for_an_inflight_autosave()
 	worker.join();
 	if (save_error)
 		std::rethrow_exception(save_error);
-	require(saved && sync.reload_acquired_lock.load(std::memory_order_acquire),
-	        "in-flight save/lock synchronization failed");
+	require(saved && sync.reload_contended_on_save_lock.load(std::memory_order_acquire),
+	        "reload did not contend on the active autosave SRWLOCK");
 	require(command_list_globals.at(L"$known").fval == 7.0f, "reload read the file before the autosave committed");
 	require(file_contents(files.user).find("$known = 7") != std::string::npos,
 	        "autosave did not preserve its snapshot");
@@ -4211,8 +4226,47 @@ void verifies_swap_chain_frame_coordinator_invariants()
 	require(adapter.pre_count == 1 && adapter.post_count == 1, "secondary chain advanced primary frame");
 
 	core.RetireChain(&primary_tag);
+
+	// A chain whose frame thread is already established (e.g. T1) must not claim
+	// ownership when rejected on a different thread (T2), leaving replacement
+	// chains free to acquire ownership.
+	SwapChainFrameCoordinatorCore::RecordFrameThread(secondary_state, 1);
+	adapter.thread_id = 2;
 	core.ExecuteOuterPresent(&secondary_tag, secondary_state, false, adapter);
-	require(adapter.pre_count == 2 && adapter.post_count == 2, "retired primary did not allow replacement chain");
+	require(adapter.pre_count == 1 && adapter.post_count == 1 && core.PrimaryOwner() == nullptr,
+	        "thread-rejected secondary chain claimed primary ownership");
+
+	SwapChainFrameState replacement_state;
+	int replacement_tag = 0;
+	require(core.RegisterChain(&replacement_tag, replacement_state, true),
+	        "replacement chain could not claim ownership after thread-rejected secondary");
+	adapter.thread_id = 3;
+	core.ExecuteOuterPresent(&replacement_tag, replacement_state, false, adapter);
+	require(adapter.pre_count == 2 && adapter.post_count == 2,
+	        "replacement chain did not advance frame after primary retirement");
+
+	core.RetireChain(&replacement_tag);
+	adapter.thread_id = 1;
+	core.ExecuteOuterPresent(&secondary_tag, secondary_state, false, adapter);
+	require(adapter.pre_count == 3 && adapter.post_count == 3,
+	        "secondary chain did not acquire ownership on its established frame thread");
+
+	// When TLS slot allocation is unavailable (SetThreadOuterChain returns false),
+	// the first outer Present must still run primary frame actions while nested
+	// Presents remain suppressed.
+	struct NoTlsPresentAdapter : FakePresentAdapter
+	{
+		bool SetThreadOuterChain(void *) noexcept
+		{
+			return false;
+		}
+	} no_tls_adapter;
+	no_tls_adapter.thread_id = 1;
+	no_tls_adapter.core = &core;
+	no_tls_adapter.forward_state = &secondary_state;
+	core.ExecuteOuterPresent(&secondary_tag, secondary_state, false, no_tls_adapter);
+	require(no_tls_adapter.pre_count == 1 && no_tls_adapter.post_count == 1 && no_tls_adapter.result_count == 2,
+	        "TLS-unavailable fallback failed to preserve primary frame actions or suppress direct Present");
 }
 
 }

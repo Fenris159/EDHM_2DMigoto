@@ -145,13 +145,13 @@ class SwapChainFrameCoordinatorCore
 	{
 		if (!chain || thread_id == 0 || !state.owner_tracked_.load(std::memory_order_acquire))
 			return false;
-		if (!owner_slot_->TryClaim(chain))
-			return false;
 		uint32_t established_thread = state.frame_thread_.load(std::memory_order_acquire);
 		if (established_thread == 0)
 			state.frame_thread_.compare_exchange_strong(established_thread, thread_id, std::memory_order_acq_rel,
 			                                            std::memory_order_acquire);
 		if (established_thread != 0 && established_thread != thread_id)
+			return false;
+		if (!owner_slot_->TryClaim(chain))
 			return false;
 		return true;
 	}
@@ -242,9 +242,9 @@ class SwapChainFrameCoordinatorCore
 	  public:
 		ScopedOuterFrame(SwapChainFrameState &state, PresentAdapter &adapter, void *chain) noexcept
 		    : state_(state), adapter_(adapter), previous_chain_(adapter.GetThreadOuterChain()),
-		      tls_updated_(adapter.SetThreadOuterChain(chain))
+		      tls_updated_(adapter.SetThreadOuterChain(chain)),
+		      prior_active_(state_.active_outer_frames_.fetch_add(1, std::memory_order_acq_rel))
 		{
-			state_.active_outer_frames_.fetch_add(1, std::memory_order_acq_rel);
 		}
 		~ScopedOuterFrame() noexcept
 		{
@@ -259,7 +259,7 @@ class SwapChainFrameCoordinatorCore
 
 		bool IsTopLevel() const noexcept
 		{
-			return tls_updated_ && previous_chain_ == nullptr;
+			return tls_updated_ ? (previous_chain_ == nullptr) : (prior_active_ == 0);
 		}
 
 	  private:
@@ -267,6 +267,7 @@ class SwapChainFrameCoordinatorCore
 		PresentAdapter &adapter_;
 		void *previous_chain_;
 		bool tls_updated_;
+		uint32_t prior_active_;
 	};
 
 	template <typename PresentAdapter> static auto InvokeProtectedPresent(PresentAdapter &adapter)

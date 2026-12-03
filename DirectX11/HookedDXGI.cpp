@@ -519,7 +519,7 @@ void wrap_swap_chain(HackerDevice *hackerDevice, IDXGISwapChain **ppSwapChain,
 }
 
 static void wrap_factory2_swap_chain(_In_ HackerDevice *hackerDevice, _Inout_ IDXGISwapChain1 **ppSwapChain,
-                                     _In_opt_ const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreenDesc)
+                                     _In_opt_ const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreenDesc [[maybe_unused]])
 {
 	HackerContext *hackerContext = nullptr;
 	HackerSwapChain *hackerSwapChain = nullptr;
@@ -533,8 +533,6 @@ static void wrap_factory2_swap_chain(_In_ HackerDevice *hackerDevice, _Inout_ ID
 
 	// Future work: Upscaling
 	hackerSwapChain = new HackerSwapChain(origSwapChain, hackerDevice, hackerContext);
-
-	RecordFullscreenSwapChain(origSwapChain, fullscreenDesc && !fullscreenDesc->Windowed);
 
 	// When creating a new swapchain, we can assume this is the game creating
 	// the most important object, and return the wrapped swapchain to the game

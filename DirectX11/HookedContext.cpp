@@ -69,6 +69,28 @@ static CRITICAL_SECTION context_map_lock;
 static struct ID3D11DeviceContext1Vtbl orig_vtable;
 
 static VtableHookOnce hooks_once;
+static INIT_ONCE context_map_lock_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL WINAPI init_context_map_lock(PINIT_ONCE, PVOID, PVOID *)
+{
+	InitializeCriticalSectionPretty(&context_map_lock);
+	return TRUE;
+}
+
+static void ensure_context_map_lock()
+{
+	InitOnceExecuteOnce(&context_map_lock_once, &init_context_map_lock, nullptr, nullptr);
+}
+
+void register_hooked_context_alias(ID3D11DeviceContext1 *orig_context, ID3D11DeviceContext1 *hacker_context)
+{
+	if (!hooks_once.IsInstalled() || !orig_context || !hacker_context)
+		return;
+
+	EnterCriticalSectionPretty(&context_map_lock);
+	context_map[orig_context] = hacker_context;
+	LeaveCriticalSection(&context_map_lock);
+}
 
 ID3D11DeviceContext1 *lookup_hooked_context(ID3D11DeviceContext1 *orig_context)
 {
@@ -129,9 +151,13 @@ static ULONG STDMETHODCALLTYPE Release(ID3D11DeviceContext1 *This)
 		ref = ID3D11DeviceContext1_Release(hacker_context);
 		if (!ref)
 		{
-			i = context_map.find(This);
-			if (i != context_map.end() && i->second == hacker_context)
-				context_map.erase(i);
+			for (auto it = context_map.begin(); it != context_map.end();)
+			{
+				if (it->second == hacker_context)
+					it = context_map.erase(it);
+				else
+					++it;
+			}
 		}
 	}
 	else
@@ -2482,13 +2508,13 @@ static bool supports_context1(ID3D11DeviceContext1 *context)
 	return false;
 }
 
-static void install_hooks(ID3D11DeviceContext1 *context)
+static bool install_hooks(ID3D11DeviceContext1 *context)
 {
 	// Hooks should only be installed once as they will affect all contexts.
-	hooks_once.Execute(
-	    [context]
+	return hooks_once.Execute(
+	    [context]() -> bool
 	    {
-		    InitializeCriticalSectionPretty(&context_map_lock);
+		    ensure_context_map_lock();
 
 		    // Probe whether the underlying context actually implements
 		    // ID3D11DeviceContext1 so downlevel ID3D11DeviceContext vtables are
@@ -2695,6 +2721,13 @@ static void install_hooks(ID3D11DeviceContext1 *context)
 			    installer.HookSlot(orig_vtable.ClearView, context->lpVtbl->ClearView, ClearView);
 			    installer.HookSlot(orig_vtable.DiscardView1, context->lpVtbl->DiscardView1, DiscardView1);
 		    }
+
+		    if (installer.Failed())
+		    {
+			    installer.Rollback();
+			    return false;
+		    }
+		    return true;
 	    });
 }
 
@@ -4359,12 +4392,14 @@ static CONST_VTBL struct ID3D11DeviceContext1Vtbl trampoline_vtable = {
 
 ID3D11DeviceContext1 *hook_context(ID3D11DeviceContext1 *orig_context, ID3D11DeviceContext1 *hacker_context)
 {
+	if (!install_hooks(orig_context))
+		return nullptr;
+
 	auto *trampoline_context = new ID3D11DeviceContext1Trampoline();
 	trampoline_context->lpVtbl = &trampoline_vtable;
 	trampoline_context->orig_this = orig_context;
 	trampoline_context->hacker_this = hacker_context;
 
-	install_hooks(orig_context);
 	EnterCriticalSectionPretty(&context_map_lock);
 	context_map[orig_context] = hacker_context;
 	LeaveCriticalSection(&context_map_lock);

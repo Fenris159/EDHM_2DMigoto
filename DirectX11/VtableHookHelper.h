@@ -51,7 +51,15 @@ class VtableHookOnce
 	template <typename Fn> static BOOL WINAPI InvokeCallback(PINIT_ONCE, PVOID parameter, PVOID *)
 	{
 		auto *ctx = static_cast<CallbackContext<Fn> *>(parameter);
-		(*ctx->fn)();
+		if constexpr (std::is_same_v<decltype((*ctx->fn)()), bool>)
+		{
+			if (!(*ctx->fn)())
+				return FALSE;
+		}
+		else
+		{
+			(*ctx->fn)();
+		}
 		ctx->self->installed_.store(true, std::memory_order_release);
 		return TRUE;
 	}
@@ -85,12 +93,19 @@ template <typename HookMgr> class VtableHookInstaller
 	{
 		static_assert(sizeof(OrigFn) == sizeof(void *), "COM vtable slot must be pointer-sized");
 		if (target_fn == nullptr || detour_fn == nullptr)
+		{
+			failed_ = true;
 			return false;
+		}
 
 		void *const target_addr = reinterpret_cast<void *>(target_fn);
+		void *const slot_storage = reinterpret_cast<void *>(&orig_slot);
+		void *previous_ptr = nullptr;
+		std::memcpy(&previous_ptr, slot_storage, sizeof(previous_ptr));
 		if (void *const existing_trampoline = FindTrampoline(target_addr))
 		{
 			orig_slot = reinterpret_cast<OrigFn>(existing_trampoline);
+			slot_backups_.push_back({slot_storage, previous_ptr});
 			return true;
 		}
 
@@ -99,7 +114,6 @@ template <typename HookMgr> class VtableHookInstaller
 		// Populate orig_slot in place so the hook library writes the trampoline
 		// before patching the target prologue, avoiding any window where a
 		// concurrent call through the detour sees the pre-hook address.
-		void *const slot_storage = reinterpret_cast<void *>(&orig_slot);
 		const DWORD err = hook_mgr_.Hook(&hook_id, static_cast<LPVOID *>(slot_storage), target_addr,
 		                                 reinterpret_cast<LPVOID>(detour_fn));
 		void *written_trampoline = nullptr;
@@ -107,11 +121,28 @@ template <typename HookMgr> class VtableHookInstaller
 		if (err != ERROR_SUCCESS || written_trampoline == nullptr)
 		{
 			orig_slot = previous_slot;
+			failed_ = true;
 			return false;
 		}
 
-		hooked_targets_.push_back({target_addr, written_trampoline});
+		hooked_targets_.push_back({target_addr, written_trampoline, hook_id});
+		slot_backups_.push_back({slot_storage, previous_ptr});
 		return true;
+	}
+
+	bool Failed() const noexcept
+	{
+		return failed_;
+	}
+
+	void Rollback() noexcept
+	{
+		for (auto it = hooked_targets_.rbegin(); it != hooked_targets_.rend(); ++it)
+			hook_mgr_.Unhook(it->hook_id);
+		for (auto it = slot_backups_.rbegin(); it != slot_backups_.rend(); ++it)
+			std::memcpy(it->slot_storage, &it->previous_ptr, sizeof(it->previous_ptr));
+		hooked_targets_.clear();
+		slot_backups_.clear();
 	}
 
 	size_t HookedTargetCount() const noexcept
@@ -124,6 +155,13 @@ template <typename HookMgr> class VtableHookInstaller
 	{
 		void *target_addr;
 		void *orig_trampoline;
+		SIZE_T hook_id;
+	};
+
+	struct SlotBackup
+	{
+		void *slot_storage;
+		void *previous_ptr;
 	};
 
 	void *FindTrampoline(void *target_addr) const noexcept
@@ -138,4 +176,6 @@ template <typename HookMgr> class VtableHookInstaller
 
 	HookMgr &hook_mgr_;
 	std::vector<HookedTarget> hooked_targets_;
+	std::vector<SlotBackup> slot_backups_;
+	bool failed_ = false;
 };

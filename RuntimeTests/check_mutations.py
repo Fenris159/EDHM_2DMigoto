@@ -88,8 +88,8 @@ def get_mutations(root: Path = ROOT) -> tuple[MutationSpec, ...]:
         MutationSpec(
             "pool-metadata",
             command_list,
-            "custom_resource = metadata_query.Overlay().ResolvePoolResource(custom_resource_pool, id, false, true);",
-            "custom_resource = custom_resource_pool->GetResource(id, false, false, false);",
+            "metadata_query.Overlay().ResolvePoolResource(custom_resource_pool, id, false, true);",
+            "custom_resource_pool->GetResource(id, false, false, false);",
         ),
         MutationSpec(
             "pool-identifiers",
@@ -323,7 +323,7 @@ def get_mutations(root: Path = ROOT) -> tuple[MutationSpec, ...]:
         MutationSpec(
             "settings-save-reload",
             settings_store,
-            "\tstore_.AcquireSaveLock();\n\tlock_held_ = true;",
+            "\tsave_lock_.emplace(store_);",
             "\t// Deliberate break: skip synchronization with an in-flight autosave.",
         ),
         MutationSpec(
@@ -465,11 +465,12 @@ def get_mutations(root: Path = ROOT) -> tuple[MutationSpec, ...]:
 
 
 def build_config(root: Path = ROOT) -> SuiteConfig:
+    resolved_root = Path(root).resolve()
     return SuiteConfig(
-        root=root,
-        output_dir=root / ".quality" / "runtime-mutations",
-        target=RuntimeTestsExeTarget.default(root),
-        mutations=get_mutations(root),
+        root=resolved_root,
+        output_dir=resolved_root / ".quality" / "runtime-mutations",
+        target=RuntimeTestsExeTarget.default(resolved_root),
+        mutations=get_mutations(resolved_root),
     )
 
 

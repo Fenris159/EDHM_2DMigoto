@@ -82,11 +82,12 @@ def get_mutations(root: Path = ROOT) -> tuple[MutationSpec, ...]:
 
 
 def build_config(root: Path = ROOT) -> SuiteConfig:
+    resolved_root = Path(root).resolve()
     return SuiteConfig(
-        root=root,
-        output_dir=root / ".quality" / "proxy-frame-mutations",
-        target=ProxyFrameDllTarget.default(root),
-        mutations=get_mutations(root),
+        root=resolved_root,
+        output_dir=resolved_root / ".quality" / "proxy-frame-mutations",
+        target=ProxyFrameDllTarget.default(resolved_root),
+        mutations=get_mutations(resolved_root),
         extra_cases=("controls1",),
         exist_ok=False,
         success_message="All proxy frame mutations detected; clean production rebuilt and passes.",

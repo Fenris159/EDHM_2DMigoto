@@ -752,6 +752,96 @@ class MutationSpecAndCatalogTests(unittest.TestCase):
             ("flow", "controls", "flow1", "controls1"),
         )
 
+    def test_relative_checkout_root_resolves_target_and_output_paths(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary).resolve()
+            checkout = parent / "checkout"
+            checkout.mkdir()
+            previous_cwd = Path.cwd()
+            try:
+                import os
+
+                os.chdir(parent)
+                rel_root = Path("checkout")
+                rt_config = check_mutations.build_config(rel_root)
+                proxy_config = check_proxy_frame_mutations.build_config(rel_root)
+                self.assertEqual(rt_config.root, checkout)
+                self.assertTrue(rt_config.output_dir.is_absolute())
+                self.assertTrue(rt_config.target.exe.is_absolute())
+                self.assertEqual(proxy_config.root, checkout)
+                self.assertTrue(proxy_config.target.dll.is_absolute())
+                self.assertTrue(proxy_config.target.test_exe.is_absolute())
+                self.assertTrue(proxy_config.target.fixture_dll.is_absolute())
+            finally:
+                os.chdir(previous_cwd)
+
+    def test_failed_baseline_restores_or_quarantines_untrusted_binary(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            src = root / "source.cpp"
+            src.write_bytes(b"int ok = 1;\n")
+            exe = root / "RuntimeTests.exe"
+            exe.write_bytes(b"stale-mutant-binary")
+            target = RuntimeTestsExeTarget.default(root, exe=exe)
+            config = SuiteConfig(
+                root=root,
+                output_dir=root / "out",
+                target=target,
+                mutations=(MutationSpec("alpha", src, "int ok = 1;", "int ok = 0;"),),
+            )
+            calls: list[str] = []
+
+            def fake_executor(command, log_path):
+                del command
+                calls.append(log_path.name)
+                if log_path.name == "alpha-baseline.log":
+                    return ProcessResult(1, "RUN alpha\nFAIL stale mutant\n")
+                if log_path.name == "restored-build.log":
+                    return ProcessResult(1, "rebuild failed")
+                return ProcessResult(0, "")
+
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                with self.assertRaisesRegex(RuntimeError, "Baseline must pass before mutation: alpha"):
+                    run_suite(config, executor=fake_executor)
+
+            self.assertEqual(calls, ["alpha-baseline.log", "restored-build.log"])
+            self.assertFalse(exe.exists())
+            self.assertIn("Production binary quarantined after cleanup failure", stderr.getvalue())
+
+    def test_failed_quarantine_unlink_warns_instead_of_claiming_quarantine(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            src = root / "source.cpp"
+            src.write_bytes(b"int ok = 1;\n")
+            # A non-empty directory at the artifact path causes Path.unlink to raise OSError/PermissionError.
+            locked_artifact = root / "d3d11.dll"
+            locked_artifact.mkdir()
+            (locked_artifact / "held").write_bytes(b"locked")
+            target = RuntimeTestsExeTarget.default(root, exe=locked_artifact)
+            config = SuiteConfig(
+                root=root,
+                output_dir=root / "out",
+                target=target,
+                mutations=(MutationSpec("alpha", src, "int ok = 1;", "int ok = 0;"),),
+            )
+
+            def fake_executor(command, log_path):
+                del command
+                if log_path.name == "alpha-baseline.log":
+                    return ProcessResult(1, "FAIL baseline")
+                return ProcessResult(1, "rebuild failed")
+
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                with self.assertRaisesRegex(RuntimeError, "Baseline must pass before mutation: alpha"):
+                    run_suite(config, executor=fake_executor)
+
+            err_text = stderr.getvalue()
+            self.assertNotIn("Production binary quarantined after cleanup failure", err_text)
+            self.assertIn("untrusted production artifacts could not be quarantined", err_text)
+            self.assertIn(str(locked_artifact), err_text)
+
 
 if __name__ == "__main__":
     unittest.main()

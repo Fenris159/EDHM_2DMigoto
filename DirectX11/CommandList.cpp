@@ -42,13 +42,17 @@ void CommandListVariable::SetValue(float value)
 
 void CommandListVariable::CopyStateFrom(const CommandListVariable &src)
 {
-	GetPersistentSettingsStore().UpdateVariableRegistration(this,
-	                                                        [this, &src]() -> bool
-	                                                        {
-		                                                        fval.store(src.fval.load());
-		                                                        flags = src.flags;
-		                                                        return !!(flags & VariableFlags::PERSIST);
-	                                                        });
+	auto &settings_store = GetPersistentSettingsStore();
+	settings_store.WithVariablesLock(
+	    [&]
+	    {
+		    const bool was_persist = !!(flags & VariableFlags::PERSIST);
+		    const bool now_persist = !!(src.flags & VariableFlags::PERSIST);
+		    fval.store(src.fval.load());
+		    flags = src.flags;
+		    if (now_persist != was_persist)
+			    settings_store.SetVariableRegisteredLocked(this, now_persist);
+	    });
 }
 
 static std::vector<CommandList *> registered_command_lists;
@@ -2152,10 +2156,8 @@ bool CustomShader::compile(char type, wchar_t *filename, const wstring *wname [[
 	// for a file relative to the config it came from
 	// first, then try relative to the 3DMigoto directory:
 	found = false;
-	if (!namespace_path->empty())
+	if (!namespace_path->empty() && GetActiveConfigDirectory(wpath, ARRAYSIZE(wpath)))
 	{
-		GetModuleFileName(migoto_handle, wpath, MAX_PATH);
-		wcsrchr(wpath, L'\\')[1] = 0;
 		wcscat(wpath, namespace_path->c_str());
 		wcscat(wpath, filename);
 		if (GetFileAttributes(wpath) != INVALID_FILE_ATTRIBUTES)
@@ -2163,12 +2165,11 @@ bool CustomShader::compile(char type, wchar_t *filename, const wstring *wname [[
 	}
 	if (!found)
 	{
-		if (!GetModuleFileName(migoto_handle, wpath, MAX_PATH))
+		if (!GetActiveConfigDirectory(wpath, ARRAYSIZE(wpath)))
 		{
-			LogOverlay(LOG_DIRE, "CustomShader::compile: GetModuleFileName failed\n");
+			LogOverlay(LOG_DIRE, "CustomShader::compile: GetActiveConfigDirectory failed\n");
 			goto err;
 		}
-		wcsrchr(wpath, L'\\')[1] = 0;
 		wcscat(wpath, filename);
 	}
 
@@ -7125,9 +7126,13 @@ void CustomResourcePool::CopyMetadataFrom(const CustomResourcePool &src)
 	if (resource_template && src.resource_template)
 		resource_template->CopyMetadataFrom(*src.resource_template);
 
-	// Copy variable template.
+	// Copy variable template state directly; internal pool templates are never
+	// registered in command_list_globals or PersistentSettingsStore.
 	if (variable_template && src.variable_template)
-		variable_template->CopyStateFrom(*src.variable_template);
+	{
+		variable_template->fval.store(src.variable_template->fval.load());
+		variable_template->flags = src.variable_template->flags;
+	}
 
 	spatial_radius = src.spatial_radius;
 
@@ -9580,14 +9585,15 @@ D3D11_BIND_FLAG ResourceCopyTarget::BindFlags(CommandListState *state, D3D11_RES
 	{
 		// Metadata queries must not allocate a lazy pool element or refresh its
 		// expiration before an unless_null copy can decide to leave it alone.
-		const CustomResource *custom_resource = GetCustomResource(nullptr);
 		if (state && pool_dynamic_index_expression && custom_resource_pool)
 		{
 			const PoolPreviewOverlay::QueryScope metadata_query(*state);
 			const float id = pool_dynamic_index_expression->evaluate(state);
-			custom_resource = metadata_query.Overlay().ResolvePoolResource(custom_resource_pool, id, false, true);
+			const CustomResource *preview =
+			    metadata_query.Overlay().ResolvePoolResource(custom_resource_pool, id, false, true);
+			return CustomResourceBindFlagsOf(preview, misc_flags);
 		}
-		return CustomResourceBindFlagsOf(custom_resource, misc_flags);
+		return CustomResourceBindFlagsOf(GetCustomResource(nullptr), misc_flags);
 	}
 	case ResourceCopyTargetType::THIS_RESOURCE:
 		if (state)

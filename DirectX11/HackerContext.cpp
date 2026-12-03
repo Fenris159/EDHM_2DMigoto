@@ -191,7 +191,9 @@ void HackerContext::HookContext()
 	// interface which we use in place of mOrigContext1 to call the real
 	// original context, thereby side stepping the problem that calling the
 	// old mOrigContext1 would be hooked and call back into us endlessly:
-	mOrigContext1 = hook_context(mOrigContext1, this);
+	ID3D11DeviceContext1 *trampoline = hook_context(mOrigContext1, this);
+	if (trampoline)
+		mOrigContext1 = trampoline;
 }
 
 // -----------------------------------------------------------------------------
@@ -1383,6 +1385,10 @@ HRESULT STDMETHODCALLTYPE HackerContext::QueryInterface(
 			*ppvObject = this;
 			LogDebug("  return HackerContext(%s@%p) wrapper of %p\n", type_name(this), this, mRealOrigContext1);
 		}
+		else if (*ppvObject)
+		{
+			register_hooked_context_alias(reinterpret_cast<ID3D11DeviceContext1 *>(*ppvObject), this);
+		}
 	}
 	else if (riid == __uuidof(ID3D11DeviceContext1))
 	{
@@ -1397,11 +1403,16 @@ HRESULT STDMETHODCALLTYPE HackerContext::QueryInterface(
 
 		// For Batman: TellTale games, they call this to fetch the DeviceContext1.
 		// In wrapped mode we are already an ID3D11DeviceContext1, so return self.
-		// In hooked mode keep the native hooked ID3D11DeviceContext1 pointer.
+		// In hooked mode keep the native hooked ID3D11DeviceContext1 pointer and
+		// register it in context_map in case COM returned a distinct interface pointer.
 		if (!IsHooked())
 		{
 			*ppvObject = this;
 			LogDebug("  return HackerContext(%s@%p) wrapper of %p\n", type_name(this), this, mRealOrigContext1);
+		}
+		else if (*ppvObject)
+		{
+			register_hooked_context_alias(reinterpret_cast<ID3D11DeviceContext1 *>(*ppvObject), this);
 		}
 	}
 

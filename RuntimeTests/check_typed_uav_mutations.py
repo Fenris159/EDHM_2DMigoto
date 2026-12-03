@@ -111,11 +111,12 @@ def get_mutations(root: Path = ROOT) -> tuple[MutationSpec, ...]:
 
 
 def build_config(root: Path = ROOT) -> SuiteConfig:
+    resolved_root = Path(root).resolve()
     return SuiteConfig(
-        root=root,
-        output_dir=root / ".quality" / "typed-uav-mutations",
-        target=RuntimeTestsExeTarget.default(root),
-        mutations=get_mutations(root),
+        root=resolved_root,
+        output_dir=resolved_root / ".quality" / "typed-uav-mutations",
+        target=RuntimeTestsExeTarget.default(resolved_root),
+        mutations=get_mutations(resolved_root),
     )
 
 

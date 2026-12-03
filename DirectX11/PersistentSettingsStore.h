@@ -4,7 +4,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #ifdef _WIN32
@@ -57,7 +59,7 @@ struct PersistentSettingsFileOps
 	using OpenWriteFn = FILE *(*)(const wchar_t *path, void *context);
 	using ReplaceFileFn = bool (*)(const wchar_t *temporary, const wchar_t *destination, void *context);
 	using DeleteFileFn = bool (*)(const wchar_t *path, bool allow_missing, void *context);
-	using BeforeLockFn = void (*)(void *context);
+	using BeforeLockFn = void (*)(const void *lock, bool contended, void *context);
 
 	OpenWriteFn open_write = nullptr;
 	ReplaceFileFn replace_file = nullptr;
@@ -106,13 +108,27 @@ class PersistentSettingsStore
 		const PersistentSettingsStore &store_;
 	};
 
+	class ScopedSaveLock
+	{
+	  public:
+		explicit ScopedSaveLock(PersistentSettingsStore &store) noexcept;
+		~ScopedSaveLock() noexcept;
+		ScopedSaveLock(const ScopedSaveLock &) = delete;
+		ScopedSaveLock &operator=(const ScopedSaveLock &) = delete;
+		ScopedSaveLock(ScopedSaveLock &&) = delete;
+		ScopedSaveLock &operator=(ScopedSaveLock &&) = delete;
+
+	  private:
+		PersistentSettingsStore &store_;
+	};
+
 	// RAII transaction serializing preflight wipe/save -> config load ->
 	// post-reload cleanup rewrite under the store's explicit SRWLOCK.
 	// Failed preflight preserves pending values and signals cancellation.
 	class ReloadTransaction
 	{
 	  public:
-		~ReloadTransaction() noexcept;
+		~ReloadTransaction() noexcept = default;
 		ReloadTransaction(const ReloadTransaction &) = delete;
 		ReloadTransaction &operator=(const ReloadTransaction &) = delete;
 		ReloadTransaction(ReloadTransaction &&) = delete;
@@ -131,7 +147,7 @@ class PersistentSettingsStore
 		ReloadTransaction(PersistentSettingsStore &store, bool &cancelled, float now_seconds);
 
 		PersistentSettingsStore &store_;
-		bool lock_held_ = false;
+		std::optional<ScopedSaveLock> save_lock_;
 		bool cancelled_ = false;
 	};
 
@@ -290,18 +306,6 @@ class PersistentSettingsStore
 	void ClearVariablesLocked();
 	void SetVariableRegisteredLocked(CommandListVariable *variable, bool persistent);
 
-	// Atomically mutates a variable under the registry lock and reconciles its
-	// persistent registration according to the boolean returned by the callback.
-	template <typename Fn>
-	void UpdateVariableRegistration(CommandListVariable *variable, Fn &&mutate_and_return_is_persistent)
-	{
-		if (!variable)
-			return;
-		const VariablesLockGuard lock(*this);
-		const bool now_persistent = mutate_and_return_is_persistent();
-		SetVariableRegisteredLocked(variable, now_persistent);
-	}
-
 	// Atomic persistence operations.
 	bool Save(float now_seconds);
 	bool Save();
@@ -317,20 +321,6 @@ class PersistentSettingsStore
 	void ResetFileOps() noexcept;
 
   private:
-	class ScopedSaveLock
-	{
-	  public:
-		explicit ScopedSaveLock(PersistentSettingsStore &store) noexcept;
-		~ScopedSaveLock() noexcept;
-		ScopedSaveLock(const ScopedSaveLock &) = delete;
-		ScopedSaveLock &operator=(const ScopedSaveLock &) = delete;
-		ScopedSaveLock(ScopedSaveLock &&) = delete;
-		ScopedSaveLock &operator=(ScopedSaveLock &&) = delete;
-
-	  private:
-		PersistentSettingsStore &store_;
-	};
-
 	friend PersistentSettingsStore &GetPersistentSettingsStore() noexcept;
 	explicit PersistentSettingsStore(bool bind_runtime_globals) noexcept;
 
@@ -359,6 +349,7 @@ class PersistentSettingsStore
 	std::wstring user_config_path_;
 	PersistentSettingsState unknown_state_;
 	std::vector<CommandListVariable *> owned_variables_;
+	std::unordered_set<const CommandListVariable *> owned_variables_set_;
 	PersistentSettingsFileOps file_ops_{};
 	std::atomic<PersistentSettingsFileOps::BeforeLockFn> before_lock_fn_{nullptr};
 	std::atomic<void *> before_lock_context_{nullptr};

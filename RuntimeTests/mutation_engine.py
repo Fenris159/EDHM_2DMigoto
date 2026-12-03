@@ -225,8 +225,8 @@ class RuntimeTestsExeTarget:
     rebuild_command: tuple[str, ...]
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "root", Path(self.root))
-        object.__setattr__(self, "exe", Path(self.exe))
+        object.__setattr__(self, "root", Path(self.root).resolve())
+        object.__setattr__(self, "exe", Path(self.exe).resolve())
         object.__setattr__(self, "build_command", tuple(self.build_command))
         object.__setattr__(self, "rebuild_command", tuple(self.rebuild_command))
 
@@ -240,7 +240,7 @@ class RuntimeTestsExeTarget:
         configuration: str = "Release",
         platform: str = "x64",
     ) -> RuntimeTestsExeTarget:
-        root_path = Path(root)
+        root_path = Path(root).resolve()
         return cls(
             root=root_path,
             exe=exe or (root_path / ".quality" / "runtime-tests" / platform / configuration / "RuntimeTests.exe"),
@@ -310,10 +310,10 @@ class ProxyFrameDllTarget:
     python_executable: str = sys.executable
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "root", Path(self.root))
-        object.__setattr__(self, "dll", Path(self.dll))
-        object.__setattr__(self, "test_exe", Path(self.test_exe))
-        object.__setattr__(self, "fixture_dll", Path(self.fixture_dll))
+        object.__setattr__(self, "root", Path(self.root).resolve())
+        object.__setattr__(self, "dll", Path(self.dll).resolve())
+        object.__setattr__(self, "test_exe", Path(self.test_exe).resolve())
+        object.__setattr__(self, "fixture_dll", Path(self.fixture_dll).resolve())
         object.__setattr__(self, "build_command", tuple(self.build_command))
         object.__setattr__(self, "rebuild_command", tuple(self.rebuild_command))
 
@@ -329,7 +329,7 @@ class ProxyFrameDllTarget:
         configuration: str = "Release",
         platform: str = "x64",
     ) -> ProxyFrameDllTarget:
-        root_path = Path(root)
+        root_path = Path(root).resolve()
         product_dir = "x32" if platform == "Win32" else platform
         return cls(
             root=root_path,
@@ -427,8 +427,8 @@ class SuiteConfig:
     success_message: str = "All mutations detected; restored production behavior passes."
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "root", Path(self.root))
-        object.__setattr__(self, "output_dir", Path(self.output_dir))
+        object.__setattr__(self, "root", Path(self.root).resolve())
+        object.__setattr__(self, "output_dir", Path(self.output_dir).resolve())
         object.__setattr__(self, "mutations", tuple(self.mutations))
         object.__setattr__(self, "extra_cases", tuple(self.extra_cases))
         if not self.mutations:
@@ -461,12 +461,15 @@ def _write_evidence(output_dir: Path, evidence: Sequence[dict[str, Any]]) -> Non
     )
 
 
-def _quarantine_artifacts(paths: Sequence[Path]) -> None:
+def _quarantine_artifacts(paths: Sequence[Path]) -> list[tuple[Path, OSError]]:
+    failures: list[tuple[Path, OSError]] = []
     for path in paths:
         try:
             path.unlink(missing_ok=True)
         except OSError as error:
+            failures.append((path, error))
             print(f"Unable to quarantine {path}: {error}", file=sys.stderr)
+    return failures
 
 
 def _restore_production(
@@ -510,13 +513,21 @@ def _restore_production(
             config.target.verify_passing(case, result, log_path=restored_log, phase="restored")
     except BaseException as restoration_failure:
         # A restored checkout must never retain a binary built from a mutant.
-        _quarantine_artifacts(config.target.quarantine_paths)
+        failed_removals = _quarantine_artifacts(config.target.quarantine_paths)
         if original_failure is None:
             raise
-        print(
-            f"Production binary quarantined after cleanup failure: {restoration_failure}",
-            file=sys.stderr,
-        )
+        if failed_removals:
+            untrusted = ", ".join(str(path) for path, _ in failed_removals)
+            print(
+                f"Cleanup failed ({restoration_failure}) and untrusted production artifacts could not be "
+                f"quarantined: {untrusted}",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"Production binary quarantined after cleanup failure: {restoration_failure}",
+                file=sys.stderr,
+            )
 
 
 def run_suite(
@@ -617,7 +628,7 @@ def run_suite(
         original_failure = error
         raise
     finally:
-        if workspace_mutated:
+        if workspace_mutated or original_failure is not None:
             _restore_production(
                 originals=originals,
                 cases=cases,

@@ -57,6 +57,11 @@ static bool GetMigotoDirectory(wchar_t *path, size_t path_size)
 	return true;
 }
 
+bool GetActiveConfigDirectory(wchar_t *path, size_t path_size)
+{
+	return GetMigotoDirectory(path, path_size);
+}
+
 static void EnsureConfiguredDirectory(const char *label, const wchar_t *path)
 {
 	if (!path || !path[0])

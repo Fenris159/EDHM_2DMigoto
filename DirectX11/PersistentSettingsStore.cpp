@@ -128,8 +128,7 @@ PersistentSettingsStore::ReloadTransaction::ReloadTransaction(PersistentSettings
                                                               float now_seconds)
     : store_(store)
 {
-	store_.AcquireSaveLock();
-	lock_held_ = true;
+	save_lock_.emplace(store_);
 
 	// Failed saves or wipes must not be followed by a reload that discards
 	// pending in-memory values and replaces them with the previous disk file.
@@ -137,12 +136,6 @@ PersistentSettingsStore::ReloadTransaction::ReloadTransaction(PersistentSettings
 	const bool save_ok = wipe_ok && store_.SaveLocked(now_seconds);
 	cancelled_ = !save_ok;
 	cancelled = cancelled_;
-}
-
-PersistentSettingsStore::ReloadTransaction::~ReloadTransaction() noexcept
-{
-	if (lock_held_)
-		store_.ReleaseSaveLock();
 }
 
 bool PersistentSettingsStore::ReloadTransaction::CommitPostLoad(float now_seconds)
@@ -166,8 +159,18 @@ PersistentSettingsStore::PersistentSettingsStore(bool bind_runtime_globals) noex
 
 void PersistentSettingsStore::AcquireSaveLock() noexcept
 {
-	if (const auto hook = before_lock_fn_.load(std::memory_order_acquire))
-		hook(before_lock_context_.load(std::memory_order_acquire));
+	const auto hook = before_lock_fn_.load(std::memory_order_acquire);
+	if (!hook)
+	{
+		AcquireSRWLockExclusive(&save_lock_);
+		return;
+	}
+	if (TryAcquireSRWLockExclusive(&save_lock_))
+	{
+		hook(&save_lock_, false, before_lock_context_.load(std::memory_order_acquire));
+		return;
+	}
+	hook(&save_lock_, true, before_lock_context_.load(std::memory_order_acquire));
 	AcquireSRWLockExclusive(&save_lock_);
 }
 
@@ -339,14 +342,15 @@ void PersistentSettingsStore::RegisterVariableLocked(CommandListVariable *variab
 {
 	if (!variable)
 		return;
-	auto &vars = VariablesStorage();
-	if (std::find(vars.begin(), vars.end(), variable) == vars.end())
-		vars.push_back(variable);
+	if (owned_variables_set_.insert(variable).second)
+		VariablesStorage().push_back(variable);
 }
 
 void PersistentSettingsStore::UnregisterVariableLocked(const CommandListVariable *variable)
 {
 	if (!variable)
+		return;
+	if (owned_variables_set_.erase(variable) == 0)
 		return;
 	auto &vars = VariablesStorage();
 	const auto it = std::find(vars.begin(), vars.end(), variable);
@@ -357,6 +361,7 @@ void PersistentSettingsStore::UnregisterVariableLocked(const CommandListVariable
 void PersistentSettingsStore::ClearVariablesLocked()
 {
 	VariablesStorage().clear();
+	owned_variables_set_.clear();
 }
 
 void PersistentSettingsStore::SetVariableRegisteredLocked(CommandListVariable *variable, bool persistent)

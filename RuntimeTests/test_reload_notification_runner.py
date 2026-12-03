@@ -511,7 +511,14 @@ class ProxyChainRunnerCliTests(unittest.TestCase):
             receipt = run_proxy_chain_tests.main(argv, process_runner=fake_runner)
             self.assertEqual(receipt["target_machine"], 0x014C)
             self.assertTrue(all(cmd[0] == "wine" for cmd in commands))
+            self.assertEqual(
+                [c["case"] for c in receipt["cases"]],
+                ["standalone-shutdown", "chain-shutdown", "standalone-unload"],
+            )
             self.assertTrue(all(c["passed"] for c in receipt["cases"]))
+            for case_record in receipt["cases"][:2]:
+                self.assertEqual(case_record["completion_bytes"], "")
+                self.assertFalse(case_record["retained_release_completed"])
 
 
 if __name__ == "__main__":

@@ -79,4 +79,5 @@ bool get_namespaced_section_name_lower(const wstring *section, const wstring *in
 bool get_section_namespace(const wchar_t *section, wstring *ret);
 wstring get_namespaced_var_name_lower(const wstring var, const wstring *ini_namespace);
 
+bool GetActiveConfigDirectory(wchar_t *path, size_t path_size);
 CommandListVariable *RegisterGlobalVariable(const wstring &name, float *fval, VariableFlags flags);
