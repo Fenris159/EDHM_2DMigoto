@@ -1,163 +1,134 @@
 """Verify regression sensitivity against real native runtime behavior."""
 
-import hashlib
-import json
-from pathlib import Path
-import subprocess
-import sys
+from __future__ import annotations
 
-from process_tree import run as run_process
+from pathlib import Path
+
+from mutation_engine import MutationSpec, RuntimeTestsExeTarget, SuiteConfig, run_suite
 
 
 ROOT = Path(__file__).resolve().parent.parent
-OUTPUT = ROOT / ".quality" / "runtime-mutations"
-EXE = ROOT / ".quality" / "runtime-tests" / "x64" / "Release" / "RuntimeTests.exe"
-BUILD = [
-    "msbuild",
-    "DirectX11/RuntimeTests.vcxproj",
-    "-property:Configuration=Release",
-    "-property:Platform=x64",
-    f"-property:SolutionDir={ROOT}/",
-    "-property:EdhmStrictBuild=true",
-    "-target:Build",
-    "-nodeReuse:false",
-    "-verbosity:minimal",
-    "-restore:false",
-]
 
 
-def run(command, log_name):
-    try:
-        result = run_process(command, cwd=ROOT, capture_output=True, timeout=300)
-    except subprocess.TimeoutExpired as error:
-        try:
-            (OUTPUT / log_name).write_bytes((error.stdout or b"") + (error.stderr or b""))
-        except OSError as log_error:
-            print(f"Unable to retain partial timeout log: {log_error}", file=sys.stderr)
-        raise
-    output = result.stdout + result.stderr
-    (OUTPUT / log_name).write_bytes(output)
-    return result.returncode, output.decode(errors="replace")
-
-
-def native_case(mutation):
-    return mutation.split("--", 1)[0]
-
-
-def verify_baselines(mutations):
-    for case, _, _, _ in mutations:
-        baseline_exit, _ = run([str(EXE), native_case(case)], f"{case}-baseline.log")
-        if baseline_exit:
-            raise RuntimeError(f"Baseline must pass before mutation: {case}")
-
-
-def get_mutations(command_list, settings, profiling):
-    return [
-        (
+def get_mutations(root: Path = ROOT) -> tuple[MutationSpec, ...]:
+    directx = root / "DirectX11"
+    command_list = directx / "CommandList.cpp"
+    pool_preview_overlay = directx / "PoolPreviewOverlay.h"
+    view_resolver = directx / "ResourceViewResolver.cpp"
+    settings = directx / "IniHandler.cpp"
+    settings_store = directx / "PersistentSettingsStore.cpp"
+    config_session = directx / "ConfigurationSession.cpp"
+    profiling = directx / "profiling.cpp"
+    resource_hash = directx / "ResourceHash.cpp"
+    globals_header = directx / "globals.h"
+    context_header = directx / "HackerContext.h"
+    frame_analysis = directx / "FrameAnalysis.cpp"
+    return (
+        MutationSpec(
             "empty-groups",
             command_list,
             '\tif (tree->tokens.empty())\n\t\tthrow CommandListSyntaxError(L"Expression inside parentheses must not be empty", 0);',
             "",
         ),
-        (
+        MutationSpec(
             "resource-final-release",
-            ROOT / "DirectX11" / "ResourceHash.cpp",
+            resource_hash,
             "\t\t\tG->mResources.erase(resource);",
             "\t\t\t// Deliberate break: leave stale metadata after final release.",
         ),
-        (
+        MutationSpec(
             "resource-retirement--state",
-            ROOT / "DirectX11" / "ResourceHash.cpp",
+            resource_hash,
             "resource_registry_active.store(false);",
             "resource_registry_active.store(true);",
         ),
-        (
+        MutationSpec(
             "resource-retirement--owner",
-            ROOT / "DirectX11" / "globals.h",
+            globals_header,
             "\t\tRetireResourceRegistry();",
             "\t\t// Deliberate break: destroy registry without retiring callbacks.",
         ),
-        (
+        MutationSpec(
             "leading-dot",
             command_list,
             "std::isdigit(remain[0]) || remain[0] == L'.'",
             "std::isdigit(remain[0])",
         ),
-        (
+        MutationSpec(
             "pending-save",
-            settings,
-            '\tG->gSettingsSaveTime = G->gTime;',
-            '\tG->gSettingsSaveTime = G->gTime;\n\tG->user_config_dirty = 0;',
+            settings_store,
+            "\tlast_save_time_.store(now_seconds, std::memory_order_relaxed);\n\tif (!NeedsSave())\n\t\treturn true;",
+            "\tlast_save_time_.store(now_seconds, std::memory_order_relaxed);\n\tif (!NeedsSave())\n\t\treturn true;\n\tdirty_flags_.store(0u, std::memory_order_relaxed);",
         ),
-        (
+        MutationSpec(
             "pool-reset",
             command_list,
             "src.type == ResourceCopyTargetType::POOL || src.type == ResourceCopyTargetType::EMPTY",
             "src.type == ResourceCopyTargetType::POOL",
         ),
-        (
+        MutationSpec(
             "constant-stride",
             command_list,
             "new_desc.StructureByteStride = 0;",
             "new_desc.StructureByteStride = 8;",
         ),
-        (
+        MutationSpec(
             "reference-order",
             command_list,
             "DeferBindFlagsPropagation(src_custom_resource, dst.GetCustomResource(nullptr));",
             "DeferBindFlagsPropagation(nullptr, nullptr);",
         ),
-        (
+        MutationSpec(
             "reference-cycles",
             command_list,
             "return pool->PropagateFlags(extra_bind_flags, extra_misc_flags);",
             "return pool->PropagateFlags(extra_bind_flags, extra_misc_flags);\n"
             "\tmisc_flags = (D3D11_RESOURCE_MISC_FLAG)(misc_flags | extra_misc_flags);",
         ),
-        (
+        MutationSpec(
             "pool-metadata",
             command_list,
-            "custom_resource =\n\t\t\t    state->pool_metadata_preview->GetPool(custom_resource_pool)->GetResource(id, false, false, true);",
+            "custom_resource = metadata_query.Overlay().ResolvePoolResource(custom_resource_pool, id, false, true);",
             "custom_resource = custom_resource_pool->GetResource(id, false, false, false);",
         ),
-        (
+        MutationSpec(
             "pool-identifiers",
             command_list,
             "const size_t pool_length = FindResourceCopyTargetTokenEnd(remain, 1);",
             "const size_t pool_length = FindVariableTokenEnd(remain, 1);",
         ),
-        (
+        MutationSpec(
             "store-values",
             command_list,
             "copy_end = ((value_end + stride - 1) / stride) * stride;",
             "copy_offset = value_offset;\n\t\tcopy_end = value_end;",
         ),
-        (
+        MutationSpec(
             "store-views",
             command_list,
             "src_resource.Attach(src.GetResource(state, src_view.GetAddressOf(), nullptr, nullptr, nullptr, nullptr, nullptr));",
             "src_resource.Attach(src.GetResource(state, src_view.GetAddressOf(), nullptr, nullptr, nullptr, nullptr, nullptr));\n"
             "\tif (src_view)\n\t\tsrc_view->AddRef();",
         ),
-        (
+        MutationSpec(
             "store-failure",
             command_list,
             'LogInfo("StoreCommand: Failed to acquire readback buffer\\n");',
             'LogInfo("StoreCommand: Failed to acquire readback buffer\\n");\n\t\tvar->fval = 0;',
         ),
-        (
+        MutationSpec(
             "region-copy",
             command_list,
             "UINT buf_dst_size = region_size;",
             "UINT buf_dst_size = 0;",
         ),
-        (
+        MutationSpec(
             "region-views",
             command_list,
-            "!region_size && !(options & ResourceCopyOptions::RAW_VIEW) && src_view &&",
-            "!(options & ResourceCopyOptions::RAW_VIEW) && src_view &&",
+            "view_request.allow_source_view_reuse = !region_size && !has_custom_overrides;",
+            "view_request.explicit_region = false;\n\t\tview_request.allow_source_view_reuse = !has_custom_overrides;",
         ),
-        (
+        MutationSpec(
             "region-cb",
             command_list,
             "buf_src_size = region_extent;",
@@ -165,367 +136,345 @@ def get_mutations(command_list, settings, profiling):
             "\t\tif (src.type == ResourceCopyTargetType::CONSTANT_BUFFER)\n"
             "\t\t\tbuf_dst_size = min(buf_dst_size, 256U);",
         ),
-        (
+        MutationSpec(
             "settings-lifecycle",
-            settings,
-            "persistent_settings_state.Remember(*key, value);",
-            'persistent_settings_state.Remember(L"$wrong", value);',
+            settings_store,
+            "unknown_state_.Remember(name, value);",
+            'unknown_state_.Remember(L"$wrong", value);',
         ),
-        (
+        MutationSpec(
             "settings-atomic",
-            settings,
-            "if (failed)\n\t{\n\t\tDeleteFileW(temporary);",
+            settings_store,
+            "if (failed)\n\t{\n\t\tDeleteFileImpl(temporary, true);",
             "if (failed)\n\t{\n"
             "\t\tHANDLE damaged = CreateFileW(destination, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, "
             "nullptr, TRUNCATE_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);\n"
             "\t\tif (damaged != INVALID_HANDLE_VALUE)\n\t\t\tCloseHandle(damaged);\n"
-            "\t\tDeleteFileW(temporary);",
+            "\t\tDeleteFileImpl(temporary, true);",
         ),
-        (
+        MutationSpec(
             "constants-order",
             settings,
             'ParseCommandList(L"Constants", &G->constants_command_list, &G->post_constants_command_list, nullptr);',
             'ParseCommandList(L"Constants", &G->constants_command_list, &G->post_constants_command_list, nullptr);\n'
-            '\tstd::reverse(G->constants_command_list.commands.begin(), G->constants_command_list.commands.end());',
+            "\tstd::reverse(G->constants_command_list.commands.begin(), G->constants_command_list.commands.end());",
         ),
-        (
+        MutationSpec(
             "ini-sections",
             settings,
             "if (warn_duplicates == 2)",
             "if (warn_duplicates != 2)",
         ),
-        (
+        MutationSpec(
             "if-conditions",
             command_list,
             "if (expression.evaluate(state) != 0.0f)",
             "if (expression.evaluate(state) == 0.0f)",
         ),
-        (
+        MutationSpec(
             "expression-grammar",
             command_list,
             "transform_operators_recursive(&tree, exponent_operators, ARRAYSIZE(exponent_operators), true, false);",
             "transform_operators_recursive(&tree, exponent_operators, ARRAYSIZE(exponent_operators), false, false);",
         ),
-        (
+        MutationSpec(
             "profiling-collections",
             profiling,
             "Profiling::text.clear();\n\tProfiling::clear();\n}",
             "Profiling::text.clear();\n}",
         ),
-        (
+        MutationSpec(
             "profiling-reload",
-            settings,
+            config_session,
             "// Drop profiling pointers before parsing can replace command storage.\n\tProfiling::clear();",
             "// Deliberate break: retain old profiling pointers during reload.",
         ),
-        (
+        MutationSpec(
             "matching-diagnostics",
-            ROOT / "DirectX11" / "ResourceHash.cpp",
+            resource_hash,
             "if (matches->empty() || G->fuzzy_match_alongside_hash)",
             "if (matches->empty())",
         ),
-        (
+        MutationSpec(
             "view-reuse",
-            command_list,
-            "return typed;",
-            "return {};",
+            view_resolver,
+            "\treturn typed;\n}",
+            "\treturn {};\n}",
         ),
-        (
+        MutationSpec(
             "view-descriptors",
-            command_list,
-            "if (!SameViewDesc(actual, expected))",
-            "if (actual.Format == DXGI_FORMAT_UNKNOWN && !SameViewDesc(actual, expected))",
+            view_resolver,
+            "if (!ResourceViewResolver::SameViewDesc(actual, expected))",
+            "if (actual.Format == DXGI_FORMAT_UNKNOWN && !ResourceViewResolver::SameViewDesc(actual, expected))",
         ),
-        (
+        MutationSpec(
             "view-cache-metadata",
-            command_list,
-            "*cached_view_parameters == requested_view",
-            "cached_view_parameters->target == requested_view.target",
+            view_resolver,
+            "if (key_.has_value() && *key_ == requested_key && ResourceViewResolver::ViewMatchesResource(view_, resource))\n"
+            "\t\t{\n\t\t\tif (Profiling::mode == Profiling::Mode::SUMMARY)",
+            "if (key_.has_value() && key_->target_kind == requested_key.target_kind && ResourceViewResolver::ViewMatchesResource(view_, resource))\n"
+            "\t\t{\n\t\t\tif (Profiling::mode == Profiling::Mode::SUMMARY)",
         ),
-        (
+        MutationSpec(
             "view-ownership",
-            command_list,
-            "return typed;",
-            "typed->AddRef();\n\treturn typed;",
+            view_resolver,
+            "\treturn typed;\n}",
+            "\ttyped->AddRef();\n\treturn typed;\n}",
         ),
-        (
+        MutationSpec(
             "view-failure",
             command_list,
-            "const auto type = EffectiveViewTarget(&dst, state);",
-            "const auto type = dst_custom_resource ? EffectiveViewTarget(&dst, state) : ResourceCopyTargetType::CUSTOM_RESOURCE;",
+            "if (!resolved_view && ResourceViewResolver::RequiresPipelineView(effective_target))\n\t\treturn;",
+            "if (!resolved_view && dst_custom_resource && ResourceViewResolver::RequiresPipelineView(effective_target))\n\t\treturn;",
         ),
-        (
-            'region-cb-small',
+        MutationSpec(
+            "region-cb-small",
             command_list,
-            'else if (buf_dst_size)',
-            'else if (buf_dst_size && offset)',
+            "else if (buf_dst_size)",
+            "else if (buf_dst_size && offset)",
         ),
-        (
-            'view-clear',
-            command_list,
-            'if (!view || !clear_unknown_view(view, state))',
-            'if (!view)',
+        MutationSpec(
+            "view-clear",
+            view_resolver,
+            "\t\tif (!explicit_dsv)\n"
+            "\t\t{\n"
+            "\t\t\tMicrosoft::WRL::ComPtr<ID3D11UnorderedAccessView> uav;\n"
+            "\t\t\tif (SUCCEEDED(existing_view->QueryInterface(IID_PPV_ARGS(&uav))))\n"
+            "\t\t\t\treturn WritableClearView{WritableViewKind::UnorderedAccess, ResolvedView::Owned(uav.Detach())};\n"
+            "\t\t}\n"
+            "\t}",
+            "\t\tif (!explicit_dsv)\n"
+            "\t\t{\n"
+            "\t\t\tMicrosoft::WRL::ComPtr<ID3D11UnorderedAccessView> uav;\n"
+            "\t\t\tif (SUCCEEDED(existing_view->QueryInterface(IID_PPV_ARGS(&uav))))\n"
+            "\t\t\t\treturn WritableClearView{WritableViewKind::UnorderedAccess, ResolvedView::Owned(uav.Detach())};\n"
+            "\t\t}\n"
+            "\t\treturn {};\n"
+            "\t}",
         ),
-        (
+        MutationSpec(
             "pool-learned-flags",
             command_list,
-            "const CustomResource *custom_resource = resolved ? resolved : GetCustomResource(nullptr);",
+            "const CustomResource *custom_resource = resolved_dst.resource;",
             "const CustomResource *custom_resource = GetCustomResource(nullptr);",
         ),
-        (
-            'pool-scalar-precedence',
+        MutationSpec(
+            "pool-scalar-precedence",
             command_list,
             "if (pool_length && remain[pool_length - 1] == L']')",
-            'if (pool_length)',
+            "if (pool_length)",
         ),
-        (
-            'view-this-cache',
+        MutationSpec(
+            "view-this-cache",
             command_list,
-            'else if (cached_view_parameters && *cached_view_parameters == requested_view &&',
-            'else if (dst.type != ResourceCopyTargetType::THIS_RESOURCE && cached_view_parameters && *cached_view_parameters == requested_view &&',
+            "const bool allow_cache = !(options & ResourceCopyOptions::NO_VIEW_CACHE) && !src.forbid_view_cache;",
+            "const bool allow_cache = dst.type != ResourceCopyTargetType::THIS_RESOURCE && !(options & ResourceCopyOptions::NO_VIEW_CACHE) && !src.forbid_view_cache;",
         ),
-        (
+        MutationSpec(
             "profiling-zero-frame",
             profiling,
             "if (freeze || !frames)",
             "if (freeze)",
         ),
-        (
+        MutationSpec(
             "profiling-zero-frame--commands",
             profiling,
             "if (freeze || !frames)\n\t\treturn;",
             "if (freeze || !frames)\n\t{\n\t\tfor (auto *command : command_lists_cmd_profiling)\n"
             "\t\t\tcommand->pre_executions = 0;\n\t\treturn;\n\t}",
         ),
-        (
+        MutationSpec(
             "settings-deferred",
             settings,
             "\tGetUserConfigPath(migoto_path);",
             "\tif (G->gConfigInitialized || !G->gSkipEarlyIncludesLoad)\n\t\tGetUserConfigPath(migoto_path);",
         ),
-        (
+        MutationSpec(
             "settings-save-update",
-            settings,
+            settings_store,
             "pending.committed = true;",
-            "G->user_config_dirty = 0;\n\tpending.committed = true;",
+            "dirty_flags_.store(0u, std::memory_order_relaxed);\n\tpending.committed = true;",
         ),
-        (
+        MutationSpec(
             "region-vertex-bytes",
             command_list,
             "src_box.right = *src_offset + copy_size;",
             "src_box.right = *src_offset;",
         ),
-        (
+        MutationSpec(
             "view-clear-integer",
-            command_list,
-            "if (!clear_uav_uint && !clear_depth && !clear_stencil)",
-            "if (!clear_depth && !clear_stencil)",
+            view_resolver,
+            "if (!explicit_uav_uint && !explicit_dsv)",
+            "if (!explicit_dsv)",
         ),
-        (
+        MutationSpec(
             "metadata-static-variable",
-            command_list,
-            "\tif (static_pool_variable && state && state->pool_metadata_query)\n"
-            "\t\treturn state->pool_metadata_preview->GetVariable(static_pool_variable_owner, static_pool_variable);\n",
-            "",
+            pool_preview_overlay,
+            "\t\tif (state && state->pool_metadata_query && state->pool_preview_overlay)\n"
+            "\t\t\treturn state->pool_preview_overlay->ResolveVariable(owner, live_variable);\n",
+            "\t\t(void)state;\n\t\t(void)owner;\n",
         ),
-        (
+        MutationSpec(
             "settings-batch-reload",
-            ROOT / "DirectX11" / "HackerContext.h",
+            context_header,
             "struct DispatchContext\n{\n\tConfigurationReadLock configuration;",
             "struct DispatchContext\n{",
         ),
-        (
+        MutationSpec(
             "settings-save-reload",
-            settings,
-            "\tconst std::lock_guard<std::mutex> settings_lock(persistent_settings_save_mutex);",
+            settings_store,
+            "\tstore_.AcquireSaveLock();\n\tlock_held_ = true;",
             "\t// Deliberate break: skip synchronization with an in-flight autosave.",
         ),
-        (
+        MutationSpec(
             "view-clear-stencil",
-            command_list,
-            "if (!clear_uav_uint || clear_depth || clear_stencil)",
-            "if (!clear_uav_uint)",
+            view_resolver,
+            "const bool explicit_uav_uint = clear_spec.clear_uav_uint && !clear_spec.clear_depth && !clear_spec.clear_stencil;",
+            "const bool explicit_uav_uint = clear_spec.clear_uav_uint;",
         ),
-        (
+        MutationSpec(
             "analysis-reload--draw",
-            ROOT / "DirectX11" / "FrameAnalysis.cpp",
-            '\tconst ConfigurationReadLock configuration;\n\tupdate_per_draw_analyse_options();',
-            '\tupdate_per_draw_analyse_options();',
+            frame_analysis,
+            "\tconst ConfigurationReadLock configuration;\n\tupdate_per_draw_analyse_options();",
+            "\tupdate_per_draw_analyse_options();",
         ),
-        (
+        MutationSpec(
             "analysis-reload--update",
-            ROOT / "DirectX11" / "FrameAnalysis.cpp",
-            '\tconst ConfigurationReadLock configuration;\n\twchar_t filename[MAX_PATH];\n\tHRESULT hr;\n\n\tanalyse_options = G->cur_analyse_options;',
-            '\twchar_t filename[MAX_PATH];\n\tHRESULT hr;\n\n\tanalyse_options = G->cur_analyse_options;',
+            frame_analysis,
+            "\tconst ConfigurationReadLock configuration;\n\twchar_t filename[MAX_PATH];\n\tHRESULT hr;\n\n\tanalyse_options = G->cur_analyse_options;",
+            "\twchar_t filename[MAX_PATH];\n\tHRESULT hr;\n\n\tanalyse_options = G->cur_analyse_options;",
         ),
-        (
+        MutationSpec(
             "analysis-reload--explicit",
-            ROOT / "DirectX11" / "FrameAnalysis.cpp",
-            '\tconst ConfigurationReadLock configuration;\n\twchar_t filename[MAX_PATH];\n\tHRESULT hr;\n\n\tanalyse_options = options;',
-            '\twchar_t filename[MAX_PATH];\n\tHRESULT hr;\n\n\tanalyse_options = options;',
+            frame_analysis,
+            "\tconst ConfigurationReadLock configuration;\n\twchar_t filename[MAX_PATH];\n\tHRESULT hr;\n\n\tanalyse_options = options;",
+            "\twchar_t filename[MAX_PATH];\n\tHRESULT hr;\n\n\tanalyse_options = options;",
         ),
-        (
+        MutationSpec(
             "analysis-reload--playback",
-            ROOT / "DirectX11" / "FrameAnalysis.cpp",
-            '\tconst ConfigurationReadLock configuration;\n\tFrameAnalysisDeferredBuffersPtr deferred_buffers = nullptr;',
-            '\tFrameAnalysisDeferredBuffersPtr deferred_buffers = nullptr;',
+            frame_analysis,
+            "\tconst ConfigurationReadLock configuration;\n\tFrameAnalysisDeferredBuffersPtr deferred_buffers = nullptr;",
+            "\tFrameAnalysisDeferredBuffersPtr deferred_buffers = nullptr;",
         ),
-        (
+        MutationSpec(
             "missing-metadata",
             command_list,
             "*misc_flags = custom_resource ? custom_resource->misc_flags : static_cast<D3D11_RESOURCE_MISC_FLAG>(0);",
             "*misc_flags = custom_resource->misc_flags;",
         ),
-        (
+        MutationSpec(
             "nested-metadata",
-            command_list,
-            "const MetadataScope metadata(state->pool_metadata_query);",
-            "// Deliberate break: evaluate nested indexes with ordinary pool reads.",
+            pool_preview_overlay,
+            "\t\t\tstate_.pool_metadata_query = true;",
+            "\t\t\t// Deliberate break: evaluate nested indexes with ordinary pool reads.",
         ),
-        (
+        MutationSpec(
             "metadata-resource",
-            command_list,
-            "return state->pool_metadata_preview->GetPool(custom_resource_pool)\n\t\t\t\t\t\t\t      ->GetResource(id, template_lookup, false, assign);",
-            "return custom_resource_pool->resource_template;",
+            pool_preview_overlay,
+            "\t\tif (state && state->pool_metadata_query && state->pool_preview_overlay)\n"
+            "\t\t\treturn state->pool_preview_overlay->ResolvePoolResource(pool, id, template_lookup, is_assignment);",
+            "\t\tif (state && state->pool_metadata_query && state->pool_preview_overlay)\n"
+            "\t\t\treturn pool->resource_template;",
         ),
-        (
+        MutationSpec(
             "metadata-lazy-index",
-            command_list,
-            "element.resource->pool_index = static_cast<int>(pool_index);",
-            "element.resource->pool_index = metadata_preview ? -1 : static_cast<int>(pool_index);",
+            pool_preview_overlay,
+            "record->resource.pool_index = static_cast<int>(pool_index);",
+            "record->resource.pool_index = -1;",
         ),
-        (
+        MutationSpec(
             "metadata-fifo",
-            command_list,
-            "result->allocate_slot_on_missing = allocate_slot_on_missing;",
-            "result->allocate_slot_on_missing = false;",
+            pool_preview_overlay,
+            "preview.allocate_slot_on_missing = live_root.allocate_slot_on_missing;",
+            "preview.allocate_slot_on_missing = false;",
         ),
-        (
+        MutationSpec(
             "metadata-expiration",
-            command_list,
-            "result->last_expiration_run = last_expiration_run;",
-            "result->last_expiration_run = UINT32_MAX;",
+            pool_preview_overlay,
+            "preview.last_expiration_run = live_root.last_expiration_run;",
+            "preview.last_expiration_run = UINT32_MAX;",
         ),
-        (
+        MutationSpec(
             "metadata-resource-identity",
-            command_list,
-            "resource->AdoptMetadataResource(*preview);",
-            "static_cast<void>(preview);",
+            pool_preview_overlay,
+            "record->AdoptInto(*live_resource);",
+            "static_cast<void>(record);",
         ),
-        (
+        MutationSpec(
             "metadata-hot-identity",
-            command_list,
-            "\tif (preview.metadata_adopted || !preview.substantiated || resource != preview.metadata_original_resource ||\n\t    view != preview.metadata_original_view || device != preview.metadata_original_device ||\n\t    substantiated != preview.metadata_original_substantiated)\n\t\treturn;\n\tpreview.metadata_adopted = true;\n\t// Existing GPU objects and their live caches stay in place. Only\n\t// provisionally created or replaced runtime state needs transferring.\n\tif ((resource || view) && resource == preview.resource && view == preview.view)\n\t\treturn;\n",
-            "\tif (!preview.substantiated || resource != preview.metadata_original_resource ||\n\t    view != preview.metadata_original_view || device != preview.metadata_original_device ||\n\t    substantiated != preview.metadata_original_substantiated)\n\t\treturn;\n",
+            pool_preview_overlay,
+            "\t\t\tif (adopted || !resource.substantiated || live.resource != original_resource ||\n"
+            "\t\t\t    live.view != original_view || live.device != original_device ||\n"
+            "\t\t\t    live.substantiated != original_substantiated)\n"
+            "\t\t\t\treturn;\n"
+            "\t\t\tadopted = true;\n"
+            "\t\t\t// Existing GPU objects and their live caches stay in place. Only\n"
+            "\t\t\t// provisionally created or replaced runtime state needs transferring.\n"
+            "\t\t\tif ((live.resource || live.view) && live.resource == resource.resource && live.view == resource.view)\n"
+            "\t\t\t\treturn;\n",
+            "\t\t\tif (!resource.substantiated || live.resource != original_resource ||\n"
+            "\t\t\t    live.view != original_view || live.device != original_device ||\n"
+            "\t\t\t    live.substantiated != original_substantiated)\n"
+            "\t\t\t\treturn;\n",
         ),
-        (
+        MutationSpec(
             "metadata-cached-spatial",
-            command_list,
-            "cached.cached_data_offset = handle_info->cached_data_offset;",
+            pool_preview_overlay,
+            "cached.cached_data_offset = source.handle_info->cached_data_offset;",
             "cached.cached_data_offset = 0;",
         ),
-        (
+        MutationSpec(
             "metadata-static-pin",
-            command_list,
-            "if (owner && owner->ResolvePool() == owner && owner->MetadataResource(resource->pool_index) == resource)",
+            pool_preview_overlay,
+            "if (owner && owner->ResolvePool() == owner && PoolOwnsResource(*owner, live_resource))",
             "if (owner)",
         ),
-        (
+        MutationSpec(
             "metadata-alias",
-            command_list,
-            "\t\tCustomResourcePool *owner = resource->pool;\n\t\tif (owner && owner->ResolvePool() == owner && owner->MetadataResource(resource->pool_index) == resource)\n\t\t\treturn GetPool(owner)->MetadataResource(resource->pool_index);\n",
+            pool_preview_overlay,
+            "\t\tCustomResourcePool *owner = live_resource->pool;\n"
+            "\t\tif (owner && owner->ResolvePool() == owner && PoolOwnsResource(*owner, live_resource))\n"
+            "\t\t\treturn GetPool(owner)->ResourceForIndex(live_resource->pool_index);\n",
             "",
         ),
-        (
+        MutationSpec(
             "metadata-alias-expiration",
-            command_list,
-            "const MetadataCreationInfo created = preview.metadata_creation_info.value_or(",
-            "preview.metadata_creation_info.reset();\n\tconst MetadataCreationInfo created = preview.metadata_creation_info.value_or(",
+            pool_preview_overlay,
+            "const CreationInfo created = creation_info.value_or(",
+            "creation_info.reset();\n\t\t\tconst CreationInfo created = creation_info.value_or(",
         ),
-        (
+        MutationSpec(
             "metadata-alias-expiration--destination",
             command_list,
-            "state->pool_metadata_preview->ResolveDestination(this, resource);",
-            "static_cast<void>(resource);",
+            "\t\tCustomResource *custom_resource = resolved_dst.resource;\n\t\tif (!custom_resource)\n\t\t\treturn;\n",
+            "\t\tCustomResource *custom_resource = GetCustomResource(state, true);\n\t\tif (!custom_resource)\n\t\t\treturn;\n",
         ),
-        (
+        MutationSpec(
             "metadata-destination-key-spatial",
             command_list,
-            "state->pool_metadata_preview->RestoreDestination(this);",
-            "static_cast<void>(is_assignment);",
+            "\t\tresolved_dst.CommitDestinationKey();",
+            "\t\t// Deliberate break: skip destination key restoration.",
         ),
-        (
+        MutationSpec(
             "metadata-destination-key-fifo",
             command_list,
-            "state->pool_metadata_preview->RestoreDestination(this);",
-            "static_cast<void>(is_assignment);",
+            "\t\tresolved_dst.CommitDestinationKey();",
+            "\t\t// Deliberate break: skip destination key restoration.",
         ),
-    ]
+    )
 
 
-def restore_production(originals, mutations, evidence, original_failure):
-    try:
-        for path, content in originals.items():
-            path.write_bytes(content)
-        (OUTPUT / "results.json").write_text(json.dumps(evidence, indent=2) + "\n")
-        if getattr(original_failure, "process_tree_cleanup_failed", False):
-            raise RuntimeError("Build descendants could not be stopped; refusing to trust build outputs")
-        # Never reuse intermediate objects from an interrupted mutant build.
-        restored_build = ["-target:Rebuild" if argument == "-target:Build" else argument for argument in BUILD]
-        build_exit, _ = run(restored_build, "restored-build.log")
-        if build_exit:
-            raise RuntimeError("Restored production source did not build")
-        for case, _, _, _ in mutations:
-            exit_code, _ = run([str(EXE), native_case(case)], f"{case}-restored.log")
-            if exit_code:
-                raise RuntimeError(f"Restored production behavior failed: {case}")
-    except BaseException as restoration_failure:
-        # A restored checkout must never retain a binary built from a mutant.
-        EXE.unlink(missing_ok=True)
-        if original_failure is None:
-            raise
-        print(f"Production binary quarantined after cleanup failure: {restoration_failure}", file=sys.stderr)
+def build_config(root: Path = ROOT) -> SuiteConfig:
+    return SuiteConfig(
+        root=root,
+        output_dir=root / ".quality" / "runtime-mutations",
+        target=RuntimeTestsExeTarget.default(root),
+        mutations=get_mutations(root),
+    )
 
 
-def main(mutations=None):
-    OUTPUT.mkdir(parents=True, exist_ok=True)
-    command_list = ROOT / "DirectX11" / "CommandList.cpp"
-    settings = ROOT / "DirectX11" / "IniHandler.cpp"
-    if mutations is None:
-        mutations = get_mutations(command_list, settings, ROOT / "DirectX11" / "profiling.cpp")
-    originals = {path: path.read_bytes() for _, path, _, _ in mutations}
-    evidence = []
-    try:
-        verify_baselines(mutations)
-        for case, path, old, new in mutations:
-            original = originals[path].decode("utf-8").replace("\r\n", "\n")
-            if original.count(old) != 1:
-                raise RuntimeError(f"Mutation must match exactly one source location: {case}")
-            mutated = original.replace(old, new, 1).encode("utf-8")
-            path.write_bytes(mutated)
-            try:
-                build_exit, _ = run(BUILD, f"{case}-build.log")
-                if build_exit:
-                    raise RuntimeError(f"Mutation must compile successfully: {case}")
-                exit_code, output = run([str(EXE), native_case(case)], f"{case}-mutant.log")
-                if not exit_code or f"RUN {native_case(case)}" not in output:
-                    raise RuntimeError(f"Regression check did not detect mutation: {case}")
-                evidence.append(
-                    {
-                        "case": native_case(case),
-                        "mutation": case,
-                        "baseline_exit": 0,
-                        "mutant_exit": exit_code,
-                        "original_sha256": hashlib.sha256(originals[path]).hexdigest(),
-                        "mutant_sha256": hashlib.sha256(mutated).hexdigest(),
-                    }
-                )
-                print(f"Detected deliberate behavior break: {case} (exit {exit_code})", flush=True)
-            finally:
-                path.write_bytes(originals[path])
-    finally:
-        restore_production(originals, mutations, evidence, sys.exc_info()[1])
-    print("All mutations detected; restored production behavior passes.", flush=True)
+def main() -> None:
+    run_suite(build_config())
 
 
 if __name__ == "__main__":

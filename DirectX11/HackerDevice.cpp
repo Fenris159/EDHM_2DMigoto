@@ -17,7 +17,6 @@
 #include "FrameAnalysis.h"
 
 #include <D3Dcompiler.h>
-#include <d3d11_3.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -259,131 +258,9 @@ HackerDevice::HackerDevice(ID3D11Device1 *pDevice1, ID3D11DeviceContext1 *pConte
 	mOrigDevice1 = pDevice1;
 	mRealOrigDevice1 = pDevice1;
 	mOrigContext1 = pContext1;
-	InitializeTypedUavGuard();
+	mTypedUavGuard.Initialize(GetPassThroughOrigDevice1());
 	// Must be done after mOrigDevice1 is set:
 	mUnknown = register_hacker_device(this);
-}
-
-void HackerDevice::InitializeTypedUavGuard()
-{
-	auto *device = GetPassThroughOrigDevice1();
-	mTypedUavFeatureLevel = device->GetFeatureLevel();
-	mMaxTypedUavSlots =
-	    mTypedUavFeatureLevel >= D3D_FEATURE_LEVEL_11_1 ? D3D11_1_UAV_SLOT_COUNT : D3D11_PS_CS_UAV_REGISTER_COUNT;
-	D3D11_FEATURE_DATA_D3D11_OPTIONS2 options{};
-	mTypedUavLoadAdditionalFormats =
-	    SUCCEEDED(device->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS2, &options, sizeof(options))) &&
-	    options.TypedUAVLoadAdditionalFormats;
-	mGuardArmed.store(!mTypedUavLoadAdditionalFormats, std::memory_order_relaxed);
-	const bool rgba = SupportsTypedUavLoadFormat(DXGI_FORMAT_R32G32B32A32_FLOAT);
-	LogInfo("Typed UAV loads: feature_level=0x%x TypedUAVLoadAdditionalFormats=%u "
-	        "R32G32B32A32_FLOAT_UAV_TYPED_LOAD=%u guard_armed=%u\n",
-	        static_cast<UINT>(mTypedUavFeatureLevel), mTypedUavLoadAdditionalFormats, rgba,
-	        mGuardArmed.load(std::memory_order_relaxed));
-}
-
-bool HackerDevice::QueryTypedUavLoadFormat(DXGI_FORMAT format)
-{
-	D3D11_FEATURE_DATA_FORMAT_SUPPORT2 support{};
-	support.InFormat = format;
-	if (SUCCEEDED(
-	        GetPassThroughOrigDevice1()->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2, &support, sizeof(support))))
-		return (support.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD) != 0;
-	// Old runtimes may not implement FORMAT_SUPPORT2. Only the mandatory set is
-	// known in that case; optional formats must never inherit the OPTIONS2 bit.
-	if (!mTypedUavLoadAdditionalFormats)
-		return false;
-	switch (format)
-	{
-	case DXGI_FORMAT_R32G32B32A32_FLOAT:
-	case DXGI_FORMAT_R32G32B32A32_UINT:
-	case DXGI_FORMAT_R32G32B32A32_SINT:
-	case DXGI_FORMAT_R16G16B16A16_FLOAT:
-	case DXGI_FORMAT_R16G16B16A16_UINT:
-	case DXGI_FORMAT_R16G16B16A16_SINT:
-	case DXGI_FORMAT_R8G8B8A8_UNORM:
-	case DXGI_FORMAT_R8G8B8A8_UINT:
-	case DXGI_FORMAT_R8G8B8A8_SINT:
-	case DXGI_FORMAT_R16_FLOAT:
-	case DXGI_FORMAT_R16_UINT:
-	case DXGI_FORMAT_R16_SINT:
-	case DXGI_FORMAT_R8_UNORM:
-	case DXGI_FORMAT_R8_UINT:
-	case DXGI_FORMAT_R8_SINT:
-		return true;
-	default:
-		return false;
-	}
-}
-
-bool HackerDevice::SupportsTypedUavLoadFormat(DXGI_FORMAT format)
-{
-	if (format == DXGI_FORMAT_UNKNOWN || IsAlwaysSupportedTypedUavLoadFormat(format))
-		return true;
-	const UINT index = static_cast<UINT>(format);
-	if (index < mTypedUavFormats.size())
-	{
-		uint8_t state = mTypedUavFormats[index].load(std::memory_order_relaxed);
-		if (!state)
-		{
-			state = QueryTypedUavLoadFormat(format) ? 1 : 2;
-			mTypedUavFormats[index].store(state, std::memory_order_relaxed);
-		}
-		return state == 1;
-	}
-	std::lock_guard<std::mutex> lock(mTypedUavFormatMutex);
-	const auto found = mOtherTypedUavFormats.find(index);
-	if (found != mOtherTypedUavFormats.end())
-		return found->second;
-	const bool supported = QueryTypedUavLoadFormat(format);
-	mOtherTypedUavFormats.emplace(index, supported);
-	return supported;
-}
-
-bool HackerDevice::SupportsTypedUavLoadFormat(const D3D11_UNORDERED_ACCESS_VIEW_DESC &desc)
-{
-	return !IsConcreteTypedUav(desc) || SupportsTypedUavLoadFormat(desc.Format);
-}
-
-void HackerDevice::RegisterTypedUavShader(ID3D11DeviceChild *shader, const void *bytecode, size_t length,
-                                          const wchar_t *stage, uint64_t hash)
-{
-	if (!shader)
-		return;
-	const bool tracked_stage = wcscmp(stage, L"ps") == 0 || wcscmp(stage, L"cs") == 0;
-	const auto info = tracked_stage ? InspectTypedUavLoads(bytecode, length) : TypedUavLoadInfo{};
-	EnterCriticalSectionPretty(&G->mCriticalSection);
-	// Identical bytecode may return a shader that is already bound on another
-	// thread. Readers must see its old metadata or the complete new record.
-	CleanupShaderMaps(shader);
-	if (info.typedLoadUavMask)
-	{
-		G->mTypedUavLoadShaders[shader] = {info.typedLoadUavMask, hash};
-		mHasTypedLoadShaders.store(true, std::memory_order_relaxed);
-	}
-	LeaveCriticalSection(&G->mCriticalSection);
-}
-
-void HackerDevice::LogTypedUavShaderFailure(HRESULT hr, const void *bytecode, size_t length, const wchar_t *stage,
-                                            uint64_t hash)
-{
-	if (SUCCEEDED(hr) || (wcscmp(stage, L"ps") != 0 && wcscmp(stage, L"cs") != 0))
-		return;
-	const auto info = InspectTypedUavLoads(bytecode, length);
-	if ((info.requiresAdditionalFormats || info.typedLoadUavMask) &&
-	    mTypedUavFailureLogs.fetch_add(1, std::memory_order_relaxed) < 16)
-		LogInfo("Typed UAV shader creation failed: hr=0x%08x stage=%ls hash=%016llx "
-		        "feature_level=0x%x TypedUAVLoadAdditionalFormats=%u\n",
-		        static_cast<UINT>(hr), stage, hash, static_cast<UINT>(mTypedUavFeatureLevel),
-		        mTypedUavLoadAdditionalFormats);
-}
-
-void HackerDevice::LogTypedUavSkip(bool compute, uint64_t hash, UINT slot, DXGI_FORMAT format)
-{
-	std::lock_guard<std::mutex> lock(mTypedUavLogMutex);
-	if (mTypedUavSkipLogs.emplace(compute, hash, slot, format).second)
-		LogInfo("Typed UAV crash guard skipped %s: stage=%s hash=%016llx slot=u%u format=%u\n",
-		        compute ? "dispatch" : "draw", compute ? "cs" : "ps", hash, slot, static_cast<UINT>(format));
 }
 
 HRESULT HackerDevice::CreateMonitoredUnorderedAccessView(ID3D11Resource *resource,
@@ -392,20 +269,8 @@ HRESULT HackerDevice::CreateMonitoredUnorderedAccessView(ID3D11Resource *resourc
 {
 	const HRESULT hr = mOrigDevice1->CreateUnorderedAccessView(resource, desc, view);
 	if (SUCCEEDED(hr) && view)
-		ObserveTypedUavView(*view);
+		mTypedUavGuard.ObserveUnorderedAccessView(*view);
 	return hr;
-}
-
-void HackerDevice::ObserveTypedUavView(ID3D11UnorderedAccessView *view)
-{
-	if (view && !mGuardArmed.load(std::memory_order_relaxed))
-	{
-		D3D11_UNORDERED_ACCESS_VIEW_DESC actual{};
-		view->GetDesc(&actual);
-		if (!SupportsTypedUavLoadFormat(actual) && !mGuardArmed.exchange(true, std::memory_order_relaxed))
-			LogInfo("Typed UAV crash guard armed: created UAV format=%u without UAV_TYPED_LOAD\n",
-			        static_cast<UINT>(actual.Format));
-	}
 }
 
 void HackerDevice::SetZBufferResourceView(ID3D11ShaderResourceView *view)
@@ -535,7 +400,8 @@ void HackerDevice::CreatePinkHuntingResources()
 		{
 			hr = mOrigDevice1->CreatePixelShader((DWORD *)blob->GetBufferPointer(), blob->GetBufferSize(), nullptr,
 			                                     &G->mPinkingShader);
-			RegisterTypedUavShader(G->mPinkingShader, blob->GetBufferPointer(), blob->GetBufferSize(), L"ps", 0);
+			mTypedUavGuard.RecordShaderOutcome(hr, G->mPinkingShader, blob->GetBufferPointer(), blob->GetBufferSize(),
+			                                   L"ps", 0);
 			if (FAILED(hr))
 				LogInfo("  Failed to create pinking pixel shader: %d\n", hr);
 			blob->Release();
@@ -641,6 +507,7 @@ void HackerDevice::HookDevice()
 		device1_probe->Release();
 
 	mOrigDevice1 = hook_device(mOrigDevice1, this, has_device1);
+	mTypedUavGuard.SetPassThroughDevice(mOrigDevice1);
 }
 
 // -----------------------------------------------------------------------------------------------
@@ -1510,14 +1377,12 @@ HRESULT HackerDevice::ReplaceShaderFromShaderFixes(UINT64 hash, const void *pSha
 
 	*ppShader = nullptr; // Appease the static analysis gods
 	hr = (mOrigDevice1->*OrigCreateShader)(replaceShader, replaceShaderSize, pClassLinkage, ppShader);
-	LogTypedUavShaderFailure(hr, replaceShader, replaceShaderSize, shaderType, hash);
+	mTypedUavGuard.RecordShaderOutcome(hr, *ppShader, replaceShader, replaceShaderSize, shaderType, hash);
 	if (FAILED(hr))
 	{
 		LogInfo("    error replacing shader.\n");
 		goto out_delete;
 	}
-
-	RegisterTypedUavShader(*ppShader, replaceShader, replaceShaderSize, shaderType, hash);
 
 	LogInfo("    shader successfully replaced.\n");
 
@@ -1571,11 +1436,9 @@ HRESULT HackerDevice::ProcessShaderNotFoundInShaderFixes(UINT64 hash, const void
 
 	*ppShader = nullptr; // Appease the static analysis gods
 	hr = (mOrigDevice1->*OrigCreateShader)(pShaderBytecode, BytecodeLength, pClassLinkage, ppShader);
-	LogTypedUavShaderFailure(hr, pShaderBytecode, BytecodeLength, shaderType, hash);
+	mTypedUavGuard.RecordShaderOutcome(hr, *ppShader, pShaderBytecode, BytecodeLength, shaderType, hash);
 	if (FAILED(hr) || !ppShader || !*ppShader)
 		return FAILED(hr) ? hr : E_POINTER;
-
-	RegisterTypedUavShader(*ppShader, pShaderBytecode, BytecodeLength, shaderType, hash);
 
 	// When in hunting mode, make a copy of the original binary, regardless.  This can be replaced, but we'll at least
 	// have a copy for every shader seen. If we are performing any sort of deferred shader replacement, such as pipline
@@ -1656,7 +1519,7 @@ void CleanupShaderMaps(ID3D11DeviceChild *handle)
 		return;
 
 	EnterCriticalSectionPretty(&G->mCriticalSection);
-	G->mTypedUavLoadShaders.erase(handle);
+	TypedUavLoadGuard::ForgetShaderLocked(handle);
 
 	{
 		auto i = lookup_shader_hash(handle);
@@ -1716,12 +1579,9 @@ void HackerDevice::KeepOriginalShader(UINT64 hash, const wchar_t *shaderType, ID
 	EnterCriticalSectionPretty(&G->mCriticalSection);
 
 	hr = (mOrigDevice1->*OrigCreateShader)(pShaderBytecode, BytecodeLength, pClassLinkage, &originalShader);
-	LogTypedUavShaderFailure(hr, pShaderBytecode, BytecodeLength, shaderType, hash);
+	mTypedUavGuard.RecordShaderOutcome(hr, originalShader, pShaderBytecode, BytecodeLength, shaderType, hash);
 	if (SUCCEEDED(hr))
-	{
-		RegisterTypedUavShader(originalShader, pShaderBytecode, BytecodeLength, shaderType, hash);
 		G->mOriginalShaders[pShader] = originalShader;
-	}
 
 	// Unlike the *other* code path in CreateShader that can also
 	// fill out this structure, we do *not* bump the refcount on
@@ -2874,8 +2734,8 @@ STDMETHODIMP HackerDevice::CreateShader(THIS_
 		const HRESULT result =
 		    (mOrigDevice1->*OrigCreateShader)(pShaderBytecode, BytecodeLength, pClassLinkage, ppShader);
 		if (FAILED(result) && pShaderBytecode)
-			LogTypedUavShaderFailure(result, pShaderBytecode, BytecodeLength, shaderType,
-			                         hash_shader(pShaderBytecode, BytecodeLength));
+			mTypedUavGuard.RecordShaderOutcome(result, nullptr, pShaderBytecode, BytecodeLength, shaderType,
+			                                   hash_shader(pShaderBytecode, BytecodeLength));
 		return result;
 	}
 
@@ -3072,6 +2932,82 @@ STDMETHODIMP HackerDevice::CreateRasterizerState(THIS_
 	return hr;
 }
 
+static ID3D11DeviceContext1 *UpconvertContextToContext1(ID3D11DeviceContext *raw_context)
+{
+	ID3D11DeviceContext1 *orig_context1 = nullptr;
+	const HRESULT res = raw_context->QueryInterface(IID_PPV_ARGS(&orig_context1));
+	LogInfo("  QueryInterface(ID3D11DeviceContext1) returned result = %x, context1 handle = %p\n", res, orig_context1);
+	if (SUCCEEDED(res) && orig_context1 != nullptr)
+	{
+		// Transfer the caller's COM reference from raw_context to orig_context1
+		// so we never leak the extra AddRef added by QueryInterface.
+		raw_context->Release();
+		return orig_context1;
+	}
+	return static_cast<ID3D11DeviceContext1 *>(raw_context);
+}
+
+HackerContext *HackerDevice::AdoptImmediateContext(ID3D11DeviceContext *raw_context, bool run_initial_setup,
+                                                   bool context_owns_device_reference)
+{
+	if (raw_context == nullptr)
+		return nullptr;
+
+	if (mHackerContext != nullptr)
+	{
+		if (mHackerContext->GetPossiblyHookedOrigContext1() != raw_context)
+		{
+			LogInfo("WARNING: mHackerContext %p found to be wrapping %p instead of %p at "
+			        "HackerDevice::AdoptImmediateContext!\n",
+			        mHackerContext, mHackerContext->GetPossiblyHookedOrigContext1(), raw_context);
+		}
+		return mHackerContext;
+	}
+
+	ID3D11DeviceContext1 *orig_context1 = UpconvertContextToContext1(raw_context);
+	HackerContext *hacker_context = HackerContextFactory(mRealOrigDevice1, orig_context1);
+	mOrigContext1 = orig_context1;
+	mHackerContext = hacker_context;
+	hacker_context->SetHackerDevice(this, context_owns_device_reference);
+
+	// Hook before binding resources or running [Constants] so those calls go
+	// through the pass-through trampoline rather than re-entering hooked thunks.
+	if (G->enable_hooks & EnableHooks::IMMEDIATE_CONTEXT)
+		hacker_context->HookContext();
+
+	if (run_initial_setup)
+	{
+		hacker_context->Bind3DMigotoResources();
+		if (!G->constants_run)
+			hacker_context->InitIniParams();
+	}
+
+	LogInfo("  HackerContext %p created to wrap %p\n", hacker_context, orig_context1);
+	return hacker_context;
+}
+
+HackerContext *HackerDevice::WrapDeferredContext(ID3D11DeviceContext *raw_context)
+{
+	if (raw_context == nullptr)
+		return nullptr;
+
+	analyse_iunknown(raw_context);
+
+	ID3D11DeviceContext1 *orig_context1 = UpconvertContextToContext1(raw_context);
+	HackerContext *hacker_context = HackerContextFactory(mRealOrigDevice1, orig_context1);
+	hacker_context->SetHackerDevice(this);
+
+	// Hook before binding resources so Bind3DMigotoResources() invokes the
+	// pass-through trampoline rather than re-entering hooked vtable thunks.
+	if (G->enable_hooks & EnableHooks::DEFERRED_CONTEXTS)
+		hacker_context->HookContext();
+
+	hacker_context->Bind3DMigotoResources();
+
+	LogInfo("  created HackerContext(%s@%p) wrapper of %p\n", type_name(hacker_context), hacker_context, orig_context1);
+	return hacker_context;
+}
+
 // This method creates a Context, and we want to return a wrapped/hacker
 // version as the result. The method signature requires an
 // ID3D11DeviceContext, but we return our HackerContext.
@@ -3092,26 +3028,16 @@ STDMETHODIMP HackerDevice::CreateDeferredContext(THIS_ UINT ContextFlags,
 		return hr;
 	}
 
-	if (ppDeferredContext)
+	if (ppDeferredContext && *ppDeferredContext)
 	{
-		analyse_iunknown(*ppDeferredContext);
-		ID3D11DeviceContext1 *origContext1;
-		HRESULT res = (*ppDeferredContext)->QueryInterface(IID_PPV_ARGS(&origContext1));
-		if (SUCCEEDED(res))
-			(*ppDeferredContext)->Release();
-		else
-			origContext1 = static_cast<ID3D11DeviceContext1 *>(*ppDeferredContext);
-		HackerContext *hackerContext = HackerContextFactory(mRealOrigDevice1, origContext1);
-		hackerContext->SetHackerDevice(this);
-		hackerContext->Bind3DMigotoResources();
-
-		if (G->enable_hooks & EnableHooks::DEFERRED_CONTEXTS)
-			hackerContext->HookContext();
-		else
-			*ppDeferredContext = hackerContext;
-
-		LogInfo("  created HackerContext(%s@%p) wrapper of %p\n", type_name(hackerContext), hackerContext,
-		        origContext1);
+		HackerContext *hackerContext = WrapDeferredContext(*ppDeferredContext);
+		if (hackerContext != nullptr)
+		{
+			if (!hackerContext->IsHooked())
+				*ppDeferredContext = hackerContext;
+			else
+				*ppDeferredContext = hackerContext->GetPossiblyHookedOrigContext1();
+		}
 	}
 
 	LogInfo("  returns result = %x for %p\n", hr, ppDeferredContext ? *ppDeferredContext : nullptr);
@@ -3162,38 +3088,30 @@ HackerDevice::GetImmediateContext(THIS_
 
 	// We still need to call the original function to make sure the reference counts are correct:
 	mOrigDevice1->GetImmediateContext(ppImmediateContext);
+	if (*ppImmediateContext == nullptr)
+	{
+		LogDebug("  returns handle = %p\n", *ppImmediateContext);
+		return;
+	}
 
-	// we can arrive here with no mHackerContext created if one was not
-	// requested from CreateDevice/CreateDeviceFromSwapChain. In that case
-	// we need to wrap the immediate context now:
-	if (mHackerContext == nullptr)
+	// We can arrive here with no mHackerContext created if one was not
+	// requested from CreateDevice/CreateDeviceAndSwapChain. In that case
+	// adopt and initialize the immediate context now:
+	const bool adopted_new = (mHackerContext == nullptr);
+	if (adopted_new)
 	{
 		LogInfo("*** HackerContext missing at HackerDevice::GetImmediateContext\n");
-
 		analyse_iunknown(*ppImmediateContext);
-
-		ID3D11DeviceContext1 *origContext1;
-		HRESULT res = (*ppImmediateContext)->QueryInterface(IID_PPV_ARGS(&origContext1));
-		if (FAILED(res))
-			origContext1 = static_cast<ID3D11DeviceContext1 *>(*ppImmediateContext);
-		mHackerContext = HackerContextFactory(mRealOrigDevice1, origContext1);
-		mHackerContext->SetHackerDevice(this);
-		mHackerContext->Bind3DMigotoResources();
-		if (!G->constants_run)
-			mHackerContext->InitIniParams();
-		if (G->enable_hooks & EnableHooks::IMMEDIATE_CONTEXT)
-			mHackerContext->HookContext();
-		LogInfo("  HackerContext %p created to wrap %p\n", mHackerContext, *ppImmediateContext);
 	}
-	else if (mHackerContext->GetPossiblyHookedOrigContext1() != *ppImmediateContext)
+
+	HackerContext *context = AdoptImmediateContext(*ppImmediateContext, true);
+	if (context != nullptr)
 	{
-		LogInfo(
-		    "WARNING: mHackerContext %p found to be wrapping %p instead of %p at HackerDevice::GetImmediateContext!\n",
-		    mHackerContext, mHackerContext->GetPossiblyHookedOrigContext1(), *ppImmediateContext);
+		if (!context->IsHooked())
+			*ppImmediateContext = context;
+		else if (adopted_new)
+			*ppImmediateContext = context->GetPossiblyHookedOrigContext1();
 	}
-
-	if (mHackerContext != nullptr && !mHackerContext->IsHooked())
-		*ppImmediateContext = mHackerContext;
 	LogDebug("  returns handle = %p\n", *ppImmediateContext);
 }
 
@@ -3226,34 +3144,30 @@ HackerDevice::GetImmediateContext1(
 
 	// We still need to call the original function to make sure the reference counts are correct:
 	mOrigDevice1->GetImmediateContext1(ppImmediateContext);
+	if (*ppImmediateContext == nullptr)
+	{
+		LogInfo("  returns handle = %p\n", *ppImmediateContext);
+		return;
+	}
 
-	// we can arrive here with no mHackerContext created if one was not
-	// requested from CreateDevice/CreateDeviceFromSwapChain. In that case
-	// we need to wrap the immediate context now:
-	if (mHackerContext == nullptr && *ppImmediateContext != nullptr)
+	// We can arrive here with no mHackerContext created if one was not
+	// requested from CreateDevice/CreateDeviceAndSwapChain. In that case
+	// adopt and initialize the immediate context now:
+	const bool adopted_new = (mHackerContext == nullptr);
+	if (adopted_new)
 	{
 		LogInfo("*** HackerContext1 missing at HackerDevice::GetImmediateContext1\n");
-
 		analyse_iunknown(*ppImmediateContext);
-
-		mHackerContext = HackerContextFactory(mRealOrigDevice1, *ppImmediateContext);
-		mHackerContext->SetHackerDevice(this);
-		mHackerContext->Bind3DMigotoResources();
-		if (!G->constants_run)
-			mHackerContext->InitIniParams();
-		if (G->enable_hooks & EnableHooks::IMMEDIATE_CONTEXT)
-			mHackerContext->HookContext();
-		LogInfo("  mHackerContext %p created to wrap %p\n", mHackerContext, *ppImmediateContext);
 	}
-	else if (mHackerContext != nullptr && mHackerContext->GetPossiblyHookedOrigContext1() != *ppImmediateContext)
+
+	HackerContext *context = AdoptImmediateContext(*ppImmediateContext, true);
+	if (context != nullptr)
 	{
-		LogInfo(
-		    "WARNING: mHackerContext %p found to be wrapping %p instead of %p at HackerDevice::GetImmediateContext1!\n",
-		    mHackerContext, mHackerContext->GetPossiblyHookedOrigContext1(), *ppImmediateContext);
+		if (!context->IsHooked())
+			*ppImmediateContext = context;
+		else if (adopted_new)
+			*ppImmediateContext = context->GetPossiblyHookedOrigContext1();
 	}
-
-	if (mHackerContext != nullptr && !mHackerContext->IsHooked())
-		*ppImmediateContext = mHackerContext;
 	LogInfo("  returns handle = %p\n", *ppImmediateContext);
 }
 
@@ -3274,20 +3188,14 @@ STDMETHODIMP HackerDevice::CreateDeferredContext1(UINT ContextFlags,
 		return hr;
 	}
 
-	if (ppDeferredContext)
+	if (ppDeferredContext && *ppDeferredContext)
 	{
-		analyse_iunknown(*ppDeferredContext);
-		HackerContext *hackerContext = HackerContextFactory(mRealOrigDevice1, *ppDeferredContext);
-		hackerContext->SetHackerDevice(this);
-		hackerContext->Bind3DMigotoResources();
-
-		if (G->enable_hooks & EnableHooks::DEFERRED_CONTEXTS)
-			hackerContext->HookContext();
-		else
-			*ppDeferredContext = hackerContext;
-
-		LogInfo("  created HackerContext(%s@%p) wrapper of %p\n", type_name(hackerContext), hackerContext,
-		        *ppDeferredContext);
+		HackerContext *hackerContext = WrapDeferredContext(*ppDeferredContext);
+		if (hackerContext != nullptr)
+		{
+			*ppDeferredContext =
+			    hackerContext->IsHooked() ? hackerContext->GetPossiblyHookedOrigContext1() : hackerContext;
+		}
 	}
 
 	LogInfo("  returns result = %x for %p\n", hr, ppDeferredContext ? *ppDeferredContext : nullptr);

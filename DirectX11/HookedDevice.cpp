@@ -37,6 +37,7 @@
 
 #include "HookedDevice.h"
 #include "DLLMainHook.h"
+#include "VtableHookHelper.h"
 #include "log.h"
 #include "lock.h"
 
@@ -62,13 +63,13 @@ static CRITICAL_SECTION device_map_lock;
 // device:
 static struct ID3D11Device1Vtbl orig_vtable;
 
-static bool hooks_installed = false;
+static VtableHookOnce hooks_once;
 
 ID3D11Device1 *lookup_hooked_device(ID3D11Device1 *orig_device)
 {
 	DeviceMap::iterator i;
 
-	if (!hooks_installed)
+	if (!hooks_once.IsInstalled())
 		return nullptr;
 
 	EnterCriticalSectionPretty(&device_map_lock);
@@ -1010,119 +1011,99 @@ static HRESULT STDMETHODCALLTYPE OpenSharedResourceByName(ID3D11Device1 *This,
 
 static void install_hooks(ID3D11Device1 *device, bool has_device1)
 {
-	SIZE_T hook_id;
+	// Hooks should only be installed once as they will affect all devices.
+	hooks_once.Execute(
+	    [device, has_device1]
+	    {
+		    InitializeCriticalSectionPretty(&device_map_lock);
 
-	// Hooks should only be installed once as they will affect all contexts
-	if (hooks_installed)
-		return;
-	InitializeCriticalSectionPretty(&device_map_lock);
-	hooks_installed = true;
+		    // Make sure that everything in the orig_vtable is filled in just in
+		    // case we miss one of the hooks below, while avoiding reading past
+		    // ID3D11DeviceVtbl on downlevel devices:
+		    SnapshotVtable<struct ID3D11DeviceVtbl>(orig_vtable, device->lpVtbl, has_device1);
 
-	// Make sure that everything in the orig_vtable is filled in just in
-	// case we miss one of the hooks below:
-	memset(&orig_vtable, 0, sizeof(orig_vtable));
-	memcpy(&orig_vtable, device->lpVtbl,
-	       has_device1 ? sizeof(struct ID3D11Device1Vtbl) : sizeof(struct ID3D11DeviceVtbl));
+		    // Deduplicate COM target addresses so Win32 MSVC ICF entry points
+		    // shared between ID3D11Device and ID3D11Device1 (e.g.
+		    // GetImmediateContext/GetImmediateContext1 or
+		    // CreateDeferredContext/CreateDeferredContext1) are never hooked twice.
+		    VtableHookInstaller<CNktHookLib> installer(cHookMgr, 56);
+		    installer.HookSlot(orig_vtable.QueryInterface, device->lpVtbl->QueryInterface, QueryInterface);
+		    installer.HookSlot(orig_vtable.AddRef, device->lpVtbl->AddRef, AddRef);
+		    installer.HookSlot(orig_vtable.Release, device->lpVtbl->Release, Release);
+		    installer.HookSlot(orig_vtable.CreateBuffer, device->lpVtbl->CreateBuffer, CreateBuffer);
+		    installer.HookSlot(orig_vtable.CreateTexture1D, device->lpVtbl->CreateTexture1D, CreateTexture1D);
+		    installer.HookSlot(orig_vtable.CreateTexture2D, device->lpVtbl->CreateTexture2D, CreateTexture2D);
+		    installer.HookSlot(orig_vtable.CreateTexture3D, device->lpVtbl->CreateTexture3D, CreateTexture3D);
+		    installer.HookSlot(orig_vtable.CreateShaderResourceView, device->lpVtbl->CreateShaderResourceView,
+			                   CreateShaderResourceView);
+		    installer.HookSlot(orig_vtable.CreateUnorderedAccessView, device->lpVtbl->CreateUnorderedAccessView,
+			                   CreateUnorderedAccessView);
+		    installer.HookSlot(orig_vtable.CreateRenderTargetView, device->lpVtbl->CreateRenderTargetView,
+			                   CreateRenderTargetView);
+		    installer.HookSlot(orig_vtable.CreateDepthStencilView, device->lpVtbl->CreateDepthStencilView,
+			                   CreateDepthStencilView);
+		    installer.HookSlot(orig_vtable.CreateInputLayout, device->lpVtbl->CreateInputLayout, CreateInputLayout);
+		    installer.HookSlot(orig_vtable.CreateVertexShader, device->lpVtbl->CreateVertexShader, CreateVertexShader);
+		    installer.HookSlot(orig_vtable.CreateGeometryShader, device->lpVtbl->CreateGeometryShader,
+			                   CreateGeometryShader);
+		    installer.HookSlot(orig_vtable.CreateGeometryShaderWithStreamOutput,
+			                   device->lpVtbl->CreateGeometryShaderWithStreamOutput,
+			                   CreateGeometryShaderWithStreamOutput);
+		    installer.HookSlot(orig_vtable.CreatePixelShader, device->lpVtbl->CreatePixelShader, CreatePixelShader);
+		    installer.HookSlot(orig_vtable.CreateHullShader, device->lpVtbl->CreateHullShader, CreateHullShader);
+		    installer.HookSlot(orig_vtable.CreateDomainShader, device->lpVtbl->CreateDomainShader, CreateDomainShader);
+		    installer.HookSlot(orig_vtable.CreateComputeShader, device->lpVtbl->CreateComputeShader,
+			                   CreateComputeShader);
+		    installer.HookSlot(orig_vtable.CreateClassLinkage, device->lpVtbl->CreateClassLinkage, CreateClassLinkage);
+		    installer.HookSlot(orig_vtable.CreateBlendState, device->lpVtbl->CreateBlendState, CreateBlendState);
+		    installer.HookSlot(orig_vtable.CreateDepthStencilState, device->lpVtbl->CreateDepthStencilState,
+			                   CreateDepthStencilState);
+		    installer.HookSlot(orig_vtable.CreateRasterizerState, device->lpVtbl->CreateRasterizerState,
+			                   CreateRasterizerState);
+		    installer.HookSlot(orig_vtable.CreateSamplerState, device->lpVtbl->CreateSamplerState, CreateSamplerState);
+		    installer.HookSlot(orig_vtable.CreateQuery, device->lpVtbl->CreateQuery, CreateQuery);
+		    installer.HookSlot(orig_vtable.CreatePredicate, device->lpVtbl->CreatePredicate, CreatePredicate);
+		    installer.HookSlot(orig_vtable.CreateCounter, device->lpVtbl->CreateCounter, CreateCounter);
+		    installer.HookSlot(orig_vtable.CreateDeferredContext, device->lpVtbl->CreateDeferredContext,
+			                   CreateDeferredContext);
+		    installer.HookSlot(orig_vtable.OpenSharedResource, device->lpVtbl->OpenSharedResource, OpenSharedResource);
+		    installer.HookSlot(orig_vtable.CheckFormatSupport, device->lpVtbl->CheckFormatSupport, CheckFormatSupport);
+		    installer.HookSlot(orig_vtable.CheckMultisampleQualityLevels, device->lpVtbl->CheckMultisampleQualityLevels,
+			                   CheckMultisampleQualityLevels);
+		    installer.HookSlot(orig_vtable.CheckCounterInfo, device->lpVtbl->CheckCounterInfo, CheckCounterInfo);
+		    installer.HookSlot(orig_vtable.CheckCounter, device->lpVtbl->CheckCounter, CheckCounter);
+		    installer.HookSlot(orig_vtable.CheckFeatureSupport, device->lpVtbl->CheckFeatureSupport,
+			                   CheckFeatureSupport);
+		    installer.HookSlot(orig_vtable.GetPrivateData, device->lpVtbl->GetPrivateData, GetPrivateData);
+		    installer.HookSlot(orig_vtable.SetPrivateData, device->lpVtbl->SetPrivateData, SetPrivateData);
+		    installer.HookSlot(orig_vtable.SetPrivateDataInterface, device->lpVtbl->SetPrivateDataInterface,
+			                   SetPrivateDataInterface);
+		    installer.HookSlot(orig_vtable.GetFeatureLevel, device->lpVtbl->GetFeatureLevel, GetFeatureLevel);
+		    installer.HookSlot(orig_vtable.GetCreationFlags, device->lpVtbl->GetCreationFlags, GetCreationFlags);
+		    installer.HookSlot(orig_vtable.GetDeviceRemovedReason, device->lpVtbl->GetDeviceRemovedReason,
+			                   GetDeviceRemovedReason);
+		    installer.HookSlot(orig_vtable.GetImmediateContext, device->lpVtbl->GetImmediateContext,
+			                   GetImmediateContext);
+		    installer.HookSlot(orig_vtable.SetExceptionMode, device->lpVtbl->SetExceptionMode, SetExceptionMode);
+		    installer.HookSlot(orig_vtable.GetExceptionMode, device->lpVtbl->GetExceptionMode, GetExceptionMode);
 
-	// At the moment we are just throwing away the hook IDs - we should
-	// probably hold on to them incase we need to remove the hooks later:
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.QueryInterface, device->lpVtbl->QueryInterface, QueryInterface);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.AddRef, device->lpVtbl->AddRef, AddRef);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.Release, device->lpVtbl->Release, Release);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CreateBuffer, device->lpVtbl->CreateBuffer, CreateBuffer);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CreateTexture1D, device->lpVtbl->CreateTexture1D, CreateTexture1D);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CreateTexture2D, device->lpVtbl->CreateTexture2D, CreateTexture2D);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CreateTexture3D, device->lpVtbl->CreateTexture3D, CreateTexture3D);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CreateShaderResourceView, device->lpVtbl->CreateShaderResourceView,
-	              CreateShaderResourceView);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CreateUnorderedAccessView, device->lpVtbl->CreateUnorderedAccessView,
-	              CreateUnorderedAccessView);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CreateRenderTargetView, device->lpVtbl->CreateRenderTargetView,
-	              CreateRenderTargetView);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CreateDepthStencilView, device->lpVtbl->CreateDepthStencilView,
-	              CreateDepthStencilView);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CreateInputLayout, device->lpVtbl->CreateInputLayout,
-	              CreateInputLayout);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CreateVertexShader, device->lpVtbl->CreateVertexShader,
-	              CreateVertexShader);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CreateGeometryShader, device->lpVtbl->CreateGeometryShader,
-	              CreateGeometryShader);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CreateGeometryShaderWithStreamOutput,
-	              device->lpVtbl->CreateGeometryShaderWithStreamOutput, CreateGeometryShaderWithStreamOutput);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CreatePixelShader, device->lpVtbl->CreatePixelShader,
-	              CreatePixelShader);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CreateHullShader, device->lpVtbl->CreateHullShader, CreateHullShader);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CreateDomainShader, device->lpVtbl->CreateDomainShader,
-	              CreateDomainShader);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CreateComputeShader, device->lpVtbl->CreateComputeShader,
-	              CreateComputeShader);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CreateClassLinkage, device->lpVtbl->CreateClassLinkage,
-	              CreateClassLinkage);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CreateBlendState, device->lpVtbl->CreateBlendState, CreateBlendState);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CreateDepthStencilState, device->lpVtbl->CreateDepthStencilState,
-	              CreateDepthStencilState);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CreateRasterizerState, device->lpVtbl->CreateRasterizerState,
-	              CreateRasterizerState);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CreateSamplerState, device->lpVtbl->CreateSamplerState,
-	              CreateSamplerState);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CreateQuery, device->lpVtbl->CreateQuery, CreateQuery);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CreatePredicate, device->lpVtbl->CreatePredicate, CreatePredicate);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CreateCounter, device->lpVtbl->CreateCounter, CreateCounter);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CreateDeferredContext, device->lpVtbl->CreateDeferredContext,
-	              CreateDeferredContext);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.OpenSharedResource, device->lpVtbl->OpenSharedResource,
-	              OpenSharedResource);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CheckFormatSupport, device->lpVtbl->CheckFormatSupport,
-	              CheckFormatSupport);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CheckMultisampleQualityLevels,
-	              device->lpVtbl->CheckMultisampleQualityLevels, CheckMultisampleQualityLevels);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CheckCounterInfo, device->lpVtbl->CheckCounterInfo, CheckCounterInfo);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CheckCounter, device->lpVtbl->CheckCounter, CheckCounter);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CheckFeatureSupport, device->lpVtbl->CheckFeatureSupport,
-	              CheckFeatureSupport);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.GetPrivateData, device->lpVtbl->GetPrivateData, GetPrivateData);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.SetPrivateData, device->lpVtbl->SetPrivateData, SetPrivateData);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.SetPrivateDataInterface, device->lpVtbl->SetPrivateDataInterface,
-	              SetPrivateDataInterface);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.GetFeatureLevel, device->lpVtbl->GetFeatureLevel, GetFeatureLevel);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.GetCreationFlags, device->lpVtbl->GetCreationFlags, GetCreationFlags);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.GetDeviceRemovedReason, device->lpVtbl->GetDeviceRemovedReason,
-	              GetDeviceRemovedReason);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.GetImmediateContext, device->lpVtbl->GetImmediateContext,
-	              GetImmediateContext);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.SetExceptionMode, device->lpVtbl->SetExceptionMode, SetExceptionMode);
-	cHookMgr.Hook(&hook_id, (void **)&orig_vtable.GetExceptionMode, device->lpVtbl->GetExceptionMode, GetExceptionMode);
-
-	if (has_device1)
-	{
-		// On Win32, MSVC ICF can fold GetImmediateContext1/CreateDeferredContext1
-		// onto the same entry point as their ID3D11Device counterparts. Avoid
-		// hooking the same target address twice.
-		if ((void *)device->lpVtbl->GetImmediateContext1 == (void *)device->lpVtbl->GetImmediateContext)
-			orig_vtable.GetImmediateContext1 =
-			    reinterpret_cast<decltype(orig_vtable.GetImmediateContext1)>(orig_vtable.GetImmediateContext);
-		else
-			cHookMgr.Hook(&hook_id, (void **)&orig_vtable.GetImmediateContext1, device->lpVtbl->GetImmediateContext1,
-			              GetImmediateContext1);
-
-		if ((void *)device->lpVtbl->CreateDeferredContext1 == (void *)device->lpVtbl->CreateDeferredContext)
-			orig_vtable.CreateDeferredContext1 =
-			    reinterpret_cast<decltype(orig_vtable.CreateDeferredContext1)>(orig_vtable.CreateDeferredContext);
-		else
-			cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CreateDeferredContext1,
-			              device->lpVtbl->CreateDeferredContext1, CreateDeferredContext1);
-
-		cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CreateBlendState1, device->lpVtbl->CreateBlendState1,
-		              CreateBlendState1);
-		cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CreateRasterizerState1, device->lpVtbl->CreateRasterizerState1,
-		              CreateRasterizerState1);
-		cHookMgr.Hook(&hook_id, (void **)&orig_vtable.CreateDeviceContextState,
-		              device->lpVtbl->CreateDeviceContextState, CreateDeviceContextState);
-		cHookMgr.Hook(&hook_id, (void **)&orig_vtable.OpenSharedResource1, device->lpVtbl->OpenSharedResource1,
-		              OpenSharedResource1);
-		cHookMgr.Hook(&hook_id, (void **)&orig_vtable.OpenSharedResourceByName,
-		              device->lpVtbl->OpenSharedResourceByName, OpenSharedResourceByName);
-	}
+		    if (has_device1)
+		    {
+			    installer.HookSlot(orig_vtable.GetImmediateContext1, device->lpVtbl->GetImmediateContext1,
+				                   GetImmediateContext1);
+			    installer.HookSlot(orig_vtable.CreateDeferredContext1, device->lpVtbl->CreateDeferredContext1,
+				                   CreateDeferredContext1);
+			    installer.HookSlot(orig_vtable.CreateBlendState1, device->lpVtbl->CreateBlendState1, CreateBlendState1);
+			    installer.HookSlot(orig_vtable.CreateRasterizerState1, device->lpVtbl->CreateRasterizerState1,
+				                   CreateRasterizerState1);
+			    installer.HookSlot(orig_vtable.CreateDeviceContextState, device->lpVtbl->CreateDeviceContextState,
+				                   CreateDeviceContextState);
+			    installer.HookSlot(orig_vtable.OpenSharedResource1, device->lpVtbl->OpenSharedResource1,
+				                   OpenSharedResource1);
+			    installer.HookSlot(orig_vtable.OpenSharedResourceByName, device->lpVtbl->OpenSharedResourceByName,
+				                   OpenSharedResourceByName);
+		    }
+	    });
 }
 
 // This provides another ID3D11Device1 interface for calling the original

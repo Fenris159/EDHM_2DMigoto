@@ -27,7 +27,8 @@ consult the upstream port before adding a dependency.
 - Honor the documented persistent-settings lifecycle. Failed saves preserve
   pending changes and the last complete file; replacement remains atomic. Check
   reload, removed persistence, unknown values and explicit wipe together when
-  changing `IniHandler.cpp` or `PersistentSettingsState.h`.
+  changing `IniHandler.cpp`, `PersistentSettingsStore.*` or
+  `PersistentSettingsState.h`.
 
 ## Pool metadata and copy destinations
 
@@ -44,9 +45,10 @@ consult the upstream port before adding a dependency.
   rekey a slot; final assignment restores the destination association without
   evaluating the expression again or selecting another physical slot.
 
-Read `PoolMetadataPreview`, `ResourceCopyTarget`, `CustomResourcePool` and
-`CopyResourceToResource` together before changing this path. Existing metadata,
-alias, expiration and destination-key cases protect these interactions.
+Read `PoolPreviewOverlay`, `ResolvedCopyDestination`, `ResourceCopyTarget`,
+`CustomResourcePool` and `CopyResourceToResource` together before changing this
+path. Existing metadata, alias, expiration and destination-key cases protect
+these interactions.
 
 ## Buffers and views
 

@@ -41,6 +41,7 @@
     <ClCompile Include="..\D3D_Shaders\SignatureParser.cpp" />
     <ClCompile Include="..\HLSLDecompiler\DecompileHLSL.cpp" />
     <ClCompile Include="CommandList.cpp" />
+    <ClCompile Include="ConfigurationSession.cpp" />
     <ClCompile Include="..\iid.cpp" />
     <ClCompile Include="..\ini_parser_lite.cpp" />
     <ClCompile Include="..\util.cpp" />
@@ -52,6 +53,7 @@
     <ClCompile Include="HackerDevice.cpp" />
     <ClCompile Include="TypedUavLoadGuard.cpp" />
     <ClCompile Include="HackerDXGI.cpp" />
+    <ClCompile Include="SwapChainFrameCoordinator.cpp" />
     <ClCompile Include="HackerInputLayout.cpp" />
     <ClCompile Include="HookAddresses.c" />
     <ClCompile Include="HookedContext.cpp" />
@@ -61,12 +63,14 @@
     <ClCompile Include="AdvancedHunting.cpp" />
     <ClCompile Include="AdvancedHuntingContext.cpp" />
     <ClCompile Include="IniHandler.cpp" />
+    <ClCompile Include="PersistentSettingsStore.cpp" />
     <ClCompile Include="Input.cpp" />
     <ClCompile Include="lock.cpp" />
     <ClCompile Include="Overlay.cpp" />
     <ClCompile Include="Override.cpp" />
     <ClCompile Include="profiling.cpp" />
     <ClCompile Include="ResourceHash.cpp" />
+    <ClCompile Include="ResourceViewResolver.cpp" />
     <ClCompile Include="ShaderRegex.cpp" />
     <ClCompile Include="WineCompat.cpp" />
   </ItemGroup>
@@ -82,6 +86,8 @@
     <ClInclude Include="..\version.h" />
     <ClInclude Include="cursor.h" />
     <ClInclude Include="D3D11Wrapper.h" />
+    <ClInclude Include="FeatureLevelPolicy.h" />
+    <ClInclude Include="ScopedQuirkProtection.h" />
     <ClInclude Include="WineCompat.h" />
     <ClInclude Include="DLLMainHook.h" />
     <ClInclude Include="FrameAnalysis.h" />
@@ -90,19 +96,25 @@
     <ClInclude Include="HackerDevice.h" />
     <ClInclude Include="TypedUavLoadGuard.h" />
     <ClInclude Include="HackerDXGI.h" />
+    <ClInclude Include="SwapChainFrameCoordinator.h" />
     <ClInclude Include="HackerInputLayout.h" />
     <ClInclude Include="HookedContext.h" />
     <ClInclude Include="HookedDevice.h" />
     <ClInclude Include="HookedDXGI.h" />
+    <ClInclude Include="VtableHookHelper.h" />
     <ClInclude Include="Hunting.h" />
     <ClInclude Include="AdvancedHunting.h" />
     <ClInclude Include="IniHandler.h" />
     <ClInclude Include="PersistentSettingsState.h" />
+    <ClInclude Include="PersistentSettingsStore.h" />
     <ClInclude Include="Input.h" />
     <ClInclude Include="lock.h" />
     <ClInclude Include="Overlay.h" />
     <ClInclude Include="CommandList.h" />
+    <ClInclude Include="PoolPreviewOverlay.h" />
+    <ClInclude Include="ResourceViewResolver.h" />
     <ClInclude Include="ConfigurationLifetime.h" />
+    <ClInclude Include="ConfigurationSession.h" />
     <ClInclude Include="Override.h" />
     <ClInclude Include="profiling.h" />
     <ClInclude Include="ResourceHash.h" />

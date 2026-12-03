@@ -13,6 +13,8 @@
 // IDXGISwapChain4					1.5
 
 #include <d3d11_1.h>
+#include <atomic>
+#include <memory>
 
 #include "HookedDXGI.h"
 #include "HackerDXGI.h"
@@ -21,6 +23,7 @@
 #include "log.h"
 #include "util.h"
 #include "D3D11Wrapper.h"
+#include "ScopedQuirkProtection.h"
 
 // This class is for a different approach than the wrapping of the system objects
 // like we do with ID3D11Device for example.  When we wrap a COM object like that,
@@ -452,6 +455,13 @@ static void override_factory2_swap_chain(_In_ const DXGI_SWAP_CHAIN_DESC1 **ppDe
 	// Known limitation: Implement upscaling
 }
 
+// For 3DMigoto's crash handler emergency switch to windowed mode function:
+static void RecordFullscreenSwapChain(IDXGISwapChain *origSwapChain, bool isFullscreen)
+{
+	if (isFullscreen)
+		last_fullscreen_swap_chain = origSwapChain;
+}
+
 void wrap_swap_chain(HackerDevice *hackerDevice, IDXGISwapChain **ppSwapChain,
                      DXGI_SWAP_CHAIN_DESC *overrideSwapChainDesc, DXGI_SWAP_CHAIN_DESC *origSwapChainDesc)
 {
@@ -498,9 +508,7 @@ void wrap_swap_chain(HackerDevice *hackerDevice, IDXGISwapChain **ppSwapChain,
 		}
 	}
 
-	// For 3DMigoto's crash handler emergency switch to windowed mode function:
-	if (overrideSwapChainDesc && !overrideSwapChainDesc->Windowed)
-		last_fullscreen_swap_chain = origSwapChain;
+	RecordFullscreenSwapChain(origSwapChain, overrideSwapChainDesc && !overrideSwapChainDesc->Windowed);
 
 	// When creating a new swapchain, we can assume this is the game creating
 	// the most important object. Return the wrapped swapchain to the game so it
@@ -510,7 +518,8 @@ void wrap_swap_chain(HackerDevice *hackerDevice, IDXGISwapChain **ppSwapChain,
 	LogInfo("-> HackerSwapChain = %p wrapper of ppSwapChain = %p\n", swapchainWrap, origSwapChain);
 }
 
-static void wrap_factory2_swap_chain(_In_ HackerDevice *hackerDevice, _Inout_ IDXGISwapChain1 **ppSwapChain)
+static void wrap_factory2_swap_chain(_In_ HackerDevice *hackerDevice, _Inout_ IDXGISwapChain1 **ppSwapChain,
+                                     _In_opt_ const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreenDesc)
 {
 	HackerContext *hackerContext = nullptr;
 	HackerSwapChain *hackerSwapChain = nullptr;
@@ -525,12 +534,108 @@ static void wrap_factory2_swap_chain(_In_ HackerDevice *hackerDevice, _Inout_ ID
 	// Future work: Upscaling
 	hackerSwapChain = new HackerSwapChain(origSwapChain, hackerDevice, hackerContext);
 
+	RecordFullscreenSwapChain(origSwapChain, fullscreenDesc && !fullscreenDesc->Windowed);
+
 	// When creating a new swapchain, we can assume this is the game creating
 	// the most important object, and return the wrapped swapchain to the game
 	// so it will call our Present.
 	*ppSwapChain = hackerSwapChain;
 
 	LogInfo("-> HackerSwapChain = %p wrapper of ppSwapChain = %p\n\n", hackerSwapChain, origSwapChain);
+}
+
+struct ComReleaser
+{
+	void operator()(IUnknown *object) const noexcept
+	{
+		if (object)
+			object->Release();
+	}
+};
+
+template <typename T> using ScopedComRef = std::unique_ptr<T, ComReleaser>;
+
+class ScopedSrwLockExclusive
+{
+	SRWLOCK *mLock;
+
+  public:
+	explicit ScopedSrwLockExclusive(SRWLOCK *lock) : mLock(lock)
+	{
+		AcquireSRWLockExclusive(mLock);
+	}
+	~ScopedSrwLockExclusive()
+	{
+		ReleaseSRWLockExclusive(mLock);
+	}
+	ScopedSrwLockExclusive(const ScopedSrwLockExclusive &) = delete;
+	ScopedSrwLockExclusive &operator=(const ScopedSrwLockExclusive &) = delete;
+	ScopedSrwLockExclusive(ScopedSrwLockExclusive &&) = delete;
+	ScopedSrwLockExclusive &operator=(ScopedSrwLockExclusive &&) = delete;
+};
+
+template <typename SwapChainT, typename InvokeRawFn, typename LogDescFn, typename ApplyOverridesFn,
+          typename InvokeOverriddenFn, typename WrapFn>
+static HRESULT InterceptCreateSwapChain(const char *qualifiedApiName, const char *shortApiName, const void *factory,
+                                        IUnknown *pDevice, SwapChainT **ppSwapChain, InvokeRawFn &&invokeRaw,
+                                        LogDescFn &&logDesc, ApplyOverridesFn &&applyOverrides,
+                                        InvokeOverriddenFn &&invokeOverridden, WrapFn &&wrap)
+{
+	if (ppSwapChain)
+		*ppSwapChain = nullptr;
+
+	if (get_tls()->hooking_quirk_protection)
+	{
+		LogInfo("Hooking Quirk: Unexpected call back into %s, passing through\n", qualifiedApiName);
+		// Known case for IDXGIFactory::CreateSwapChain: DirectX implements
+		// D3D11CreateDeviceAndSwapChain by calling IDXGIFactory::CreateSwapChain
+		// (when ppSwapChain is non-null). Steam overlay depends on this call
+		// passing through to DXGI while D3D11CreateDeviceAndSwapChain wraps it.
+		return invokeRaw();
+	}
+
+	if (!pDevice || is_d3d12_swap_chain_device(pDevice))
+	{
+		LogInfo("%s with %s, passing through unwrapped\n", qualifiedApiName,
+		        pDevice ? "ID3D12CommandQueue" : "null device");
+		ScopedHookingQuirkProtection quirkProtection;
+		return invokeRaw();
+	}
+
+	LogInfo("\n*** Hooked %s(%p) called\n", qualifiedApiName, factory);
+	LogInfo("  Device = %p\n", pDevice);
+	LogInfo("  SwapChain = %p\n", ppSwapChain);
+	logDesc();
+
+	ScopedComRef<HackerDevice> hackerDevice(sort_out_swap_chain_device_mess(&pDevice));
+
+	applyOverrides();
+
+	HRESULT hr;
+	{
+		ScopedHookingQuirkProtection quirkProtection;
+		hr = invokeOverridden(pDevice);
+	}
+	if (FAILED(hr))
+	{
+		LogInfo("->Failed result %#x\n\n", hr);
+		if (ppSwapChain && *ppSwapChain)
+		{
+			(*ppSwapChain)->Release();
+			*ppSwapChain = nullptr;
+		}
+		return hr;
+	}
+	if (!ppSwapChain || !*ppSwapChain)
+	{
+		LogInfo("->%s returned success without a swap chain\n\n", shortApiName);
+		return E_UNEXPECTED;
+	}
+
+	wrap(hackerDevice.get());
+
+	LogInfo("->%s return result %#x\n\n", qualifiedApiName, hr);
+	return hr;
 }
 
 // -----------------------------------------------------------------------------
@@ -544,323 +649,210 @@ static void wrap_factory2_swap_chain(_In_ HackerDevice *hackerDevice, _Inout_ ID
 // already been created with CreateDevice, and dereferenced through the
 // chain of QueryInterface calls to get the IDXGIFactory2.
 
-HRESULT(__stdcall *fnOrigCreateSwapChainForHwnd)(IDXGIFactory2 *This,
-                                                 /* [annotation][in] */
-                                                 _In_ IUnknown *pDevice,
-                                                 /* [annotation][in] */
-                                                 _In_ HWND hWnd,
-                                                 /* [annotation][in] */
-                                                 _In_ const DXGI_SWAP_CHAIN_DESC1 *pDesc,
-                                                 /* [annotation][in] */
-                                                 _In_opt_ const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc,
-                                                 /* [annotation][in] */
-                                                 _In_opt_ IDXGIOutput *pRestrictToOutput,
-                                                 /* [annotation][out] */
-                                                 _Out_ IDXGISwapChain1 **ppSwapChain) = nullptr;
+static HRESULT(__stdcall *fnOrigCreateSwapChainForHwnd)(IDXGIFactory2 *This,
+                                                        /* [annotation][in] */
+                                                        _In_ IUnknown *pDevice,
+                                                        /* [annotation][in] */
+                                                        _In_ HWND hWnd,
+                                                        /* [annotation][in] */
+                                                        _In_ const DXGI_SWAP_CHAIN_DESC1 *pDesc,
+                                                        /* [annotation][in] */
+                                                        _In_opt_ const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc,
+                                                        /* [annotation][in] */
+                                                        _In_opt_ IDXGIOutput *pRestrictToOutput,
+                                                        /* [annotation][out] */
+                                                        _Out_ IDXGISwapChain1 **ppSwapChain) = nullptr;
 
-HRESULT __stdcall Hooked_CreateSwapChainForHwnd(IDXGIFactory2 *This,
-                                                /* [annotation][in] */
-                                                _In_ IUnknown *pDevice,
-                                                /* [annotation][in] */
-                                                _In_ HWND hWnd,
-                                                /* [annotation][in] */
-                                                _In_ const DXGI_SWAP_CHAIN_DESC1 *pDesc,
-                                                /* [annotation][in] */
-                                                _In_opt_ const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc,
-                                                /* [annotation][in] */
-                                                _In_opt_ IDXGIOutput *pRestrictToOutput,
-                                                /* [annotation][out] */
-                                                _Out_ IDXGISwapChain1 **ppSwapChain)
+static HRESULT __stdcall Hooked_CreateSwapChainForHwnd(IDXGIFactory2 *This,
+                                                       /* [annotation][in] */
+                                                       _In_ IUnknown *pDevice,
+                                                       /* [annotation][in] */
+                                                       _In_ HWND hWnd,
+                                                       /* [annotation][in] */
+                                                       _In_ const DXGI_SWAP_CHAIN_DESC1 *pDesc,
+                                                       /* [annotation][in] */
+                                                       _In_opt_ const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc,
+                                                       /* [annotation][in] */
+                                                       _In_opt_ IDXGIOutput *pRestrictToOutput,
+                                                       /* [annotation][out] */
+                                                       _Out_ IDXGISwapChain1 **ppSwapChain)
 {
-	if (ppSwapChain)
-		*ppSwapChain = nullptr;
+	const DXGI_SWAP_CHAIN_DESC1 *overriddenDesc = pDesc;
+	DXGI_SWAP_CHAIN_DESC1 descCopy = {};
+	DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreenCopy = {};
 
-	if (get_tls()->hooking_quirk_protection)
-	{
-		LogInfo("Hooking Quirk: Unexpected call back into IDXGIFactory2::CreateSwapChainForHwnd, passing through\n");
-		// No known cases
-		return fnOrigCreateSwapChainForHwnd(This, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput,
-		                                    ppSwapChain);
-	}
+	return InterceptCreateSwapChain(
+	    "IDXGIFactory2::CreateSwapChainForHwnd", "CreateSwapChainForHwnd", This, pDevice, ppSwapChain,
+	    [&]
+	    {
+		    return fnOrigCreateSwapChainForHwnd(This, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput,
+			                                    ppSwapChain);
+	    },
+	    [&]
+	    {
+		    LogInfo("  Description1 = %p\n", pDesc);
+		    LogInfo("  FullScreenDescription = %p\n", pFullscreenDesc);
+	    },
+	    [&]
+	    {
+		    // Save window handle so we can translate mouse coordinates to the window:
+		    G->hWnd = hWnd;
 
-	if (!pDevice || is_d3d12_swap_chain_device(pDevice))
-	{
-		LogInfo("IDXGIFactory2::CreateSwapChainForHwnd with %s, passing through unwrapped\n",
-		        pDevice ? "ID3D12CommandQueue" : "null device");
-		get_tls()->hooking_quirk_protection = true;
-		HRESULT hr =
-		    fnOrigCreateSwapChainForHwnd(This, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
-		get_tls()->hooking_quirk_protection = false;
-		return hr;
-	}
+		    // The game may pass in nullptr for pFullscreenDesc, but we may still want
+		    // to override it. To keep things simpler we always use our own full
+		    // screen struct, which is either a copy of the one the game passed in,
+		    // or specifies windowed mode, which should be equivalent to nullptr.
+		    fullscreenCopy.Windowed = TRUE;
+		    if (pFullscreenDesc)
+			    fullscreenCopy = *pFullscreenDesc;
 
-	HackerDevice *hackerDevice = nullptr;
-	DXGI_SWAP_CHAIN_DESC1 descCopy = {0};
-	DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreenCopy = {0};
-
-	LogInfo("*** Hooked IDXGIFactory2::CreateSwapChainForHwnd(%p) called\n", This);
-	LogInfo("  Device = %p\n", pDevice);
-	LogInfo("  SwapChain = %p\n", ppSwapChain);
-	LogInfo("  Description1 = %p\n", pDesc);
-	LogInfo("  FullScreenDescription = %p\n", pFullscreenDesc);
-
-	// Save window handle so we can translate mouse coordinates to the window:
-	G->hWnd = hWnd;
-
-	hackerDevice = sort_out_swap_chain_device_mess(&pDevice);
-
-	// The game may pass in nullptr for pFullscreenDesc, but we may still want
-	// to override it. To keep things simpler we always use our own full
-	// screen struct, which is either a copy of the one the game passed in,
-	// or specifies windowed mode, which should be equivelent to nullptr.
-	fullscreenCopy.Windowed = true;
-	if (pFullscreenDesc)
-		memcpy(&fullscreenCopy, pFullscreenDesc, sizeof(DXGI_SWAP_CHAIN_FULLSCREEN_DESC));
-
-	override_factory2_swap_chain(&pDesc, &descCopy, &fullscreenCopy);
-
-	get_tls()->hooking_quirk_protection = true;
-	HRESULT hr =
-	    fnOrigCreateSwapChainForHwnd(This, pDevice, hWnd, pDesc, &fullscreenCopy, pRestrictToOutput, ppSwapChain);
-	get_tls()->hooking_quirk_protection = false;
-	if (FAILED(hr))
-	{
-		LogInfo("->Failed result %#x\n\n", hr);
-		if (ppSwapChain && *ppSwapChain)
-		{
-			(*ppSwapChain)->Release();
-			*ppSwapChain = nullptr;
-		}
-		goto out_release;
-	}
-	if (!ppSwapChain || !*ppSwapChain)
-	{
-		LogInfo("->CreateSwapChainForHwnd returned success without a swap chain\n\n");
-		hr = E_UNEXPECTED;
-		goto out_release;
-	}
-
-	wrap_factory2_swap_chain(hackerDevice, ppSwapChain);
-
-	LogInfo("->return result %#x\n", hr);
-out_release:
-	if (hackerDevice)
-		hackerDevice->Release();
-	return hr;
+		    override_factory2_swap_chain(&overriddenDesc, &descCopy, &fullscreenCopy);
+	    },
+	    [&](IUnknown *unwrappedDevice)
+	    {
+		    return fnOrigCreateSwapChainForHwnd(This, unwrappedDevice, hWnd, overriddenDesc, &fullscreenCopy,
+			                                    pRestrictToOutput, ppSwapChain);
+	    },
+	    [&](HackerDevice *device) { wrap_factory2_swap_chain(device, ppSwapChain, &fullscreenCopy); });
 }
 
 // This is used for Windows Store apps:
 
-HRESULT(__stdcall *fnOrigCreateSwapChainForCoreWindow)(IDXGIFactory2 *This,
-                                                       /* [annotation][in] */
-                                                       _In_ IUnknown *pDevice,
-                                                       /* [annotation][in] */
-                                                       _In_ IUnknown *pWindow,
-                                                       /* [annotation][in] */
-                                                       _In_ const DXGI_SWAP_CHAIN_DESC1 *pDesc,
-                                                       /* [annotation][in] */
-                                                       _In_opt_ IDXGIOutput *pRestrictToOutput,
-                                                       /* [annotation][out] */
-                                                       _COM_Outptr_ IDXGISwapChain1 **ppSwapChain) = nullptr;
+static HRESULT(__stdcall *fnOrigCreateSwapChainForCoreWindow)(IDXGIFactory2 *This,
+                                                              /* [annotation][in] */
+                                                              _In_ IUnknown *pDevice,
+                                                              /* [annotation][in] */
+                                                              _In_ IUnknown *pWindow,
+                                                              /* [annotation][in] */
+                                                              _In_ const DXGI_SWAP_CHAIN_DESC1 *pDesc,
+                                                              /* [annotation][in] */
+                                                              _In_opt_ IDXGIOutput *pRestrictToOutput,
+                                                              /* [annotation][out] */
+                                                              _COM_Outptr_ IDXGISwapChain1 **ppSwapChain) = nullptr;
 
-HRESULT __stdcall Hooked_CreateSwapChainForCoreWindow(IDXGIFactory2 *This,
-                                                      /* [annotation][in] */
-                                                      _In_ IUnknown *pDevice,
-                                                      /* [annotation][in] */
-                                                      _In_ IUnknown *pWindow,
-                                                      /* [annotation][in] */
-                                                      _In_ const DXGI_SWAP_CHAIN_DESC1 *pDesc,
-                                                      /* [annotation][in] */
-                                                      _In_opt_ IDXGIOutput *pRestrictToOutput,
-                                                      /* [annotation][out] */
-                                                      _COM_Outptr_ IDXGISwapChain1 **ppSwapChain)
+static HRESULT __stdcall Hooked_CreateSwapChainForCoreWindow(IDXGIFactory2 *This,
+                                                             /* [annotation][in] */
+                                                             _In_ IUnknown *pDevice,
+                                                             /* [annotation][in] */
+                                                             _In_ IUnknown *pWindow,
+                                                             /* [annotation][in] */
+                                                             _In_ const DXGI_SWAP_CHAIN_DESC1 *pDesc,
+                                                             /* [annotation][in] */
+                                                             _In_opt_ IDXGIOutput *pRestrictToOutput,
+                                                             /* [annotation][out] */
+                                                             _COM_Outptr_ IDXGISwapChain1 **ppSwapChain)
 {
-	if (ppSwapChain)
-		*ppSwapChain = nullptr;
+	const DXGI_SWAP_CHAIN_DESC1 *overriddenDesc = pDesc;
+	DXGI_SWAP_CHAIN_DESC1 descCopy = {};
 
-	if (get_tls()->hooking_quirk_protection)
-	{
-		LogInfo(
-		    "Hooking Quirk: Unexpected call back into IDXGIFactory2::CreateSwapChainForCoreWindow, passing through\n");
-		// No known cases
-		return fnOrigCreateSwapChainForCoreWindow(This, pDevice, pWindow, pDesc, pRestrictToOutput, ppSwapChain);
-	}
-
-	if (!pDevice || is_d3d12_swap_chain_device(pDevice))
-	{
-		LogInfo("IDXGIFactory2::CreateSwapChainForCoreWindow with %s, passing through unwrapped\n",
-		        pDevice ? "ID3D12CommandQueue" : "null device");
-		get_tls()->hooking_quirk_protection = true;
-		HRESULT hr = fnOrigCreateSwapChainForCoreWindow(This, pDevice, pWindow, pDesc, pRestrictToOutput, ppSwapChain);
-		get_tls()->hooking_quirk_protection = false;
-		return hr;
-	}
-
-	HackerDevice *hackerDevice = nullptr;
-	DXGI_SWAP_CHAIN_DESC1 descCopy = {0};
-
-	LogInfo("*** Hooked IDXGIFactory2::CreateSwapChainForCoreWindow(%p) called\n", This);
-	LogInfo("  Device = %p\n", pDevice);
-	LogInfo("  SwapChain = %p\n", ppSwapChain);
-	LogInfo("  Description1 = %p\n", pDesc);
-
-	// Known limitation: Need the hWnd for mouse support
-
-	hackerDevice = sort_out_swap_chain_device_mess(&pDevice);
-
-	override_factory2_swap_chain(&pDesc, &descCopy, nullptr);
-
-	get_tls()->hooking_quirk_protection = true;
-	HRESULT hr = fnOrigCreateSwapChainForCoreWindow(This, pDevice, pWindow, pDesc, pRestrictToOutput, ppSwapChain);
-	get_tls()->hooking_quirk_protection = false;
-	if (FAILED(hr))
-	{
-		LogInfo("->Failed result %#x\n\n", hr);
-		if (ppSwapChain && *ppSwapChain)
-		{
-			(*ppSwapChain)->Release();
-			*ppSwapChain = nullptr;
-		}
-		goto out_release;
-	}
-	if (!ppSwapChain || !*ppSwapChain)
-	{
-		LogInfo("->CreateSwapChainForCoreWindow returned success without a swap chain\n\n");
-		hr = E_UNEXPECTED;
-		goto out_release;
-	}
-
-	wrap_factory2_swap_chain(hackerDevice, ppSwapChain);
-
-	LogInfo("->return result %#x\n", hr);
-out_release:
-	if (hackerDevice)
-		hackerDevice->Release();
-	return hr;
+	return InterceptCreateSwapChain(
+	    "IDXGIFactory2::CreateSwapChainForCoreWindow", "CreateSwapChainForCoreWindow", This, pDevice, ppSwapChain, [&]
+	    { return fnOrigCreateSwapChainForCoreWindow(This, pDevice, pWindow, pDesc, pRestrictToOutput, ppSwapChain); },
+	    [&] { LogInfo("  Description1 = %p\n", pDesc); },
+	    [&]
+	    {
+		    // Known limitation: Need the hWnd for mouse support
+		    override_factory2_swap_chain(&overriddenDesc, &descCopy, nullptr);
+	    },
+	    [&](IUnknown *unwrappedDevice)
+	    {
+		    return fnOrigCreateSwapChainForCoreWindow(This, unwrappedDevice, pWindow, overriddenDesc, pRestrictToOutput,
+			                                          ppSwapChain);
+	    },
+	    [&](HackerDevice *device) { wrap_factory2_swap_chain(device, ppSwapChain, nullptr); });
 }
 
 // Not sure we actually care about anything using DirectComposition, but for
 // completeness do so anyway, since it is virtually identical to the last two
 // anyway, just with no window.
 
-HRESULT(__stdcall *fnOrigCreateSwapChainForComposition)(IDXGIFactory2 *This,
-                                                        /* [annotation][in] */
-                                                        _In_ IUnknown *pDevice,
-                                                        /* [annotation][in] */
-                                                        _In_ const DXGI_SWAP_CHAIN_DESC1 *pDesc,
-                                                        /* [annotation][in] */
-                                                        _In_opt_ IDXGIOutput *pRestrictToOutput,
-                                                        /* [annotation][out] */
-                                                        _COM_Outptr_ IDXGISwapChain1 **ppSwapChain) = nullptr;
+static HRESULT(__stdcall *fnOrigCreateSwapChainForComposition)(IDXGIFactory2 *This,
+                                                               /* [annotation][in] */
+                                                               _In_ IUnknown *pDevice,
+                                                               /* [annotation][in] */
+                                                               _In_ const DXGI_SWAP_CHAIN_DESC1 *pDesc,
+                                                               /* [annotation][in] */
+                                                               _In_opt_ IDXGIOutput *pRestrictToOutput,
+                                                               /* [annotation][out] */
+                                                               _COM_Outptr_ IDXGISwapChain1 **ppSwapChain) = nullptr;
 
-HRESULT __stdcall Hooked_CreateSwapChainForComposition(IDXGIFactory2 *This,
-                                                       /* [annotation][in] */
-                                                       _In_ IUnknown *pDevice,
-                                                       /* [annotation][in] */
-                                                       _In_ const DXGI_SWAP_CHAIN_DESC1 *pDesc,
-                                                       /* [annotation][in] */
-                                                       _In_opt_ IDXGIOutput *pRestrictToOutput,
-                                                       /* [annotation][out] */
-                                                       _COM_Outptr_ IDXGISwapChain1 **ppSwapChain)
+static HRESULT __stdcall Hooked_CreateSwapChainForComposition(IDXGIFactory2 *This,
+                                                              /* [annotation][in] */
+                                                              _In_ IUnknown *pDevice,
+                                                              /* [annotation][in] */
+                                                              _In_ const DXGI_SWAP_CHAIN_DESC1 *pDesc,
+                                                              /* [annotation][in] */
+                                                              _In_opt_ IDXGIOutput *pRestrictToOutput,
+                                                              /* [annotation][out] */
+                                                              _COM_Outptr_ IDXGISwapChain1 **ppSwapChain)
 {
-	if (ppSwapChain)
-		*ppSwapChain = nullptr;
+	const DXGI_SWAP_CHAIN_DESC1 *overriddenDesc = pDesc;
+	DXGI_SWAP_CHAIN_DESC1 descCopy = {};
 
-	if (get_tls()->hooking_quirk_protection)
-	{
-		LogInfo(
-		    "Hooking Quirk: Unexpected call back into IDXGIFactory2::CreateSwapChainForComposition, passing through\n");
-		// No known cases
-		return fnOrigCreateSwapChainForComposition(This, pDevice, pDesc, pRestrictToOutput, ppSwapChain);
-	}
-
-	if (!pDevice || is_d3d12_swap_chain_device(pDevice))
-	{
-		LogInfo("IDXGIFactory2::CreateSwapChainForComposition with %s, passing through unwrapped\n",
-		        pDevice ? "ID3D12CommandQueue" : "null device");
-		get_tls()->hooking_quirk_protection = true;
-		HRESULT hr = fnOrigCreateSwapChainForComposition(This, pDevice, pDesc, pRestrictToOutput, ppSwapChain);
-		get_tls()->hooking_quirk_protection = false;
-		return hr;
-	}
-
-	HackerDevice *hackerDevice = nullptr;
-	DXGI_SWAP_CHAIN_DESC1 descCopy = {0};
-
-	LogInfo("*** Hooked IDXGIFactory2::CreateSwapChainForComposition(%p) called\n", This);
-	LogInfo("  Device = %p\n", pDevice);
-	LogInfo("  SwapChain = %p\n", ppSwapChain);
-	LogInfo("  Description1 = %p\n", pDesc);
-
-	// Known limitation: Need the hWnd for mouse support
-
-	hackerDevice = sort_out_swap_chain_device_mess(&pDevice);
-
-	override_factory2_swap_chain(&pDesc, &descCopy, nullptr);
-
-	get_tls()->hooking_quirk_protection = true;
-	HRESULT hr = fnOrigCreateSwapChainForComposition(This, pDevice, pDesc, pRestrictToOutput, ppSwapChain);
-	get_tls()->hooking_quirk_protection = false;
-	if (FAILED(hr))
-	{
-		LogInfo("->Failed result %#x\n\n", hr);
-		if (ppSwapChain && *ppSwapChain)
-		{
-			(*ppSwapChain)->Release();
-			*ppSwapChain = nullptr;
-		}
-		goto out_release;
-	}
-	if (!ppSwapChain || !*ppSwapChain)
-	{
-		LogInfo("->CreateSwapChainForComposition returned success without a swap chain\n\n");
-		hr = E_UNEXPECTED;
-		goto out_release;
-	}
-
-	wrap_factory2_swap_chain(hackerDevice, ppSwapChain);
-
-	LogInfo("->return result %#x\n", hr);
-out_release:
-	if (hackerDevice)
-		hackerDevice->Release();
-	return hr;
+	return InterceptCreateSwapChain(
+	    "IDXGIFactory2::CreateSwapChainForComposition", "CreateSwapChainForComposition", This, pDevice, ppSwapChain,
+	    [&] { return fnOrigCreateSwapChainForComposition(This, pDevice, pDesc, pRestrictToOutput, ppSwapChain); },
+	    [&] { LogInfo("  Description1 = %p\n", pDesc); },
+	    [&]
+	    {
+		    // Known limitation: Need the hWnd for mouse support
+		    override_factory2_swap_chain(&overriddenDesc, &descCopy, nullptr);
+	    },
+	    [&](IUnknown *unwrappedDevice)
+	    {
+		    return fnOrigCreateSwapChainForComposition(This, unwrappedDevice, overriddenDesc, pRestrictToOutput,
+			                                           ppSwapChain);
+	    },
+	    [&](HackerDevice *device) { wrap_factory2_swap_chain(device, ppSwapChain, nullptr); });
 }
 
 // -----------------------------------------------------------------------------
 // This hook should work in all variants, including the CreateSwapChain1
 // and CreateSwapChainForHwnd
 
-static void HookFactory2CreateSwapChainMethods(IDXGIFactory2 *dxgiFactory)
+static bool HookFactory2CreateSwapChainMethods(IDXGIFactory2 *dxgiFactory)
 {
 	DWORD dwOsErr;
 	SIZE_T hook_id;
 
 	LogInfo("*** IDXGIFactory2 creating hooks for CreateSwapChain variants. \n");
 
-	dwOsErr = cHookMgr.Hook(&hook_id, (void **)&fnOrigCreateSwapChainForHwnd,
-	                        lpvtbl_CreateSwapChainForHwnd(dxgiFactory), Hooked_CreateSwapChainForHwnd, 0);
+	if (!fnOrigCreateSwapChainForHwnd)
+	{
+		dwOsErr = cHookMgr.Hook(&hook_id, (void **)&fnOrigCreateSwapChainForHwnd,
+		                        lpvtbl_CreateSwapChainForHwnd(dxgiFactory), Hooked_CreateSwapChainForHwnd, 0);
 
-	if (dwOsErr == ERROR_SUCCESS)
-		LogInfo("  Successfully installed IDXGIFactory2->CreateSwapChainForHwnd hook.\n");
-	else
-		LogInfo("  *** Failed install IDXGIFactory2->CreateSwapChainForHwnd hook.\n");
+		if (dwOsErr == ERROR_SUCCESS)
+			LogInfo("  Successfully installed IDXGIFactory2->CreateSwapChainForHwnd hook.\n");
+		else
+			LogInfo("  *** Failed install IDXGIFactory2->CreateSwapChainForHwnd hook.\n");
+	}
 
-	dwOsErr = cHookMgr.Hook(&hook_id, (void **)&fnOrigCreateSwapChainForCoreWindow,
-	                        lpvtbl_CreateSwapChainForCoreWindow(dxgiFactory), Hooked_CreateSwapChainForCoreWindow, 0);
+	if (!fnOrigCreateSwapChainForCoreWindow)
+	{
+		dwOsErr =
+		    cHookMgr.Hook(&hook_id, (void **)&fnOrigCreateSwapChainForCoreWindow,
+			              lpvtbl_CreateSwapChainForCoreWindow(dxgiFactory), Hooked_CreateSwapChainForCoreWindow, 0);
 
-	if (dwOsErr == ERROR_SUCCESS)
-		LogInfo("  Successfully installed IDXGIFactory2->CreateSwapChainForCoreWindow hook.\n");
-	else
-		LogInfo("  *** Failed install IDXGIFactory2->CreateSwapChainForCoreWindow hook.\n");
+		if (dwOsErr == ERROR_SUCCESS)
+			LogInfo("  Successfully installed IDXGIFactory2->CreateSwapChainForCoreWindow hook.\n");
+		else
+			LogInfo("  *** Failed install IDXGIFactory2->CreateSwapChainForCoreWindow hook.\n");
+	}
 
-	dwOsErr = cHookMgr.Hook(&hook_id, (void **)&fnOrigCreateSwapChainForComposition,
-	                        lpvtbl_CreateSwapChainForComposition(dxgiFactory), Hooked_CreateSwapChainForComposition, 0);
+	if (!fnOrigCreateSwapChainForComposition)
+	{
+		dwOsErr =
+		    cHookMgr.Hook(&hook_id, (void **)&fnOrigCreateSwapChainForComposition,
+			              lpvtbl_CreateSwapChainForComposition(dxgiFactory), Hooked_CreateSwapChainForComposition, 0);
 
-	if (dwOsErr == ERROR_SUCCESS)
-		LogInfo("  Successfully installed IDXGIFactory2->CreateSwapChainForComposition hook.\n");
-	else
-		LogInfo("  *** Failed install IDXGIFactory2->CreateSwapChainForComposition hook.\n");
+		if (dwOsErr == ERROR_SUCCESS)
+			LogInfo("  Successfully installed IDXGIFactory2->CreateSwapChainForComposition hook.\n");
+		else
+			LogInfo("  *** Failed install IDXGIFactory2->CreateSwapChainForComposition hook.\n");
+	}
+
+	return fnOrigCreateSwapChainForHwnd && fnOrigCreateSwapChainForCoreWindow && fnOrigCreateSwapChainForComposition;
 }
 
 // -----------------------------------------------------------------------------
@@ -910,79 +902,36 @@ static HRESULT(__stdcall *fnOrigCreateSwapChain)(IDXGIFactory *This,
 // that input into an ID3D11Device1 using QueryInterface.  Leaving the original
 // code commented out at the bottom of the file, for reference.
 
-HRESULT __stdcall Hooked_CreateSwapChain(IDXGIFactory *This,
-                                         /* [annotation][in] */
-                                         _In_ IUnknown *pDevice,
-                                         /* [annotation][in] */
-                                         _In_ DXGI_SWAP_CHAIN_DESC *pDesc,
-                                         /* [annotation][out] */
-                                         _Out_ IDXGISwapChain **ppSwapChain)
+static HRESULT __stdcall Hooked_CreateSwapChain(IDXGIFactory *This,
+                                                /* [annotation][in] */
+                                                _In_ IUnknown *pDevice,
+                                                /* [annotation][in] */
+                                                _In_ DXGI_SWAP_CHAIN_DESC *pDesc,
+                                                /* [annotation][out] */
+                                                _Out_ IDXGISwapChain **ppSwapChain)
 {
-	if (get_tls()->hooking_quirk_protection)
-	{
-		LogInfo("Hooking Quirk: Unexpected call back into IDXGIFactory::CreateSwapChain, passing through\n");
-		// Known case: DirectX implements D3D11CreateDeviceAndSwapChain
-		//             by calling DXGIFactory::CreateSwapChain (if
-		//             ppSwapChain is not nullptr), triggering this if we
-		//             call the former and have hooked the later.
-		//             Note that the Steam overlay depends on this.
-		return fnOrigCreateSwapChain(This, pDevice, pDesc, ppSwapChain);
-	}
+	DXGI_SWAP_CHAIN_DESC origSwapChainDesc = {};
 
-	if (!pDevice || is_d3d12_swap_chain_device(pDevice))
-	{
-		LogInfo("IDXGIFactory::CreateSwapChain with %s, passing through unwrapped\n",
-		        pDevice ? "ID3D12CommandQueue" : "null device");
-		get_tls()->hooking_quirk_protection = true;
-		HRESULT hr = fnOrigCreateSwapChain(This, pDevice, pDesc, ppSwapChain);
-		get_tls()->hooking_quirk_protection = false;
-		return hr;
-	}
-
-	LogInfo("\n*** Hooked IDXGIFactory::CreateSwapChain(%p) called\n", This);
-	LogInfo("  Device = %p\n", pDevice);
-	LogInfo("  SwapChain = %p\n", ppSwapChain);
-	LogInfo("  Description = %p\n", pDesc);
-
-	HackerDevice *hackerDevice = nullptr;
-	DXGI_SWAP_CHAIN_DESC origSwapChainDesc;
-
-	hackerDevice = sort_out_swap_chain_device_mess(&pDevice);
-
-	override_swap_chain(pDesc, &origSwapChainDesc);
-
-	get_tls()->hooking_quirk_protection = true;
-	HRESULT hr = fnOrigCreateSwapChain(This, pDevice, pDesc, ppSwapChain);
-	get_tls()->hooking_quirk_protection = false;
-	if (FAILED(hr))
-	{
-		LogInfo("->Failed result %#x\n\n", hr);
-	}
-	else
-	{
-		IDXGISwapChain *retChain = ppSwapChain ? *ppSwapChain : nullptr;
-		LogInfo("  CreateSwapChain returned handle = %p\n", retChain);
-		analyse_iunknown(retChain);
-
-		wrap_swap_chain(hackerDevice, ppSwapChain, pDesc, &origSwapChainDesc);
-
-		LogInfo("->IDXGIFactory::CreateSwapChain return result %#x\n\n", hr);
-	}
-
-	if (hackerDevice)
-		hackerDevice->Release();
-	return hr;
+	return InterceptCreateSwapChain(
+	    "IDXGIFactory::CreateSwapChain", "CreateSwapChain", This, pDevice, ppSwapChain,
+	    [&] { return fnOrigCreateSwapChain(This, pDevice, pDesc, ppSwapChain); },
+	    [&] { LogInfo("  Description = %p\n", pDesc); }, [&] { override_swap_chain(pDesc, &origSwapChainDesc); },
+	    [&](IUnknown *unwrappedDevice) { return fnOrigCreateSwapChain(This, unwrappedDevice, pDesc, ppSwapChain); },
+	    [&](HackerDevice *device)
+	    {
+		    LogInfo("  CreateSwapChain returned handle = %p\n", *ppSwapChain);
+		    analyse_iunknown(*ppSwapChain);
+		    wrap_swap_chain(device, ppSwapChain, pDesc, &origSwapChainDesc);
+	    });
 }
 
 // -----------------------------------------------------------------------------
 // This hook should work in all variants, including the CreateSwapChain1
 // and CreateSwapChainForHwnd
 
-static void HookCreateSwapChain(void *factory)
+static bool HookCreateSwapChain(IDXGIFactory *dxgiFactory)
 {
 	LogInfo("*** IDXGIFactory creating hook for CreateSwapChain. \n");
-
-	auto *dxgiFactory = reinterpret_cast<IDXGIFactory *>(factory);
 
 	SIZE_T hook_id;
 	DWORD dwOsErr = cHookMgr.Hook(&hook_id, (void **)&fnOrigCreateSwapChain, lpvtbl_CreateSwapChain(dxgiFactory),
@@ -992,36 +941,76 @@ static void HookCreateSwapChain(void *factory)
 		LogInfo("  Successfully installed IDXGIFactory->CreateSwapChain hook.\n");
 	else
 		LogInfo("  *** Failed install IDXGIFactory->CreateSwapChain hook.\n");
+
+	return dwOsErr == ERROR_SUCCESS && fnOrigCreateSwapChain != nullptr;
 }
 
 // -----------------------------------------------------------------------------
-// Install IDXGIFactory2 swap-chain hooks without replacing the caller's
-// requested factory interface pointer (which may be IDXGIFactory4/5/6/7).
+// Thread-safe lazy installation of IDXGIFactory and IDXGIFactory2 swap-chain
+// hooks without replacing the caller's requested factory interface pointer
+// (which may be IDXGIFactory4/5/6/7).
 
-static void HookFactory2IfSupported(void *factory)
+static SRWLOCK g_dxgi_hook_lock = SRWLOCK_INIT;
+static std::atomic<bool> g_create_swap_chain_hooked{false};
+static std::atomic<bool> g_factory2_swap_chain_hooks_installed{false};
+
+static void InstallFactorySwapChainHooks(void *factory)
 {
-	if (!factory || fnOrigCreateSwapChainForHwnd)
+	if (!factory)
 		return;
 
-	IDXGIFactory2 *dxgiFactory = nullptr;
-	HRESULT res = reinterpret_cast<IUnknown *>(factory)->QueryInterface(IID_PPV_ARGS(&dxgiFactory));
-	if (SUCCEEDED(res) && dxgiFactory)
+	const bool needLegacyHook = !g_create_swap_chain_hooked.load(std::memory_order_acquire);
+	const bool needFactory2Hooks = !g_factory2_swap_chain_hooks_installed.load(std::memory_order_acquire);
+	if (!needLegacyHook && !needFactory2Hooks)
+		return;
+
+	auto *unknownFactory = reinterpret_cast<IUnknown *>(factory);
+
+	ScopedComRef<IDXGIFactory> dxgiFactory;
+	if (needLegacyHook)
 	{
-		LogInfo("  QueryInterface(IDXGIFactory2) for swap-chain hooks succeeded, factory = %p\n", dxgiFactory);
-		HookFactory2CreateSwapChainMethods(dxgiFactory);
-		dxgiFactory->Release();
+		IDXGIFactory *rawFactory = nullptr;
+		if (SUCCEEDED(unknownFactory->QueryInterface(IID_PPV_ARGS(&rawFactory))))
+			dxgiFactory.reset(rawFactory);
+	}
+
+	ScopedComRef<IDXGIFactory2> dxgiFactory2;
+	if (needFactory2Hooks)
+	{
+		IDXGIFactory2 *rawFactory2 = nullptr;
+		if (SUCCEEDED(unknownFactory->QueryInterface(IID_PPV_ARGS(&rawFactory2))))
+			dxgiFactory2.reset(rawFactory2);
+	}
+
+	if (!dxgiFactory && !dxgiFactory2)
+		return;
+
+	{
+		ScopedSrwLockExclusive lock(&g_dxgi_hook_lock);
+		if (dxgiFactory && !g_create_swap_chain_hooked.load(std::memory_order_relaxed))
+		{
+			if (HookCreateSwapChain(dxgiFactory.get()))
+				g_create_swap_chain_hooked.store(true, std::memory_order_release);
+		}
+		if (dxgiFactory2 && !g_factory2_swap_chain_hooks_installed.load(std::memory_order_relaxed))
+		{
+			LogInfo("  QueryInterface(IDXGIFactory2) for swap-chain hooks succeeded, factory = %p\n",
+			        dxgiFactory2.get());
+			if (HookFactory2CreateSwapChainMethods(dxgiFactory2.get()))
+				g_factory2_swap_chain_hooks_installed.store(true, std::memory_order_release);
+		}
 	}
 }
 
 // -----------------------------------------------------------------------------
-// Actual function called by the game for every CreateDXGIFactory they make.
-// This is only called for the in-process game, not system wide.
+// Shared interception pipeline for CreateDXGIFactory, CreateDXGIFactory1, and
+// CreateDXGIFactory2. Each entry point forwards through its own original
+// trampoline so external hooks and call expectations remain intact.
 
-HRESULT(__stdcall *fnOrigCreateDXGIFactory)(REFIID riid, _Out_ void **ppFactory) = CreateDXGIFactory;
-
-HRESULT __stdcall Hooked_CreateDXGIFactory(REFIID riid, void **ppFactory)
+template <typename InvokeOrigFn>
+static HRESULT InterceptCreateFactory(const char *apiName, REFIID riid, void **ppFactory, InvokeOrigFn &&invokeOrig)
 {
-	LogInfo("*** Hooked_CreateDXGIFactory called with riid: %s\n", NameFromIID(riid).c_str());
+	LogInfo("*** Hooked_%s called with riid: %s\n", apiName, NameFromIID(riid).c_str());
 
 	// If this happens to be first call from the game, let's make sure to load
 	// up our d3d11.dll and the .ini file.
@@ -1030,7 +1019,7 @@ HRESULT __stdcall Hooked_CreateDXGIFactory(REFIID riid, void **ppFactory)
 	if (!G->bIntendedTargetExe)
 	{
 		LogInfo("   Not intended target exe, passing through to real DX\n");
-		return fnOrigCreateDXGIFactory(riid, ppFactory);
+		return invokeOrig();
 	}
 
 	// If allow_platform_update=0 was explicitly requested, refuse IDXGIFactory2.
@@ -1042,7 +1031,9 @@ HRESULT __stdcall Hooked_CreateDXGIFactory(REFIID riid, void **ppFactory)
 		return E_NOINTERFACE;
 	}
 
-	HRESULT hr = fnOrigCreateDXGIFactory(riid, ppFactory);
+	// Call original factory, regardless of what they requested, to keep the
+	// same expected sequence from their perspective.  (Which includes refcounts)
+	HRESULT hr = invokeOrig();
 	if (FAILED(hr))
 	{
 		LogInfo("->failed with HRESULT=%x\n", hr);
@@ -1050,14 +1041,22 @@ HRESULT __stdcall Hooked_CreateDXGIFactory(REFIID riid, void **ppFactory)
 	}
 
 	if (ppFactory && *ppFactory)
-	{
-		if (!fnOrigCreateSwapChain)
-			HookCreateSwapChain(*ppFactory);
-		HookFactory2IfSupported(*ppFactory);
-	}
+		InstallFactorySwapChainHooks(*ppFactory);
 
-	LogInfo("  CreateDXGIFactory returned factory = %p, result = %x\n", ppFactory ? *ppFactory : nullptr, hr);
+	LogInfo("  %s returned factory = %p, result = %x\n", apiName, ppFactory ? *ppFactory : nullptr, hr);
 	return hr;
+}
+
+// -----------------------------------------------------------------------------
+// Actual function called by the game for every CreateDXGIFactory they make.
+// This is only called for the in-process game, not system wide.
+
+HRESULT(__stdcall *fnOrigCreateDXGIFactory)(REFIID riid, _Out_ void **ppFactory) = CreateDXGIFactory;
+
+HRESULT __stdcall Hooked_CreateDXGIFactory(REFIID riid, void **ppFactory)
+{
+	return InterceptCreateFactory("CreateDXGIFactory", riid, ppFactory,
+	                              [&] { return fnOrigCreateDXGIFactory(riid, ppFactory); });
 }
 
 // -----------------------------------------------------------------------------
@@ -1066,45 +1065,8 @@ HRESULT(__stdcall *fnOrigCreateDXGIFactory1)(REFIID riid, _Out_ void **ppFactory
 
 HRESULT __stdcall Hooked_CreateDXGIFactory1(REFIID riid, void **ppFactory1)
 {
-	LogInfo("*** Hooked_CreateDXGIFactory1 called with riid: %s\n", NameFromIID(riid).c_str());
-
-	// If this happens to be first call from the game, let's make sure to load
-	// up our d3d11.dll and the .ini file.
-	InitD311();
-
-	if (!G->bIntendedTargetExe)
-	{
-		LogInfo("   Not intended target exe, passing through to real DX\n");
-		return fnOrigCreateDXGIFactory1(riid, ppFactory1);
-	}
-
-	// If allow_platform_update=0 was explicitly requested, refuse IDXGIFactory2.
-	if (riid == __uuidof(IDXGIFactory2) && !G->enable_platform_update)
-	{
-		LogInfo("  returns E_NOINTERFACE as error for IDXGIFactory2.\n");
-		if (ppFactory1)
-			*ppFactory1 = nullptr;
-		return E_NOINTERFACE;
-	}
-
-	// Call original factory, regardless of what they requested, to keep the
-	// same expected sequence from their perspective.  (Which includes refcounts)
-	HRESULT hr = fnOrigCreateDXGIFactory1(riid, ppFactory1);
-	if (FAILED(hr))
-	{
-		LogInfo("->failed with HRESULT=%x\n", hr);
-		return hr;
-	}
-
-	if (ppFactory1 && *ppFactory1)
-	{
-		if (!fnOrigCreateSwapChain)
-			HookCreateSwapChain(*ppFactory1);
-		HookFactory2IfSupported(*ppFactory1);
-	}
-
-	LogInfo("  CreateDXGIFactory1 returned factory = %p, result = %x\n", ppFactory1 ? *ppFactory1 : nullptr, hr);
-	return hr;
+	return InterceptCreateFactory("CreateDXGIFactory1", riid, ppFactory1,
+	                              [&] { return fnOrigCreateDXGIFactory1(riid, ppFactory1); });
 }
 
 // We cannot statically initialise this, since the function doesn't exist until
@@ -1115,45 +1077,8 @@ HRESULT(__stdcall *fnOrigCreateDXGIFactory2)(UINT Flags, REFIID riid, _Out_ void
 
 HRESULT __stdcall Hooked_CreateDXGIFactory2(UINT Flags, REFIID riid, void **ppFactory2)
 {
-	LogInfo("*** Hooked_CreateDXGIFactory2 called with riid: %s\n", NameFromIID(riid).c_str());
-
-	// If this happens to be first call from the game, let's make sure to load
-	// up our d3d11.dll and the .ini file.
-	InitD311();
-
-	if (!G->bIntendedTargetExe)
-	{
-		LogInfo("   Not intended target exe, passing through to real DX\n");
-		return fnOrigCreateDXGIFactory2(Flags, riid, ppFactory2);
-	}
-
-	// If allow_platform_update=0 was explicitly requested, refuse IDXGIFactory2.
-	if (riid == __uuidof(IDXGIFactory2) && !G->enable_platform_update)
-	{
-		LogInfo("  returns E_NOINTERFACE as error for IDXGIFactory2.\n");
-		if (ppFactory2)
-			*ppFactory2 = nullptr;
-		return E_NOINTERFACE;
-	}
-
-	// Call original factory, regardless of what they requested, to keep the
-	// same expected sequence from their perspective.  (Which includes refcounts)
-	HRESULT hr = fnOrigCreateDXGIFactory2(Flags, riid, ppFactory2);
-	if (FAILED(hr))
-	{
-		LogInfo("->failed with HRESULT=%x\n", hr);
-		return hr;
-	}
-
-	if (ppFactory2 && *ppFactory2)
-	{
-		if (!fnOrigCreateSwapChain)
-			HookCreateSwapChain(*ppFactory2);
-		HookFactory2IfSupported(*ppFactory2);
-	}
-
-	LogInfo("  CreateDXGIFactory2 returned factory = %p, result = %x\n", ppFactory2 ? *ppFactory2 : nullptr, hr);
-	return hr;
+	return InterceptCreateFactory("CreateDXGIFactory2", riid, ppFactory2,
+	                              [&] { return fnOrigCreateDXGIFactory2(Flags, riid, ppFactory2); });
 }
 
 // -----------------------------------------------------------------------------

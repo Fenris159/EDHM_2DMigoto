@@ -1,11 +1,11 @@
 #pragma once
 
 #include <dxgi1_2.h>
-#include <atomic>
 
 #include "HackerDevice.h"
 #include "HackerContext.h"
 #include "Overlay.h"
+#include "SwapChainFrameCoordinator.h"
 
 // Forward references required because of circular references from the
 // other 'Hacker' objects.
@@ -31,23 +31,18 @@ class HackerSwapChain : public IDXGISwapChain1
 	IDXGISwapChain1 *mOrigSwapChain1;
 	HackerDevice *mHackerDevice;
 	HackerContext *mHackerContext;
-	std::atomic<DWORD> mFrameThread{0};
-	std::atomic<unsigned> mProxyFramesActive{0};
-	std::atomic<void *> mObservedPresent{nullptr};
-	std::atomic<void *> mObservedPresent1{nullptr};
-	bool mFrameOwnerTracked = false;
+	SwapChainFrameState mFrameState;
+
+	void ObserveProxyPresentBoundary();
+
+  private:
+	friend class SwapChainFrameCoordinator;
 
   public:
 	HackerSwapChain(IDXGISwapChain1 *pSwapChain, HackerDevice *pDevice, HackerContext *pContext);
 
 	IDXGISwapChain1 *GetOrigSwapChain1();
 	void RunFrameActions();
-	void ObserveProxyPresent();
-	bool AcquireProxyFrameOwner();
-	void EnterProxyFrame();
-	void LeaveProxyFrame();
-	void BeginProxyFrame(bool &profiling);
-	void EndProxyFrame(bool profiling);
 	Overlay *mOverlay;
 
 	/** IUnknown **/

@@ -1,0 +1,324 @@
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <type_traits>
+
+#ifdef _WIN32
+#include <dxgi1_2.h>
+#endif
+
+class SwapChainFrameCoordinatorCore;
+class SwapChainFrameCoordinator;
+
+// Per-swap-chain coordination state owned by HackerSwapChain. Tracks frame
+// thread affinity, active outer-proxy scopes on this chain, cached vtable
+// Present/Present1 observation targets, and native lifetime-tracking status.
+class SwapChainFrameState
+{
+  public:
+	SwapChainFrameState() noexcept = default;
+	~SwapChainFrameState() noexcept = default;
+	SwapChainFrameState(const SwapChainFrameState &) = delete;
+	SwapChainFrameState &operator=(const SwapChainFrameState &) = delete;
+	SwapChainFrameState(SwapChainFrameState &&) = delete;
+	SwapChainFrameState &operator=(SwapChainFrameState &&) = delete;
+
+	bool IsOwnerTracked() const noexcept
+	{
+		return owner_tracked_.load(std::memory_order_acquire);
+	}
+
+	uint32_t FrameThreadId() const noexcept
+	{
+		return frame_thread_.load(std::memory_order_acquire);
+	}
+
+	uint32_t ActiveOuterFrames() const noexcept
+	{
+		return active_outer_frames_.load(std::memory_order_acquire);
+	}
+
+	void *ObservedPresent() const noexcept
+	{
+		return observed_present_.load(std::memory_order_acquire);
+	}
+
+	void *ObservedPresent1() const noexcept
+	{
+		return observed_present1_.load(std::memory_order_acquire);
+	}
+
+  private:
+	friend class SwapChainFrameCoordinatorCore;
+	friend class SwapChainFrameCoordinator;
+
+	std::atomic<uint32_t> frame_thread_{0};
+	std::atomic<uint32_t> active_outer_frames_{0};
+	std::atomic<void *> observed_present_{nullptr};
+	std::atomic<void *> observed_present1_{nullptr};
+	std::atomic<bool> owner_tracked_{false};
+};
+
+// Constant-initialized, trivially-destructible primary frame-owner slot.
+// Native swap-chain private-data callbacks may retire an owner after DLL/CRT
+// teardown, so retirement must touch only this lock-free atomic slot.
+struct SwapChainFrameOwnerSlot
+{
+	std::atomic<const void *> owner{nullptr};
+
+	bool TryClaim(const void *chain) noexcept
+	{
+		if (!chain)
+			return false;
+		const void *expected = nullptr;
+		return owner.compare_exchange_strong(expected, chain, std::memory_order_acq_rel, std::memory_order_acquire) ||
+		       expected == chain;
+	}
+
+	void Retire(const void *chain) noexcept
+	{
+		if (!chain)
+			return;
+		const void *expected = chain;
+		owner.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel, std::memory_order_relaxed);
+	}
+
+	const void *Current() const noexcept
+	{
+		return owner.load(std::memory_order_acquire);
+	}
+};
+
+static_assert(std::is_trivially_destructible_v<SwapChainFrameOwnerSlot>,
+              "SwapChainFrameOwnerSlot must remain trivially destructible across DLL/CRT teardown");
+
+// Pure, adapter-driven state machine and unified Present execution seam.
+// Encapsulates primary frame-owner election, per-chain forwarding suppression,
+// nested outer-Present reentrancy tracking, thread affinity, vtable slot
+// observation, and unified pre/protected-present/post execution so all core
+// invariants can be unit-tested in-process without DXGI or child processes.
+class SwapChainFrameCoordinatorCore
+{
+  public:
+	SwapChainFrameCoordinatorCore() noexcept : owned_slot_{}, owner_slot_(&owned_slot_) {}
+
+	explicit SwapChainFrameCoordinatorCore(SwapChainFrameOwnerSlot *external_owner_slot) noexcept
+	    : owned_slot_{}, owner_slot_(external_owner_slot ? external_owner_slot : &owned_slot_)
+	{
+	}
+
+	~SwapChainFrameCoordinatorCore() noexcept = default;
+	SwapChainFrameCoordinatorCore(const SwapChainFrameCoordinatorCore &) = delete;
+	SwapChainFrameCoordinatorCore &operator=(const SwapChainFrameCoordinatorCore &) = delete;
+	SwapChainFrameCoordinatorCore(SwapChainFrameCoordinatorCore &&) = delete;
+	SwapChainFrameCoordinatorCore &operator=(SwapChainFrameCoordinatorCore &&) = delete;
+
+	bool RegisterChain(const void *chain, SwapChainFrameState &state, bool lifetime_tracked) noexcept
+	{
+		state.owner_tracked_.store(lifetime_tracked, std::memory_order_release);
+		if (!lifetime_tracked)
+			return false;
+		return owner_slot_->TryClaim(chain);
+	}
+
+	void RetireChain(const void *chain) noexcept
+	{
+		owner_slot_->Retire(chain);
+	}
+
+	const void *PrimaryOwner() const noexcept
+	{
+		return owner_slot_->Current();
+	}
+
+	static void RecordFrameThread(SwapChainFrameState &state, uint32_t thread_id) noexcept
+	{
+		if (thread_id == 0)
+			return;
+		uint32_t expected = 0;
+		state.frame_thread_.compare_exchange_strong(expected, thread_id, std::memory_order_acq_rel,
+		                                            std::memory_order_acquire);
+	}
+
+	bool TryAcquireFrameOwner(const void *chain, SwapChainFrameState &state, uint32_t thread_id) noexcept
+	{
+		if (!chain || thread_id == 0 || !state.owner_tracked_.load(std::memory_order_acquire))
+			return false;
+		if (!owner_slot_->TryClaim(chain))
+			return false;
+		uint32_t established_thread = state.frame_thread_.load(std::memory_order_acquire);
+		if (established_thread == 0)
+			state.frame_thread_.compare_exchange_strong(established_thread, thread_id, std::memory_order_acq_rel,
+			                                            std::memory_order_acquire);
+		if (established_thread != 0 && established_thread != thread_id)
+			return false;
+		return true;
+	}
+
+	static bool ShouldSuppressDirectPresent(const SwapChainFrameState &state, const void *thread_outer_chain) noexcept
+	{
+		return thread_outer_chain != nullptr || state.active_outer_frames_.load(std::memory_order_acquire) != 0;
+	}
+
+	template <typename HookAdapter>
+	static void ObservePresentSlots(SwapChainFrameState &state, void *present_slot, void *present1_slot,
+	                                HookAdapter &adapter)
+	{
+		if (state.observed_present_.load(std::memory_order_acquire) == present_slot &&
+		    state.observed_present1_.load(std::memory_order_acquire) == present1_slot)
+			return;
+
+		if (!adapter.ResolveOwnModule())
+			return;
+
+		const bool present_foreign = present_slot != nullptr && !adapter.IsOwnModuleAddress(present_slot);
+		const bool present1_foreign = present1_slot != nullptr && !adapter.IsOwnModuleAddress(present1_slot);
+		if (!present_foreign && !present1_foreign)
+		{
+			state.observed_present_.store(present_slot, std::memory_order_release);
+			state.observed_present1_.store(present1_slot, std::memory_order_release);
+			return;
+		}
+
+		adapter.InstallForeignHooks(present_slot, present_foreign, present1_slot, present1_foreign);
+		state.observed_present_.store(present_slot, std::memory_order_release);
+		state.observed_present1_.store(present1_slot, std::memory_order_release);
+	}
+
+	template <typename PresentAdapter>
+	auto ExecuteDirectPresent(SwapChainFrameState &state, bool is_test_present, PresentAdapter &adapter)
+	{
+		if (ShouldSuppressDirectPresent(state, adapter.GetThreadOuterChain()))
+			return InvokeProtectedPresent(adapter);
+
+		if (!is_test_present)
+			RecordFrameThread(state, adapter.CurrentThreadId());
+
+		return ExecutePresentPhases(!is_test_present, adapter);
+	}
+
+	template <typename PresentAdapter>
+	auto ExecuteOuterPresent(void *chain, SwapChainFrameState &state, bool is_test_present, PresentAdapter &adapter)
+	{
+		if (!chain)
+			return adapter.InvokePresent();
+
+		// Even a rejected, test, or secondary outer call must suppress any saved
+		// Present it forwards (including on another thread). Eligibility to run
+		// frame actions is evaluated separately from the forwarding-suppression scope.
+		const ScopedOuterFrame<PresentAdapter> outer_scope(state, adapter, chain);
+		const bool run_frame = outer_scope.IsTopLevel() && !is_test_present &&
+		                       TryAcquireFrameOwner(chain, state, adapter.CurrentThreadId());
+
+		return ExecutePresentPhases(run_frame, adapter);
+	}
+
+  private:
+	template <typename PresentAdapter> class ScopedQuirkProtection
+	{
+	  public:
+		explicit ScopedQuirkProtection(PresentAdapter &adapter) noexcept
+		    : adapter_(adapter), previous_(adapter.GetHookingQuirkProtection())
+		{
+			adapter_.SetHookingQuirkProtection(true);
+		}
+		~ScopedQuirkProtection() noexcept
+		{
+			adapter_.SetHookingQuirkProtection(previous_);
+		}
+		ScopedQuirkProtection(const ScopedQuirkProtection &) = delete;
+		ScopedQuirkProtection &operator=(const ScopedQuirkProtection &) = delete;
+		ScopedQuirkProtection(ScopedQuirkProtection &&) = delete;
+		ScopedQuirkProtection &operator=(ScopedQuirkProtection &&) = delete;
+
+	  private:
+		PresentAdapter &adapter_;
+		bool previous_;
+	};
+
+	template <typename PresentAdapter> class ScopedOuterFrame
+	{
+	  public:
+		ScopedOuterFrame(SwapChainFrameState &state, PresentAdapter &adapter, void *chain) noexcept
+		    : state_(state), adapter_(adapter), previous_chain_(adapter.GetThreadOuterChain()),
+		      tls_updated_(adapter.SetThreadOuterChain(chain))
+		{
+			state_.active_outer_frames_.fetch_add(1, std::memory_order_acq_rel);
+		}
+		~ScopedOuterFrame() noexcept
+		{
+			if (tls_updated_)
+				adapter_.SetThreadOuterChain(previous_chain_);
+			state_.active_outer_frames_.fetch_sub(1, std::memory_order_acq_rel);
+		}
+		ScopedOuterFrame(const ScopedOuterFrame &) = delete;
+		ScopedOuterFrame &operator=(const ScopedOuterFrame &) = delete;
+		ScopedOuterFrame(ScopedOuterFrame &&) = delete;
+		ScopedOuterFrame &operator=(ScopedOuterFrame &&) = delete;
+
+		bool IsTopLevel() const noexcept
+		{
+			return tls_updated_ && previous_chain_ == nullptr;
+		}
+
+	  private:
+		SwapChainFrameState &state_;
+		PresentAdapter &adapter_;
+		void *previous_chain_;
+		bool tls_updated_;
+	};
+
+	template <typename PresentAdapter> static auto InvokeProtectedPresent(PresentAdapter &adapter)
+	{
+		auto call_protected = [&adapter]()
+		{
+			const ScopedQuirkProtection<PresentAdapter> quirk_guard(adapter);
+			return adapter.InvokePresent();
+		};
+		const auto hr = call_protected();
+		adapter.OnPresentResult(hr);
+		return hr;
+	}
+
+	template <typename PresentAdapter> static auto ExecutePresentPhases(bool run_frame_actions, PresentAdapter &adapter)
+	{
+		if (run_frame_actions)
+			adapter.RunPrePresent();
+
+		const auto hr = InvokeProtectedPresent(adapter);
+
+		if (run_frame_actions)
+			adapter.RunPostPresent();
+
+		return hr;
+	}
+
+	SwapChainFrameOwnerSlot owned_slot_;
+	SwapChainFrameOwnerSlot *owner_slot_;
+};
+
+static_assert(std::is_trivially_destructible_v<SwapChainFrameCoordinatorCore>,
+              "SwapChainFrameCoordinatorCore must remain trivially destructible");
+
+#ifdef _WIN32
+class HackerSwapChain;
+
+// Production runtime facade connecting HackerSwapChain and the outer-proxy
+// Present/Present1 detours to SwapChainFrameCoordinatorCore.
+class SwapChainFrameCoordinator
+{
+  public:
+	SwapChainFrameCoordinator() = delete;
+
+	static void RegisterSwapChain(HackerSwapChain *chain) noexcept;
+	static void RetireSwapChain(const HackerSwapChain *chain) noexcept;
+	static void ObservePresentSlots(HackerSwapChain *chain) noexcept;
+	static HRESULT ExecutePresent(HackerSwapChain *chain, UINT sync_interval, UINT flags);
+	static HRESULT ExecutePresent1(HackerSwapChain *chain, UINT sync_interval, UINT present_flags,
+	                               const DXGI_PRESENT_PARAMETERS *present_parameters);
+
+  private:
+	struct Impl;
+};
+#endif

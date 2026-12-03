@@ -1,9 +1,15 @@
+#pragma once
+
 #include "HackerDevice.h"
+#include "ConfigurationSession.h"
+#include "PersistentSettingsStore.h"
 
 void FlagConfigReload(HackerDevice *device, void *private_data);
 void LoadConfigFile();
+void LoadConfigFromDirectory(const wchar_t *dir);
 void ReloadConfig(HackerDevice *device);
 void LoadProfileManagerConfig(const wchar_t *config_dir);
+// Thin forwarding entry points to GetPersistentSettingsStore().
 // True when there are no pending settings or the complete file was replaced.
 bool SavePersistentSettings();
 bool WipeUserConfig();
@@ -73,4 +79,4 @@ bool get_namespaced_section_name_lower(const wstring *section, const wstring *in
 bool get_section_namespace(const wchar_t *section, wstring *ret);
 wstring get_namespaced_var_name_lower(const wstring var, const wstring *ini_namespace);
 
-CommandListVariable *RegisterGlobalVariable(wstring &name, float *fval, VariableFlags flags);
+CommandListVariable *RegisterGlobalVariable(const wstring &name, float *fval, VariableFlags flags);

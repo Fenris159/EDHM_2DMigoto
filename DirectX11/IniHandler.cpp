@@ -22,10 +22,11 @@
 #include "ShaderRegex.h"
 #include "cursor.h"
 #include "WineCompat.h"
-#include "PersistentSettingsState.h"
+#include "PersistentSettingsStore.h"
 #include "ConfigurationLifetime.h"
-#include <io.h>
+#include "ConfigurationSession.h"
 #include <chrono>
+#include <optional>
 
 #include "vector"
 #include <locale>
@@ -33,12 +34,15 @@
 
 #define INI_FILENAME L"d3dx.ini"
 
-static PersistentSettingsState persistent_settings_state;
-static std::mutex persistent_settings_save_mutex;
-
 static bool GetMigotoDirectory(wchar_t *path, size_t path_size)
 {
-	if (!path || path_size > MAXDWORD)
+	if (!path || path_size == 0 || path_size > MAXDWORD)
+		return false;
+
+	bool override_active = false;
+	if (GetConfigDirectoryOverride().TryCopy(path, path_size, &override_active))
+		return true;
+	if (override_active)
 		return false;
 
 	DWORD length = GetModuleFileNameW(migoto_handle, path, static_cast<DWORD>(path_size));
@@ -291,6 +295,11 @@ struct IniSection
 typedef std::map<wstring, IniSection, WStringInsensitiveLess> IniSections;
 
 IniSections ini_sections;
+
+void ClearParsedIniSections()
+{
+	ini_sections.clear();
+}
 
 // Returns an iterator to the first element in a set that does not begin with
 // prefix in a case insensitive way. Combined with set::lower_bound, this can
@@ -1683,16 +1692,17 @@ static void GetUserConfigPath(const wchar_t *migoto_path)
 {
 	std::string tmp;
 	wstring rel_path;
+	wstring resolved_path;
 
 	GetIniString(L"Include", L"user_config", L"d3dx_user.ini", &tmp);
 	if (tmp.empty())
 		tmp = "d3dx_user.ini";
 	rel_path = wstring(tmp.begin(), tmp.end()); // Future work: Sort out wide character mess
 	if (!((tmp.length() >= 2 && tmp[1] == ':') || tmp[0] == '\\' || tmp[0] == '/'))
-		G->user_config = wstring(migoto_path) + rel_path;
+		resolved_path = wstring(migoto_path) + rel_path;
 	else
-		G->user_config = rel_path;
-	persistent_settings_state.BeginLoad(G->user_config);
+		resolved_path = rel_path;
+	GetPersistentSettingsStore().BeginLoad(resolved_path);
 }
 
 static void ParseIncludedIniFiles()
@@ -2276,20 +2286,19 @@ static CustomResource *ParseResourceSection(const wchar_t *section_name, const w
 		wchar_t path[MAX_PATH];
 		if (!namespace_path.empty())
 		{
-			GetModuleFileName(migoto_handle, path, MAX_PATH);
-			wcsrchr(path, L'\\')[1] = 0;
-			wcscat(path, namespace_path.c_str());
-			wcscat(path, setting);
-			if (GetFileAttributes(path) != INVALID_FILE_ATTRIBUTES)
+			if (GetMigotoDirectory(path, ARRAYSIZE(path)) &&
+			    SUCCEEDED(StringCchCatW(path, ARRAYSIZE(path), namespace_path.c_str())) &&
+			    SUCCEEDED(StringCchCatW(path, ARRAYSIZE(path), setting)) &&
+			    GetFileAttributes(path) != INVALID_FILE_ATTRIBUTES)
 				found = true;
 		}
 		if (!found)
 		{
-			GetModuleFileName(migoto_handle, path, MAX_PATH);
-			wcsrchr(path, L'\\')[1] = 0;
-			wcscat(path, setting);
+			if (GetMigotoDirectory(path, ARRAYSIZE(path)) && SUCCEEDED(StringCchCatW(path, ARRAYSIZE(path), setting)))
+				found = true;
 		}
-		custom_resource->filename = path;
+		if (found)
+			custom_resource->filename = path;
 	}
 
 	custom_resource->override_type =
@@ -2399,10 +2408,9 @@ static CustomResourcePool *ParseResourcePoolSection(const wchar_t *section_name)
 
 static void ParseResourceSections()
 {
-	ClearDeferredBindFlags();
-	customResourcePools.clear();
-	customResources.clear();
-
+	// Prior pools, resources, and deferred bind-flag edges were already torn
+	// down in strict dependency order by ConfigurationParseScope /
+	// ResetLoadedConfiguration() before [Constants] was parsed.
 	auto lower = ini_sections.lower_bound(wstring(L"Pool"));
 	auto upper = prefix_upper_bound(ini_sections, wstring(L"Pool"));
 
@@ -2497,7 +2505,7 @@ static void ParseCommandList(const wchar_t *id, CommandList *pre_command_list, C
 	pre_command_list->post = false;
 	pre_command_list->scope = &scope;
 	if (register_command_lists)
-		registered_command_lists.push_back(pre_command_list);
+		RegisterCommandListForOptimisation(pre_command_list);
 	if (post_command_list)
 	{
 		post_command_list->ini_section = id;
@@ -2505,7 +2513,7 @@ static void ParseCommandList(const wchar_t *id, CommandList *pre_command_list, C
 		// Sonar cannot track the matching clear at the end of this parser.
 		post_command_list->scope = &scope; // NOSONAR: parse-only pointer is cleared before return.
 		if (register_command_lists)
-			registered_command_lists.push_back(post_command_list);
+			RegisterCommandListForOptimisation(post_command_list);
 	}
 
 	GetIniSection(&section, id);
@@ -2571,17 +2579,10 @@ static void ParseCommandList(const wchar_t *id, CommandList *pre_command_list, C
 			continue;
 		}
 
-		if (entry->ini_namespace == G->user_config && !G->user_config.empty())
+		if (GetPersistentSettingsStore().ObserveUnknownUserConfigEntry(&entry->ini_namespace, *key, *val))
 		{
-			// Generated user settings contain scalar assignments only. Preserve
-			// temporarily unavailable variables without executing unknown commands.
-			wchar_t *end = nullptr;
-			const float value = std::wcstof(val->c_str(), &end);
-			if (!key->empty() && (*key)[0] == L'$' && end != val->c_str() && *end == L'\0')
-				persistent_settings_state.Remember(*key, value);
-			else
-				G->user_config_dirty |= 2;
-			LogInfoW(L"Unrecognised entry in %ls: %ls\n", G->user_config.c_str(), raw_line->c_str());
+			LogInfoW(L"Unrecognised entry in %ls: %ls\n", GetPersistentSettingsStore().UserConfigPath().c_str(),
+			         raw_line->c_str());
 			continue;
 		}
 
@@ -2603,25 +2604,34 @@ static void ParseCommandList(const wchar_t *id, CommandList *pre_command_list, C
 		post_command_list->scope = nullptr;
 }
 
-CommandListVariable *RegisterGlobalVariable(wstring &name, float *fval, VariableFlags flags)
+CommandListVariable *RegisterGlobalVariable(const wstring &name, float *fval, VariableFlags flags)
 {
-	const std::lock_guard<std::mutex> lock(persistent_variables_mutex);
-	std::pair<CommandListVariables::iterator, bool> inserted =
-	    command_list_globals.try_emplace(name, name, fval ? *fval : 0.0f, flags);
-	if (!inserted.second)
-	{
-		return nullptr;
-	}
+	auto &settings_store = GetPersistentSettingsStore();
+	CommandListVariable *registered = settings_store.WithVariablesLock(
+	    [&]() -> CommandListVariable *
+	    {
+		    std::pair<CommandListVariables::iterator, bool> inserted =
+		        command_list_globals.try_emplace(name, name, fval ? *fval : 0.0f, flags);
+		    if (!inserted.second)
+		    {
+			    return nullptr;
+		    }
 
-	if (flags & VariableFlags::PERSIST)
-		persistent_variables.emplace_back(&inserted.first->second);
+		    if (flags & VariableFlags::PERSIST)
+			    settings_store.RegisterVariableLocked(&inserted.first->second);
+
+		    return &inserted.first->second;
+	    });
+
+	if (!registered)
+		return nullptr;
 
 	if (!fval)
 		LogInfo("  global %S\n", name.c_str());
 	else
 		LogInfo("  global %S=%f\n", name.c_str(), *fval);
 
-	return &inserted.first->second;
+	return registered;
 }
 
 static void ParseConstantsSection()
@@ -2654,8 +2664,9 @@ static void ParseConstantsSection()
 	// 3dvision2sbs mode, but still ensures that setting the variable will
 	// throw an error if 3dvision2sbs.ini was not included.
 
-	command_list_globals.clear();
-	persistent_variables.clear();
+	// Prior persistent variable registrations and command_list_globals were
+	// already cleared (after customResourcePools) by ConfigurationParseScope /
+	// ResetLoadedConfiguration().
 	GetIniSection(&section, L"Constants");
 	for (next = section->begin(), entry = next; entry < section->end(); entry = next)
 	{
@@ -3114,12 +3125,8 @@ static void delete_regex_group(std::wstring *regex_id)
 	i = shader_regex_groups.find(*regex_id);
 	if (i != shader_regex_groups.end())
 	{
-		auto it = std::find(registered_command_lists.begin(), registered_command_lists.end(), &i->second.command_list);
-		if (it != registered_command_lists.end())
-			registered_command_lists.erase(it);
-		it = std::find(registered_command_lists.begin(), registered_command_lists.end(), &i->second.post_command_list);
-		if (it != registered_command_lists.end())
-			registered_command_lists.erase(it);
+		UnregisterCommandListForOptimisation(&i->second.command_list);
+		UnregisterCommandListForOptimisation(&i->second.post_command_list);
 
 		i->second.command_list.clear();
 		i->second.post_command_list.clear();
@@ -3969,8 +3976,8 @@ static void ParseTextureOverrideSections()
 		// similar to how the CommandList data structures work.
 		for (TextureOverride &to : tolkv.second)
 		{
-			registered_command_lists.push_back(&to.command_list);
-			registered_command_lists.push_back(&to.post_command_list);
+			RegisterCommandListForOptimisation(&to.command_list);
+			RegisterCommandListForOptimisation(&to.post_command_list);
 		}
 	}
 	LeaveCriticalSection(&G->mCriticalSection);
@@ -4786,7 +4793,7 @@ void FlagConfigReload(HackerDevice *device [[maybe_unused]], void *private_data)
 
 	// We defer wiping the user config (if requested) until the reload in
 	// case something marks the user config as dirty between now and then:
-	G->gWipeUserConfig = !!private_data;
+	GetPersistentSettingsStore().SetWipeRequested(!!private_data);
 }
 
 static void ToggleFullScreen(HackerDevice *device [[maybe_unused]], void *private_data [[maybe_unused]])
@@ -4872,7 +4879,7 @@ void BuildTextureOverrideDrawMaps()
 	}
 }
 
-void LoadConfigFile()
+static void LoadConfigFromDirectoryInternal(const wchar_t *dir, HackerDevice *device)
 {
 	const ConfigurationWriteLock configuration;
 	if (!configuration.owns_lock())
@@ -4880,9 +4887,14 @@ void LoadConfigFile()
 		G->gReloadConfigPending = true;
 		return;
 	}
-	// Drop profiling pointers before parsing can replace command storage.
-	Profiling::clear();
-	Profiling::text.clear();
+
+	std::optional<ScopedConfigDirectory> scoped_dir;
+	if (dir && dir[0])
+		scoped_dir.emplace(dir);
+
+	// Runs unified ordered teardown on entry, propagates deferred bind flags on
+	// Finalize(), and clears parse-only registries on any early return/throw.
+	ConfigurationParseScope parse_scope(device);
 	wchar_t iniFile[MAX_PATH];
 	wchar_t logFilename[MAX_PATH];
 	wchar_t setting[MAX_PATH];
@@ -4897,7 +4909,8 @@ void LoadConfigFile()
 	    FAILED(StringCchCatW(iniFile, ARRAYSIZE(iniFile), INI_FILENAME)) ||
 	    FAILED(StringCchCatW(logFilename, ARRAYSIZE(logFilename), L"d3d11_log.txt")))
 		DoubleBeepExit();
-	warn_of_conflicting_d3dx(iniFile);
+	if (!GetConfigDirectoryOverride().HasOverride())
+		warn_of_conflicting_d3dx(iniFile);
 
 	// Log all settings that are _enabled_, in order,
 	// so that there is no question what settings we are using.
@@ -5030,8 +5043,9 @@ void LoadConfigFile()
 		ParseIncludedIniFiles();
 	}
 	// Loaded last so saved assignments override the root and ordinary includes.
-	if (GetFileAttributesW(G->user_config.c_str()) != INVALID_FILE_ATTRIBUTES)
-		ParseNamespacedIniFile(G->user_config.c_str(), &G->user_config);
+	const std::wstring &user_config = GetPersistentSettingsStore().UserConfigPath();
+	if (!user_config.empty() && GetFileAttributesW(user_config.c_str()) != INVALID_FILE_ATTRIBUTES)
+		ParseNamespacedIniFile(user_config.c_str(), &user_config);
 
 	// [System]
 	LogInfo("[System]\n");
@@ -5114,12 +5128,9 @@ void LoadConfigFile()
 	}
 
 	// Allows to change interval between persistent vars autosaving to d3dx_user.ini (any negative number to disables it)
-	G->clear_unknown_settings = GetIniBool(L"System", L"clear_unknown_settings", true, nullptr);
-	G->gSettingsAutoSaveInterval = GetIniInt(L"System", L"settings_auto_save_interval", 60, nullptr);
-	if (G->gSettingsAutoSaveInterval < 0)
-	{
-		G->gSettingsAutoSaveInterval = 2147483647;
-	}
+	auto &settings_store = GetPersistentSettingsStore();
+	settings_store.SetClearUnknownSettings(GetIniBool(L"System", L"clear_unknown_settings", true, nullptr));
+	settings_store.SetAutoSaveIntervalSeconds(GetIniInt(L"System", L"settings_auto_save_interval", 60, nullptr));
 
 	// Allows to configure fallback screen resolution to be used as return for `window_width` and `window_height`
 	G->gFallbackScreenWidth = GetIniInt(L"System", L"screen_width", 1920, nullptr);
@@ -5374,11 +5385,6 @@ void LoadConfigFile()
 	// [Hunting]
 	ParseHuntingSection();
 
-	// Must be done prior to parsing any command list sections, as every
-	// section registered in this set will be a candidate for optimisation:
-	registered_command_lists.clear();
-	G->implicit_post_checktextureoverride_used = false;
-
 	// Splitting the enumeration of these sections out from parsing them as
 	// they can be referenced from other command list sections, keys and
 	// presets (via the run command), including sections of the same type.
@@ -5453,9 +5459,8 @@ void LoadConfigFile()
 	G->post_clear_uav_float_command_list.clear();
 	ParseCommandList(L"ClearUnorderedAccessViewFloat", &G->clear_uav_float_command_list,
 	                 &G->post_clear_uav_float_command_list, nullptr);
-	PropagateDeferredBindFlags();
-	if (persistent_settings_state.FinishLoad(G->clear_unknown_settings))
-		G->user_config_dirty |= 2;
+	parse_scope.Finalize();
+	GetPersistentSettingsStore().FinishLoad();
 
 	LogInfo("\n");
 
@@ -5465,6 +5470,16 @@ void LoadConfigFile()
 	setlocale(LC_CTYPE, G->gDefaultLocale.c_str());
 
 	emit_ini_warning_tone();
+}
+
+void LoadConfigFromDirectory(const wchar_t *dir)
+{
+	LoadConfigFromDirectoryInternal(dir, nullptr);
+}
+
+void LoadConfigFile()
+{
+	LoadConfigFromDirectory(nullptr);
 }
 
 // This variant is called by the profile manager helper with the path to the
@@ -5519,136 +5534,14 @@ void LoadProfileManagerConfig(const wchar_t *config_dir)
 	LogInfo("\n");
 }
 
-// Caller owns persistent_settings_save_mutex, including for a clean preflight.
-static bool SavePersistentSettingsUnlocked()
-{
-	G->gSettingsSaveTime = G->gTime;
-	if (!G->user_config_dirty)
-		return true;
-	PersistentSettingsState::Values snapshot;
-	std::wstring settings_path;
-	struct PendingSave
-	{
-		int dirty = 0;
-		bool committed = false;
-		PendingSave() = default;
-		PendingSave(const PendingSave &) = delete;
-		PendingSave &operator=(const PendingSave &) = delete;
-		PendingSave(PendingSave &&) = delete;
-		PendingSave &operator=(PendingSave &&) = delete;
-		~PendingSave()
-		{
-			if (!committed)
-				G->user_config_dirty |= dirty;
-		}
-	} pending;
-	// Acknowledge before reading values. Commands continue to mark later
-	// changes dirty, including changes made while this snapshot is collected.
-	// Do not wait on the configuration lock inside a borrowed variable: reload
-	// can replace that variable and its executing command while a setter waits.
-	pending.dirty = G->user_config_dirty.exchange(0);
-	settings_path = G->user_config;
-	snapshot = persistent_settings_state.UnknownValues();
-	{
-		const std::lock_guard<std::mutex> lock(persistent_variables_mutex);
-		for (const auto *variable : persistent_variables)
-			snapshot[variable->name] = variable->fval;
-	}
-
-	struct RestoreLocale
-	{
-		std::string previous = setlocale(LC_CTYPE, nullptr);
-		RestoreLocale() = default;
-		RestoreLocale(const RestoreLocale &) = delete;
-		RestoreLocale &operator=(const RestoreLocale &) = delete;
-		RestoreLocale(RestoreLocale &&) = delete;
-		RestoreLocale &operator=(RestoreLocale &&) = delete;
-		~RestoreLocale()
-		{
-			setlocale(LC_CTYPE, previous.c_str());
-		}
-	} restore_locale;
-	setlocale(LC_CTYPE, "en_US.UTF-8");
-
-	wchar_t destination[MAX_PATH];
-	const DWORD length = GetFullPathNameW(settings_path.c_str(), ARRAYSIZE(destination), destination, nullptr);
-	if (!length || length >= ARRAYSIZE(destination))
-		return false;
-	std::wstring directory(destination);
-	const size_t slash = directory.find_last_of(L'\\');
-	if (slash == std::wstring::npos)
-		return false;
-	directory.resize(slash + 1);
-	wchar_t temporary[MAX_PATH];
-	if (!GetTempFileNameW(directory.c_str(), L"edh", 0, temporary))
-	{
-		LogInfo("Unable to create settings temporary file for %S\n", settings_path.c_str());
-		return false;
-	}
-
-	FILE *f = nullptr;
-	wfopen_ensuring_access(&f, temporary, L"w");
-	if (!f)
-	{
-		DeleteFileW(temporary);
-		return false;
-	}
-
-	fputs("; AUTOMATICALLY GENERATED FILE - DO NOT EDIT\n"
-	      ";\n"
-	      "; 3DMigoto will overwrite this file whenever any persistent settings are\n"
-	      "; altered by hot key or command list. Tag global variables with the \"persist\"\n"
-	      "; keyword to save them in this file. Use the post keyword in the [Constants]\n"
-	      "; command list if you need to do any intialisation after this file is loaded.\n"
-	      ";\n"
-	      "[Constants]\n",
-	      f);
-
-	for (const auto &entry : snapshot)
-		fprintf_s(f, "%ls = %.9g\n", entry.first.c_str(), entry.second);
-
-	bool failed = ferror(f) != 0;
-	failed |= fflush(f) != 0;
-	failed |= _commit(_fileno(f)) != 0;
-	failed |= fclose(f) != 0;
-	if (!failed)
-		failed = !MoveFileExW(temporary, destination, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-	if (failed)
-	{
-		DeleteFileW(temporary);
-		LogInfo("Unable to replace settings in %S; pending values retained\n", settings_path.c_str());
-		return false;
-	}
-	pending.committed = true;
-	LogInfo("Saved user settings to %S\n", settings_path.c_str());
-	return true;
-}
-
 bool SavePersistentSettings()
 {
-	const std::lock_guard<std::mutex> save_lock(persistent_settings_save_mutex);
-	return SavePersistentSettingsUnlocked();
-}
-
-static bool WipeUserConfigUnlocked()
-{
-	if (!DeleteFileW(G->user_config.c_str()))
-	{
-		const DWORD error = GetLastError();
-		if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
-			return false;
-	}
-	G->gWipeUserConfig = false;
-	G->user_config_dirty = 0;
-	persistent_settings_state.Clear();
-	LogOverlayW(LOG_INFO, L"> Wiped user config file d3dx_user.ini\n");
-	return true;
+	return GetPersistentSettingsStore().Save(G->gTime);
 }
 
 bool WipeUserConfig()
 {
-	const std::lock_guard<std::mutex> save_lock(persistent_settings_save_mutex);
-	return WipeUserConfigUnlocked();
+	return GetPersistentSettingsStore().Wipe();
 }
 
 static void MarkAllShadersDeferredUnprocessed()
@@ -5681,11 +5574,11 @@ void ReloadConfig(HackerDevice *device)
 		return;
 	}
 	// Serialize the complete save/load transaction with other saves and wipes.
-	const std::lock_guard<std::mutex> settings_lock(persistent_settings_save_mutex);
-
 	// Failed saves must not be followed by a reload that discards the pending
 	// in-memory values and replaces them with the previous complete disk file.
-	if ((G->gWipeUserConfig && !WipeUserConfigUnlocked()) || !SavePersistentSettingsUnlocked())
+	bool reload_cancelled = false;
+	auto settings_transaction = GetPersistentSettingsStore().BeginReloadTransaction(reload_cancelled, G->gTime);
+	if (reload_cancelled)
 	{
 		G->gReloadConfigPending = false;
 		LogInfo("Config reload canceled because user settings could not be saved or wiped; retry after resolving the "
@@ -5697,7 +5590,6 @@ void ReloadConfig(HackerDevice *device)
 	LogInfoW(L"Reloading " INI_FILENAME L" (EXPERIMENTAL)...\n");
 
 	G->gReloadConfigPending = false;
-	G->iniParamsReserved = 0;
 	std::optional<CriticalSectionLock> config_lock(std::in_place, &G->mCriticalSection);
 
 	// Clears any notices currently displayed on the overlay. This ensures
@@ -5710,15 +5602,10 @@ void ReloadConfig(HackerDevice *device)
 	// of these actually takes effect in the current frame.
 	ClearNotices();
 
-	// Clear the key bindings. There may be other things that need to be
-	// cleared as well, but for the sake of clarity I'd rather clear as
-	// many as possible inside LoadConfigFile() where they are set.
-	ClearKeyBindings();
-
-	// Reset the counters on the global parameter save area:
-	OverrideSave.Reset(device);
-
-	LoadConfigFile();
+	// Teardown (profiling, overrides/transitions, key bindings, command lists,
+	// pools, resources, globals, and parse registries) runs unconditionally in
+	// strict dependency order inside ConfigurationParseScope.
+	LoadConfigFromDirectoryInternal(nullptr, device);
 
 	setlocale(LC_CTYPE, "en_US.UTF-8");
 
@@ -5755,8 +5642,7 @@ void ReloadConfig(HackerDevice *device)
 	}
 
 	setlocale(LC_CTYPE, G->gDefaultLocale.c_str());
-	if (G->user_config_dirty & 2)
-		SavePersistentSettingsUnlocked();
+	settings_transaction.CommitPostLoad(G->gTime);
 
 	auto stop = std::chrono::high_resolution_clock::now();
 	std::chrono::duration<float> duration = stop - start;

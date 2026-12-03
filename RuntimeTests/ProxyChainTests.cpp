@@ -3,42 +3,17 @@
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
+#include "ProductHarness.h"
 
 #include <cstdio>
 #include <cstring>
-#include <cwchar>
 #include <stdexcept>
 #include <string>
 
 namespace
 {
 using Microsoft::WRL::ComPtr;
-
-void require(bool condition, const char *message)
-{
-	if (!condition)
-		throw std::runtime_error(message);
-}
-
-template <typename T> T exported(HMODULE module, const char *name)
-{
-	FARPROC address = GetProcAddress(module, name);
-	T result = nullptr;
-	static_assert(sizeof(result) == sizeof(address));
-	std::memcpy(&result, &address, sizeof(result));
-	require(result != nullptr, "required fixture export is missing");
-	return result;
-}
-
-HMODULE load_system(const wchar_t *name)
-{
-	wchar_t path[MAX_PATH] = {};
-	require(GetSystemDirectoryW(path, MAX_PATH) != 0, "system directory unavailable");
-	require(wcscat_s(path, L"\\") == 0 && wcscat_s(path, name) == 0, "system path overflow");
-	HMODULE module = LoadLibraryW(path);
-	require(module != nullptr, "could not load system graphics module");
-	return module;
-}
+using namespace product_harness;
 
 void check_device(ID3D11Device *device, UINT wanted, bool tracked = false)
 {
@@ -70,12 +45,12 @@ void check_device(ID3D11Device *device, UINT wanted, bool tracked = false)
 HRESULT check_d3d12_swap_chain(HWND window, const char *mode, bool invalid_device = false)
 {
 	auto create_factory =
-	    exported<HRESULT(WINAPI *)(UINT, REFIID, void **)>(load_system(L"dxgi.dll"), "CreateDXGIFactory2");
+	    exported<HRESULT(WINAPI *)(UINT, REFIID, void **)>(LoadSystemModule(L"dxgi.dll"), "CreateDXGIFactory2");
 	ComPtr<IDXGIFactory4> factory;
 	require(SUCCEEDED(create_factory(0, IID_PPV_ARGS(&factory))), "D3D12 factory creation failed");
 	ComPtr<IDXGIAdapter> warp;
 	require(SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp))), "D3D12 WARP adapter unavailable");
-	auto create_device = exported<decltype(&D3D12CreateDevice)>(load_system(L"d3d12.dll"), "D3D12CreateDevice");
+	auto create_device = exported<decltype(&D3D12CreateDevice)>(LoadSystemModule(L"d3d12.dll"), "D3D12CreateDevice");
 	ComPtr<ID3D12Device> device;
 	require(SUCCEEDED(create_device(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))),
 	        "D3D12 WARP device creation failed");
@@ -166,35 +141,8 @@ void check_lazy_context1(PFN_D3D11_CREATE_DEVICE create, const char *mode)
 	ComPtr<ID3D11DeviceContext1> lazy_context1;
 	lazy_device1->GetImmediateContext1(&lazy_context1);
 	require(lazy_context1 != nullptr, "ID3D11Device1::GetImmediateContext1 returned null");
-	ComPtr<ID3D11ShaderResourceView> ini_params_srv;
-	lazy_context1->PSGetShaderResources(120, 1, &ini_params_srv);
-	require(ini_params_srv != nullptr, "lazy GetImmediateContext1 did not bind IniParams SRV");
-
-	ComPtr<ID3D11Resource> ini_resource;
-	ini_params_srv->GetResource(&ini_resource);
-	require(ini_resource != nullptr, "IniParams SRV had no backing resource");
-	ComPtr<ID3D11Texture1D> ini_texture;
-	require(SUCCEEDED(ini_resource.As(&ini_texture)) && ini_texture != nullptr, "IniParams resource was not Texture1D");
-	D3D11_TEXTURE1D_DESC src_desc = {};
-	ini_texture->GetDesc(&src_desc);
-	require(src_desc.Width >= 1 && src_desc.Format == DXGI_FORMAT_R32G32B32A32_FLOAT,
-	        "unexpected IniParams texture descriptor");
-	D3D11_TEXTURE1D_DESC staging_desc = src_desc;
-	staging_desc.Usage = D3D11_USAGE_STAGING;
-	staging_desc.BindFlags = 0;
-	staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-	staging_desc.MiscFlags = 0;
-	ComPtr<ID3D11Texture1D> staging;
-	require(SUCCEEDED(lazy_device->CreateTexture1D(&staging_desc, nullptr, &staging)) && staging != nullptr,
-	        "could not create IniParams staging texture");
-	lazy_context1->CopyResource(staging.Get(), ini_texture.Get());
-	D3D11_MAPPED_SUBRESOURCE mapped = {};
-	require(SUCCEEDED(lazy_context1->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)) && mapped.pData != nullptr,
-	        "could not map IniParams staging texture");
-	float x_value = 0.0f;
-	std::memcpy(&x_value, mapped.pData, sizeof(x_value));
-	lazy_context1->Unmap(staging.Get(), 0);
-	require(x_value == 1.0f, "lazy GetImmediateContext1 did not initialize [Constants] x=1");
+	const auto ini = ReadIniParams(lazy_device.Get(), lazy_context1.Get());
+	require(ini.values[0] == 1.0f, "lazy GetImmediateContext1 did not initialize [Constants] x=1");
 
 	D3D11_BUFFER_DESC cb_desc = {};
 	cb_desc.ByteWidth = 64;
@@ -207,8 +155,7 @@ void check_lazy_context1(PFN_D3D11_CREATE_DEVICE create, const char *mode)
 	lazy_context1->ClearState();
 	ComPtr<ID3D11ShaderResourceView> rebound_srv;
 	lazy_context1->PSGetShaderResources(120, 1, &rebound_srv);
-	require(rebound_srv.Get() == ini_params_srv.Get(),
-	        "lazy GetImmediateContext1 ClearState did not rebind IniParams SRV");
+	require(rebound_srv.Get() == ini.srv.Get(), "lazy GetImmediateContext1 ClearState did not rebind IniParams SRV");
 	std::printf("PASS %s lazy context1\n", mode);
 }
 
@@ -330,7 +277,7 @@ void check_feature_levels(HMODULE proxy, PFN_D3D11_CREATE_DEVICE create, PFN_D3D
 	std::printf("PASS %s creation 2 (device+swap)\n", mode);
 
 	auto create_factory2 =
-	    exported<HRESULT(WINAPI *)(UINT, REFIID, void **)>(load_system(L"dxgi.dll"), "CreateDXGIFactory2");
+	    exported<HRESULT(WINAPI *)(UINT, REFIID, void **)>(LoadSystemModule(L"dxgi.dll"), "CreateDXGIFactory2");
 	ComPtr<IDXGIFactory2> factory2;
 	require(SUCCEEDED(create_factory2(0, IID_PPV_ARGS(&factory2))) && factory2 != nullptr,
 	        "IDXGIFactory2 unavailable with default settings");
@@ -342,10 +289,8 @@ void check_feature_levels(HMODULE proxy, PFN_D3D11_CREATE_DEVICE create, PFN_D3D
 	        "IDXGIFactory4 interface was corrupted by CreateDXGIFactory2 hook");
 	if (chained)
 	{
-		wchar_t sys_d3d11[MAX_PATH] = {};
-		require(GetSystemDirectoryW(sys_d3d11, MAX_PATH) != 0, "system directory unavailable");
-		require(wcscat_s(sys_d3d11, L"\\d3d11.dll") == 0, "system d3d11 path overflow");
-		HMODULE sys_module = LoadLibraryExW(sys_d3d11, nullptr, 0);
+		const std::wstring sys_d3d11 = SystemPath(L"d3d11.dll");
+		HMODULE sys_module = LoadLibraryExW(sys_d3d11.c_str(), nullptr, 0);
 		require(sys_module != nullptr && sys_module != proxy,
 		        "chained module redirected System32\\d3d11.dll back to outer proxy");
 		FreeLibrary(sys_module);
@@ -453,14 +398,14 @@ void check_feature_levels(HMODULE proxy, PFN_D3D11_CREATE_DEVICE create, PFN_D3D
 
 void run(const char *mode)
 {
-	load_system(L"dxgi.dll");
+	LoadSystemModule(L"dxgi.dll");
 	const bool feature_level = std::strstr(mode, "feature-level") != nullptr;
 	D3D_FEATURE_LEVEL native_swap_level = static_cast<D3D_FEATURE_LEVEL>(0);
 	if (feature_level)
 	{
 		const D3D_FEATURE_LEVEL request_12_0[] = {D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_11_1,
 		                                          D3D_FEATURE_LEVEL_11_0};
-		HMODULE sys_d3d11 = load_system(L"d3d11.dll");
+		HMODULE sys_d3d11 = LoadSystemModule(L"d3d11.dll");
 		auto native_create = exported<PFN_D3D11_CREATE_DEVICE>(sys_d3d11, "D3D11CreateDevice");
 		const HRESULT probe_hr = native_create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, request_12_0, 3,
 		                                       D3D11_SDK_VERSION, nullptr, &native_swap_level, nullptr);
@@ -472,24 +417,12 @@ void run(const char *mode)
 	const HRESULT native_null_device = d3d12 ? check_d3d12_swap_chain(nullptr, mode, true) : S_OK;
 	const HRESULT native_failure =
 	    std::strcmp(mode, "d3d12-corewindow") == 0 ? check_d3d12_swap_chain(nullptr, mode) : S_OK;
-	wchar_t path[MAX_PATH] = {};
-	require(GetModuleFileNameW(nullptr, path, MAX_PATH) != 0, "executable path unavailable");
-	wchar_t *leaf = wcsrchr(path, L'\\');
-	require(leaf != nullptr, "executable directory unavailable");
-	*(leaf + 1) = L'\0';
 	HMODULE retainer = nullptr;
 	const bool shutdown = std::strstr(mode, "shutdown") != nullptr;
 	if (shutdown)
-	{
-		wchar_t retain_path[MAX_PATH] = {};
-		require(wcscpy_s(retain_path, path) == 0 && wcscat_s(retain_path, L"ResourceRetainer.dll") == 0,
-		        "retainer path overflow");
-		retainer = LoadLibraryW(retain_path);
-		require(retainer != nullptr, "resource retainer unavailable");
-	}
-	require(wcscat_s(path, L"d3d11.dll") == 0, "proxy path overflow");
-	HMODULE proxy = LoadLibraryW(path);
-	require(proxy != nullptr, "could not load game-local proxy");
+		retainer = LoadExecutableModule(L"ResourceRetainer.dll", "resource retainer unavailable");
+	const std::wstring proxy_path = ExecutablePath(L"d3d11.dll");
+	HMODULE proxy = LoadExecutableModule(L"d3d11.dll", "could not load game-local proxy");
 	const bool chain = std::strncmp(mode, "chain-", 6) == 0;
 	const bool downstream = std::strstr(mode, "downstream") != nullptr;
 	if (std::strstr(mode, "early") != nullptr)
@@ -513,20 +446,12 @@ void run(const char *mode)
 	const UINT wanted = chain && downstream ? 0x21 : chain ? 0x20 : downstream ? 0x01 : 0;
 	const UINT buffers = downstream ? 3 : chain ? 2 : 1;
 	const bool swap_first = edup || std::strstr(mode, "swap-early") != nullptr;
-	WNDCLASSW window_class = {};
-	window_class.lpfnWndProc = DefWindowProcW;
-	window_class.hInstance = GetModuleHandleW(nullptr);
-	window_class.lpszClassName = L"EdhmProxyChainFixture";
-	require(RegisterClassW(&window_class) != 0, "window registration failed");
-	HWND window = CreateWindowW(window_class.lpszClassName, L"EDHM off-game proxy check", WS_OVERLAPPEDWINDOW, 0, 0, 64,
-	                            64, nullptr, nullptr, window_class.hInstance, nullptr);
-	require(window != nullptr, "hidden test window unavailable");
+	HiddenWindow window(L"EdhmProxyChainFixture", L"EDHM off-game proxy check", 64, 64);
 	// EDUP deliberately owns one rendering device per process. Its real-DLL
 	// check uses that one device; the boundary fixture covers repeated creation.
 	if (feature_level)
 	{
 		check_feature_levels(proxy, create, swap, window, mode, wanted, buffers, chain, native_swap_level);
-		DestroyWindow(window);
 		return;
 	}
 	const unsigned passes = edup || shutdown ? 1 : 4;
@@ -586,11 +511,11 @@ void run(const char *mode)
 			require(SUCCEEDED(swap_chain->Present(0, 0)), "EDUP presentation failed");
 		std::printf("PASS %s creation %u (%s)\n", mode, pass + 1, with_swap ? "device+swap" : "device");
 	}
-	DestroyWindow(window);
+	window.reset();
 	if (std::strcmp(mode, "standalone-unload") == 0)
 	{
 		require(FreeLibrary(proxy) != FALSE, "ordinary DLL unload failed");
-		require(GetModuleHandleW(path) == nullptr, "product DLL remained loaded after ordinary unload");
+		require(GetModuleHandleW(proxy_path.c_str()) == nullptr, "product DLL remained loaded after ordinary unload");
 		std::printf("PASS ordinary unload after object release\n");
 	}
 }
@@ -601,7 +526,7 @@ int main(int argc, char **argv)
 	SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
 	try
 	{
-		require(argc == 2, "expected one fixture mode");
+		product_harness::require(argc == 2, "expected one fixture mode");
 		run(argv[1]);
 		return 0;
 	}

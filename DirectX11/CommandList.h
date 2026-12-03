@@ -16,6 +16,7 @@
 #include "DrawCallInfo.h"
 #include "ResourceHash.h"
 #include "HackerInputLayout.h"
+#include "ResourceViewResolver.h"
 
 // Used to prevent typos leading to infinite recursion (or at least overflowing
 // the real stack) due to a section running itself or a circular reference. 256
@@ -30,7 +31,8 @@ class HackerDevice;
 class HackerContext;
 enum class FrameAnalysisOptions;
 class ResourceCopyTarget;
-class PoolMetadataPreview;
+class PoolPreviewOverlay;
+struct ResolvedCopyDestination;
 
 struct InputLayoutElementOverride
 {
@@ -68,7 +70,8 @@ class CommandListState
 	bool post;
 	bool aborted;
 	bool pool_metadata_query = false;
-	PoolMetadataPreview *pool_metadata_preview = nullptr;
+	PoolPreviewOverlay *pool_preview_overlay = nullptr;
+	std::unique_ptr<PoolPreviewOverlay> *pool_preview_slot = nullptr;
 
 	bool scissor_valid;
 	D3D11_RECT scissor_rects[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
@@ -203,8 +206,6 @@ class CommandListVariable // NOSONAR: Value copies need no custom cleanup.
 
 typedef std::unordered_map<std::wstring, class CommandListVariable> CommandListVariables;
 extern CommandListVariables command_list_globals;
-extern std::vector<CommandListVariable *> persistent_variables;
-extern std::mutex persistent_variables_mutex;
 
 // The scope object is used to declare local variables in a command list. The
 // multiple levels are to isolate variables declared inside if blocks from
@@ -257,7 +258,9 @@ class CommandList
 	CommandList *source_command_list = nullptr;
 };
 
-extern std::vector<CommandList *> registered_command_lists;
+void RegisterCommandListForOptimisation(CommandList *command_list);
+void UnregisterCommandListForOptimisation(CommandList *command_list);
+void ResetCommandListParseRegistries();
 extern std::unordered_set<CommandList *> command_lists_profiling;
 extern std::unordered_set<CommandListCommand *> command_lists_cmd_profiling;
 void clear_command_list_profiling();
@@ -616,22 +619,6 @@ class CustomResource
 
 	void *initial_data;
 	size_t initial_data_size;
-	bool owns_preview_initial_data = false;
-	bool metadata_preview = false;
-	ID3D11Resource *metadata_original_resource = nullptr;
-	ID3D11View *metadata_original_view = nullptr;
-	ID3D11Device *metadata_original_device = nullptr;
-	bool metadata_original_substantiated = false;
-	bool metadata_adopted = false;
-	struct MetadataCreationInfo
-	{
-		UINT stride;
-		UINT offset;
-		UINT buf_size;
-		DXGI_FORMAT format;
-		bool is_null;
-	};
-	std::optional<MetadataCreationInfo> metadata_creation_info;
 
 	CustomResource();
 	~CustomResource();
@@ -648,13 +635,9 @@ class CustomResource
 	void OverrideOutOfBandInfo(DXGI_FORMAT *format, UINT *stride);
 	void ResetRuntimeState();
 	void CopyMetadataFrom(const CustomResource &src);
-	std::unique_ptr<CustomResource> CloneForMetadata(bool include_runtime = true) const;
-	void AdoptMetadataResource(CustomResource &preview);
 	void expire(ID3D11Device *mOrigDevice1, ID3D11DeviceContext *mOrigContext1);
 
   private:
-	void PrepareMetadataInitialData();
-	void CaptureMetadataCreationInfo();
 	void LoadFromFile(ID3D11Device *mOrigDevice);
 	void LoadBufferFromFile(ID3D11Device *mOrigDevice);
 	void SubstantiateBuffer(ID3D11Device *mOrigDevice, void **buf, DWORD size);
@@ -728,6 +711,13 @@ class CustomResourcePool
 	CustomResource *resource_template = nullptr;
 	std::unique_ptr<CommandListVariable> variable_template;
 
+	CustomResourcePool() = default;
+	virtual ~CustomResourcePool() = default;
+	CustomResourcePool(const CustomResourcePool &) = delete;
+	CustomResourcePool &operator=(const CustomResourcePool &) = delete;
+	CustomResourcePool(CustomResourcePool &&) = delete;
+	CustomResourcePool &operator=(CustomResourcePool &&) = delete;
+
 	void Initialize(size_t pool_size);
 	bool PropagateFlags(D3D11_BIND_FLAG bind_flags, D3D11_RESOURCE_MISC_FLAG misc_flags);
 
@@ -735,9 +725,6 @@ class CustomResourcePool
 	CustomResource *GetResource(float id, bool template_lookup, bool use_ring_index, bool is_assignment);
 	void RestoreResourceAssignment(float id, CustomResource *resource);
 	std::unique_ptr<CustomResourcePool> CreateMetadataPreview() const;
-	CustomResource *MetadataResource(int index) const;
-	CommandListVariable *MetadataVariable(const CommandListVariable *variable,
-	                                      const CustomResourcePool &original) const;
 	CommandListVariable *GetVariable(float id, bool template_lookup, bool use_ring_index, bool is_assignment);
 	size_t GetPoolSize();
 	unsigned GetLastUpdateFrame(float id, bool use_ring_index);
@@ -748,6 +735,24 @@ class CustomResourcePool
 
 	void ResetElements();
 	void ResetPool(bool reset_elements = true);
+
+  protected:
+	friend class PoolPreviewOverlay;
+
+	virtual CustomResource *AllocateElementResource(size_t pool_index, const wstring &resource_id);
+	virtual CommandListVariable *AllocateElementVariable(const wstring &variable_id);
+
+	CustomResourcePool *source_pool = nullptr;
+
+	size_t pool_size = 0;
+
+	std::vector<PoolElement> elements;
+
+	std::unique_ptr<FlatHashMap<uint32_t, size_t>> index_map; // O(1) lookup of key -> pool_index
+	std::vector<PoolSlot> index_table; // O(1) lookup of pool_index -> key currently occupying slot
+
+	size_t last_replacement_index = 0; // Ring pointer for FIFO eviction
+	unsigned last_expiration_run = UINT32_MAX;
 
   private:
 	void InitializeResource(size_t pool_index);
@@ -762,21 +767,6 @@ class CustomResourcePool
 
 	void PostponeExpiration(PoolSlot &pool_slot, bool is_assignment);
 	void ExpireElements();
-
-	CustomResourcePool *source_pool = nullptr;
-
-	size_t pool_size = 0;
-
-	std::vector<PoolElement> elements;
-
-	std::unique_ptr<FlatHashMap<uint32_t, size_t>> index_map; // O(1) lookup of key -> pool_index
-	std::vector<PoolSlot> index_table; // O(1) lookup of pool_index -> key currently occupying slot
-
-	size_t last_replacement_index = 0; // Ring pointer for FIFO eviction
-	unsigned last_expiration_run = UINT32_MAX;
-	bool metadata_preview = false;
-	std::vector<std::unique_ptr<CustomResource>> preview_resources;
-	std::vector<std::unique_ptr<CommandListVariable>> preview_variables;
 };
 
 typedef std::unordered_map<std::wstring, CustomResourcePool> CustomResourcePools;
@@ -942,6 +932,46 @@ enum class IniParserResult : uint8_t
 	SYNTAX_ERROR = 2,
 };
 
+// Stack-allocated result of resolving a copy destination once per command.
+// Retains both the pinned physical resource and evaluated dynamic pool key so
+// intervening same-pool source reads cannot redirect the destination slot or
+// force a second evaluation of the destination index expression.
+struct ResolvedCopyDestination
+{
+	ResourceCopyTargetType type = ResourceCopyTargetType::INVALID;
+	CustomResource *resource = nullptr;
+	CustomResourcePool *pool = nullptr;
+	float evaluated_key = 0.0f;
+	bool has_dynamic_key = false;
+
+	bool IsCustomResource() const noexcept
+	{
+		return type == ResourceCopyTargetType::CUSTOM_RESOURCE && resource != nullptr;
+	}
+
+	void CommitDestinationKey() const;
+
+	static ResolvedCopyDestination ForTarget(ResourceCopyTargetType target_type) noexcept
+	{
+		ResolvedCopyDestination resolved;
+		resolved.type = target_type;
+		return resolved;
+	}
+
+	static ResolvedCopyDestination ForCustomResource(CustomResource *custom_resource,
+	                                                 CustomResourcePool *owning_pool = nullptr, float key = 0.0f,
+	                                                 bool dynamic_key = false) noexcept
+	{
+		ResolvedCopyDestination resolved;
+		resolved.type = ResourceCopyTargetType::CUSTOM_RESOURCE;
+		resolved.resource = custom_resource;
+		resolved.pool = owning_pool;
+		resolved.evaluated_key = key;
+		resolved.has_dynamic_key = dynamic_key;
+		return resolved;
+	}
+};
+
 class ResourceCopyTarget
 {
 	static constexpr size_t MAX_MEMBER_ARGS_COUNT = 4;
@@ -985,11 +1015,14 @@ class ResourceCopyTarget
 
 	CustomResource *GetCustomResource(CommandListState *state, bool is_assignment = false);
 	CommandListVariable *GetPoolVariable(CommandListState *state, bool is_assignment = false);
+	ResolvedCopyDestination ResolveDestination(CommandListState *state);
 
 	ID3D11Resource *GetResource(CommandListState *state, ID3D11View **view, UINT *stride, UINT *offset,
 	                            DXGI_FORMAT *format, UINT *buf_size, ResourceCopyTarget *dst = nullptr);
 	void SetResource(CommandListState *state, ID3D11Resource *res, ID3D11View *view, UINT stride, UINT offset,
 	                 DXGI_FORMAT format, UINT buf_size);
+	void SetResource(CommandListState *state, const ResolvedCopyDestination &resolved_dst, ID3D11Resource *res,
+	                 ID3D11View *view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_size);
 
 	void FindTextureOverrides(CommandListState *state, bool *resource_found, TextureOverrideMatches *matches);
 
@@ -1003,6 +1036,8 @@ class ResourceCopyTarget
 	float GetPoolElementLastFrame(CommandListState *state);
 
 	D3D11_BIND_FLAG BindFlags(CommandListState *state, D3D11_RESOURCE_MISC_FLAG *misc_flags = nullptr);
+	D3D11_BIND_FLAG BindFlags(CommandListState *state, const ResolvedCopyDestination &resolved_dst,
+	                          D3D11_RESOURCE_MISC_FLAG *misc_flags = nullptr);
 
   private:
 	IniParserResult ParseTargetPrefix(const wchar_t *&target, size_t &length);
@@ -1079,20 +1114,6 @@ static EnumName_t<const wchar_t *, ResourceCopyOptions> ResourceCopyOptionNames[
 
 class ResourceCopyOperation : public CommandListCommand
 {
-	struct ViewCacheParameters
-	{
-		UINT stride, offset, extent;
-		DXGI_FORMAT format;
-		ResourceCopyTargetType target;
-		bool raw;
-		bool operator==(const ViewCacheParameters &other) const
-		{
-			return stride == other.stride && offset == other.offset && extent == other.extent &&
-			       format == other.format && target == other.target && raw == other.raw;
-		}
-	};
-	std::optional<ViewCacheParameters> cached_view_parameters;
-
   public:
 	ResourceCopyTarget src;
 	ResourceCopyTarget dst;
@@ -1100,7 +1121,7 @@ class ResourceCopyOperation : public CommandListCommand
 
 	ID3D11Resource *cached_resource;
 	ResourcePool resource_pool;
-	ID3D11View *cached_view;
+	ViewCacheSlot view_cache;
 
 	ResourceCopyOperation();
 	~ResourceCopyOperation() override;
@@ -1111,6 +1132,14 @@ class ResourceCopyOperation : public CommandListCommand
 	                        UINT offset, DXGI_FORMAT format, UINT buf_src_size);
 
 	void run(CommandListState *) override;
+
+  private:
+	bool ValidateSourceRegion(CommandListState *state, ResourceCopyTargetType dst_type, ID3D11Resource *src_resource,
+	                          UINT &region_offset, UINT &region_size, UINT &region_extent);
+	void CopyResourceToDestination(CommandListState *state, const ResolvedCopyDestination &resolved_dst,
+	                               ID3D11Resource *src_resource, ID3D11View *src_view, UINT stride, UINT offset,
+	                               DXGI_FORMAT format, UINT buf_src_size, UINT region_offset, UINT region_size,
+	                               UINT region_extent);
 };
 
 class PoolCopyOperation : public CommandListCommand
@@ -1609,10 +1638,6 @@ class ClearViewCommand : public CommandListCommand
 	bool clear_uav_uint;
 
 	ClearViewCommand();
-
-	ID3D11View *create_best_view(ID3D11Resource *resource, CommandListState *state, UINT stride, UINT offset,
-	                             DXGI_FORMAT format, UINT buf_src_size);
-	bool clear_unknown_view(ID3D11View *, CommandListState *state);
 
 	void run(CommandListState *) override;
 };

@@ -61,6 +61,7 @@
 #include "AdvancedHunting.h"
 #include "HookedDevice.h"
 #include "HookedDXGI.h"
+#include "ScopedQuirkProtection.h"
 
 #include "log.h"
 #include "util.h"
@@ -69,253 +70,12 @@
 #include "Override.h"
 #include "IniHandler.h"
 #include "CommandList.h"
-#include "profiling.h"
 #include "cursor.h" // For InstallHookLate
 #include "DLLMainHook.h"
-#include <new>
 
-// -----------------------------------------------------------------------------
-// EDUP can replace the wrapper's Present and never call the saved method. Hook
-// that replacement rather than treating D3D12 presents or buffer reads as frame
-// ticks. Generated frames and repeated GetBuffer calls are not game frames.
-namespace
+void HackerSwapChain::ObserveProxyPresentBoundary()
 {
-using ProxyPresent = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT);
-using ProxyPresent1 = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain1 *, UINT, UINT, const DXGI_PRESENT_PARAMETERS *);
-ProxyPresent proxy_present;
-ProxyPresent1 proxy_present1;
-void *proxy_target;
-void *proxy_target1;
-SRWLOCK proxy_hook_lock = SRWLOCK_INIT;
-std::atomic<HackerSwapChain *> proxy_frame_owner{nullptr};
-constexpr GUID frame_owner_guid = {0x947bd476, 0x69e4, 0x4962, {0xbd, 0x4f, 0x46, 0x12, 0xb2, 0xd3, 0x1b, 0xe9}};
-
-// Native SwapChain2/3 references can outlive the wrapper's last Release. This
-// callback follows the native object's lifetime. Like resource retirement, it
-// must remain safe after CRT/global destruction: no G, logging, STL or delete.
-class ProxyFrameOwner final : public IUnknown
-{
-	LONG references = 1;
-	HackerSwapChain *wrapper;
-	HANDLE heap;
-	~ProxyFrameOwner() = default;
-
-  public:
-	ProxyFrameOwner(HackerSwapChain *owner, HANDLE allocation_heap) : wrapper(owner), heap(allocation_heap) {}
-	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **object) override
-	{
-		if (!object)
-			return E_POINTER;
-		*object = nullptr;
-		if (iid != __uuidof(IUnknown))
-			return E_NOINTERFACE;
-		*object = static_cast<IUnknown *>(this);
-		AddRef();
-		return S_OK;
-	}
-	ULONG STDMETHODCALLTYPE AddRef() override
-	{
-		return InterlockedIncrement(&references);
-	}
-	ULONG STDMETHODCALLTYPE Release() override
-	{
-		ULONG remaining = InterlockedDecrement(&references);
-		if (remaining)
-			return remaining;
-		HackerSwapChain *owner = wrapper;
-		proxy_frame_owner.compare_exchange_strong(owner, nullptr, std::memory_order_relaxed);
-		HANDLE allocation_heap = heap;
-		this->~ProxyFrameOwner();
-		HeapFree(allocation_heap, 0, this);
-		return 0;
-	}
-	ProxyFrameOwner(const ProxyFrameOwner &) = delete;
-	ProxyFrameOwner &operator=(const ProxyFrameOwner &) = delete;
-	ProxyFrameOwner(ProxyFrameOwner &&) = delete;
-	ProxyFrameOwner &operator=(ProxyFrameOwner &&) = delete;
-};
-
-HRESULT TrackProxyFrameOwner(IDXGISwapChain1 *native, HackerSwapChain *wrapper)
-{
-	HANDLE heap = GetProcessHeap();
-	void *memory = HeapAlloc(heap, 0, sizeof(ProxyFrameOwner));
-	if (!memory)
-		return E_OUTOFMEMORY;
-	auto *owner = new (memory) ProxyFrameOwner(wrapper, heap);
-	HRESULT hr = native->SetPrivateDataInterface(frame_owner_guid, owner);
-	owner->Release();
-	return hr;
-}
-
-thread_local HackerSwapChain *proxy_frame_chain;
-
-class ProxyFrame
-{
-	HackerSwapChain *chain = nullptr;
-	HackerSwapChain *previous_chain = nullptr;
-	bool profiling = false;
-	bool active = false;
-
-  public:
-	ProxyFrame(IUnknown *object, UINT flags)
-	{
-		HackerSwapChain *candidate = nullptr;
-		if (FAILED(object->QueryInterface(IID_EdhmProxyFrame, reinterpret_cast<void **>(&candidate))) || !candidate)
-			return;
-		chain = candidate;
-		previous_chain = proxy_frame_chain;
-		proxy_frame_chain = chain;
-		// Even a rejected/test/secondary outer call must suppress any saved
-		// Present it forwards to another thread. Eligibility to run commands is
-		// separate from the lifetime of that forwarding scope.
-		chain->EnterProxyFrame();
-		active = !previous_chain && !(flags & DXGI_PRESENT_TEST) && chain->AcquireProxyFrameOwner();
-	}
-	void begin()
-	{
-		if (!active)
-			return;
-		chain->BeginProxyFrame(profiling);
-	}
-	void finish()
-	{
-		if (!active)
-			return;
-		chain->EndProxyFrame(profiling);
-	}
-	~ProxyFrame()
-	{
-		if (!chain)
-			return;
-		proxy_frame_chain = previous_chain;
-		chain->LeaveProxyFrame();
-		chain->Release();
-	}
-	ProxyFrame(const ProxyFrame &) = delete;
-	ProxyFrame &operator=(const ProxyFrame &) = delete;
-	ProxyFrame(ProxyFrame &&) = delete;
-	ProxyFrame &operator=(ProxyFrame &&) = delete;
-};
-
-HRESULT STDMETHODCALLTYPE ProxyPresentBoundary(IDXGISwapChain *chain, UINT interval, UINT flags)
-{
-	ProxyFrame frame(chain, flags);
-	frame.begin();
-	HRESULT hr = proxy_present(chain, interval, flags);
-	frame.finish();
-	return hr;
-}
-
-HRESULT STDMETHODCALLTYPE ProxyPresent1Boundary(IDXGISwapChain1 *chain, UINT interval, UINT flags,
-                                                const DXGI_PRESENT_PARAMETERS *parameters)
-{
-	ProxyFrame frame(chain, flags);
-	frame.begin();
-	HRESULT hr = proxy_present1(chain, interval, flags, parameters);
-	frame.finish();
-	return hr;
-}
-
-void *allocation_base(const void *address)
-{
-	MEMORY_BASIC_INFORMATION memory{};
-	return VirtualQuery(address, &memory, sizeof(memory)) ? memory.AllocationBase : nullptr;
-}
-} // namespace
-
-void HackerSwapChain::ObserveProxyPresent()
-{
-	auto **table = *reinterpret_cast<void ***>(this);
-	void *target = table[8];
-	void *target1 = table[22];
-	if (mObservedPresent.load(std::memory_order_acquire) == target &&
-	    mObservedPresent1.load(std::memory_order_acquire) == target1)
-		return;
-	void *own_module = allocation_base(reinterpret_cast<void *>(&ProxyPresentBoundary));
-	if (allocation_base(target) == own_module && allocation_base(target1) == own_module)
-	{
-		mObservedPresent.store(target, std::memory_order_release);
-		mObservedPresent1.store(target1, std::memory_order_release);
-		return;
-	}
-	AcquireSRWLockExclusive(&proxy_hook_lock);
-	if (!proxy_target && allocation_base(target) != own_module)
-	{
-		SIZE_T id = 0;
-		DWORD error = cHookMgr.Hook(&id, reinterpret_cast<void **>(&proxy_present), target,
-		                            reinterpret_cast<void *>(&ProxyPresentBoundary), 0);
-		if (error == ERROR_SUCCESS)
-		{
-			proxy_target = target;
-			LogInfo("Outer proxy Present frame boundary installed\n");
-		}
-		else
-			LogInfo("*** Outer proxy Present hook failed: %lu\n", error);
-	}
-	if (!proxy_target1 && allocation_base(target1) != own_module)
-	{
-		SIZE_T id = 0;
-		DWORD error = cHookMgr.Hook(&id, reinterpret_cast<void **>(&proxy_present1), target1,
-		                            reinterpret_cast<void *>(&ProxyPresent1Boundary), 0);
-		if (error == ERROR_SUCCESS)
-		{
-			proxy_target1 = target1;
-			LogInfo("Outer proxy Present1 frame boundary installed\n");
-		}
-		else
-			LogInfo("*** Outer proxy Present1 hook failed: %lu\n", error);
-	}
-	ReleaseSRWLockExclusive(&proxy_hook_lock);
-	mObservedPresent.store(target, std::memory_order_release);
-	mObservedPresent1.store(target1, std::memory_order_release);
-}
-
-void HackerSwapChain::EnterProxyFrame()
-{
-	mProxyFramesActive.fetch_add(1);
-}
-
-void HackerSwapChain::LeaveProxyFrame()
-{
-	mProxyFramesActive.fetch_sub(1);
-}
-
-bool HackerSwapChain::AcquireProxyFrameOwner()
-{
-	if (!mFrameOwnerTracked)
-		return false;
-	DWORD thread = mFrameThread.load(std::memory_order_relaxed);
-	if (!thread)
-		mFrameThread.compare_exchange_strong(thread, GetCurrentThreadId(), std::memory_order_relaxed);
-	if (thread && thread != GetCurrentThreadId())
-		return false;
-	HackerSwapChain *owner = nullptr;
-	proxy_frame_owner.compare_exchange_strong(owner, this, std::memory_order_relaxed);
-	if (owner && owner != this)
-		return false;
-	return true;
-}
-
-void HackerSwapChain::BeginProxyFrame(bool &profiling)
-{
-	Profiling::State state{};
-	profiling = Profiling::mode == Profiling::Mode::SUMMARY;
-	if (profiling)
-		Profiling::start(&state);
-	RunFrameActions();
-	if (profiling)
-		Profiling::end(&state, &Profiling::present_overhead);
-}
-
-void HackerSwapChain::EndProxyFrame(bool profiling)
-{
-	Profiling::State state{};
-	if (profiling)
-		Profiling::start(&state);
-	G->bb_is_upscaling_bb = !!G->SCREEN_UPSCALING && G->upscaling_command_list_using_explicit_bb_flip;
-	RunCommandList(mHackerDevice, mHackerContext, &G->post_present_command_list, nullptr, true);
-	if (profiling)
-		Profiling::end(&state, &Profiling::present_overhead);
+	SwapChainFrameCoordinator::ObservePresentSlots(this);
 }
 
 // -----------------------------------------------------------------------------
@@ -416,13 +176,7 @@ HackerSwapChain::HackerSwapChain(IDXGISwapChain1 *pSwapChain, HackerDevice *pDev
 	mHackerDevice->SetHackerSwapChain(this);
 	// Select the game chain before its first Present. An overlay may present
 	// another instance of this shared vtable before the game presents at all.
-	HackerSwapChain *owner = nullptr;
-	HRESULT tracking = TrackProxyFrameOwner(mOrigSwapChain1, this);
-	mFrameOwnerTracked = SUCCEEDED(tracking);
-	if (mFrameOwnerTracked)
-		proxy_frame_owner.compare_exchange_strong(owner, this, std::memory_order_relaxed);
-	else
-		LogInfo("*** Native swap-chain lifetime tracking failed: 0x%08x\n", tracking);
+	SwapChainFrameCoordinator::RegisterSwapChain(this);
 
 	try
 	{
@@ -575,12 +329,8 @@ void HackerSwapChain::RunFrameActions()
 	// This way resources will be loaded properly before modded object appear on screen and cause crash
 	if (G->gConfigInitialized)
 	{
-		// Autosave persistent variables every gSettingsAutoSaveInterval seconds
-		if (G->gTime - G->gSettingsSaveTime > G->gSettingsAutoSaveInterval)
-		{
-			SavePersistentSettings();
-			//LogOverlay(LOG_INFO, "Saved Persistent Variables\n");
-		}
+		// Autosave persistent variables every configured settings_auto_save_interval seconds
+		GetPersistentSettingsStore().SaveIfDue(G->gTime);
 	}
 	else
 	{
@@ -758,8 +508,7 @@ STDMETHODIMP_(ULONG) HackerSwapChain::Release(THIS)
 
 	if (ulRef <= 0)
 	{
-		HackerSwapChain *owner = this;
-		proxy_frame_owner.compare_exchange_strong(owner, nullptr, std::memory_order_relaxed);
+		SwapChainFrameCoordinator::RetireSwapChain(this);
 		if (mHackerDevice)
 		{
 			if (mHackerDevice->GetHackerSwapChain() == this)
@@ -890,92 +639,11 @@ STDMETHODIMP HackerSwapChain::GetDevice(
 // -----------------------------------------------------------------------------
 /** IDXGISwapChain **/
 
-// If Present reported that the device was removed, reset or hung, log the
-// HRESULT and the device's removal reason once so field logs can identify
-// driver resets. We deliberately still run the post-present command list:
-// it restores wrapper state changed by the pre-present list, and skipping it
-// blindly could leave that state corrupted for a game that recovers.
-static void LogPresentDeviceLossOnce(HackerDevice *device, HRESULT present_hr)
-{
-	if (present_hr != DXGI_ERROR_DEVICE_REMOVED && present_hr != DXGI_ERROR_DEVICE_RESET &&
-	    present_hr != DXGI_ERROR_DEVICE_HUNG)
-		return;
-
-	static LONG logged = 0;
-	if (InterlockedExchange(&logged, 1))
-		return;
-
-	HRESULT reason = E_FAIL;
-	if (device && device->GetPassThroughOrigDevice1())
-		reason = device->GetPassThroughOrigDevice1()->GetDeviceRemovedReason();
-
-	LogInfo("*** Present returned device-loss HRESULT=0x%08x, GetDeviceRemovedReason=0x%08x\n", present_hr, reason);
-	if (LogFile)
-		fflush(LogFile);
-}
-
 STDMETHODIMP HackerSwapChain::Present(THIS_
                                           /* [in] */ UINT SyncInterval,
                                       /* [in] */ UINT Flags)
 {
-	if (proxy_frame_chain || mProxyFramesActive.load())
-	{
-		bool previous = get_tls()->hooking_quirk_protection;
-		get_tls()->hooking_quirk_protection = true;
-		HRESULT hr = mOrigSwapChain1->Present(SyncInterval, Flags);
-		get_tls()->hooking_quirk_protection = previous;
-		LogPresentDeviceLossOnce(mHackerDevice, hr);
-		return hr;
-	}
-	DWORD thread = 0;
-	if (!(Flags & DXGI_PRESENT_TEST))
-		mFrameThread.compare_exchange_strong(thread, GetCurrentThreadId(), std::memory_order_relaxed);
-	Profiling::State profiling_state = {0};
-	bool profiling = false;
-
-	LogDebug("HackerSwapChain::Present(%s@%p) called with\n", type_name(this), this);
-	LogDebug("  SyncInterval = %d\n", SyncInterval);
-	LogDebug("  Flags = %d\n", Flags);
-
-	if (!(Flags & DXGI_PRESENT_TEST))
-	{
-		// Profiling::mode may change below, so make a copy
-		profiling = Profiling::mode == Profiling::Mode::SUMMARY;
-		if (profiling)
-			Profiling::start(&profiling_state);
-
-		// Every presented frame, we want to take some CPU time to run our actions,
-		// which enables hunting, and snapshots, and aiming overrides and other inputs
-		RunFrameActions();
-
-		if (profiling)
-			Profiling::end(&profiling_state, &Profiling::present_overhead);
-	}
-
-	get_tls()->hooking_quirk_protection = true; // Present may call D3D11CreateDevice, which we may have hooked
-	HRESULT hr = mOrigSwapChain1->Present(SyncInterval, Flags);
-	get_tls()->hooking_quirk_protection = false;
-
-	LogPresentDeviceLossOnce(mHackerDevice, hr);
-
-	if (!(Flags & DXGI_PRESENT_TEST))
-	{
-		if (profiling)
-			Profiling::start(&profiling_state);
-
-		G->bb_is_upscaling_bb = !!G->SCREEN_UPSCALING && G->upscaling_command_list_using_explicit_bb_flip;
-
-		// Run the post present command list now, which can be used to restore
-		// state changed in the pre-present command list, or to perform some
-		// action at the start of a frame:
-		RunCommandList(mHackerDevice, mHackerContext, &G->post_present_command_list, nullptr, true);
-
-		if (profiling)
-			Profiling::end(&profiling_state, &Profiling::present_overhead);
-	}
-
-	LogDebug("  returns %x\n", hr);
-	return hr;
+	return SwapChainFrameCoordinator::ExecutePresent(this, SyncInterval, Flags);
 }
 
 STDMETHODIMP HackerSwapChain::GetBuffer(THIS_
@@ -987,7 +655,7 @@ STDMETHODIMP HackerSwapChain::GetBuffer(THIS_
 {
 	LogDebug("HackerSwapChain::GetBuffer(%s@%p) called with IID: %s\n", type_name(this), this,
 	         NameFromIID(riid).c_str());
-	ObserveProxyPresent();
+	ObserveProxyPresentBoundary();
 
 	HRESULT hr = mOrigSwapChain1->GetBuffer(Buffer, riid, ppSurface);
 	LogDebug("  returns %x\n", hr);
@@ -1245,65 +913,7 @@ STDMETHODIMP HackerSwapChain::Present1(THIS_
                                        /* [annotation][in] */
                                        _In_ const DXGI_PRESENT_PARAMETERS *pPresentParameters)
 {
-	if (proxy_frame_chain || mProxyFramesActive.load())
-	{
-		bool previous = get_tls()->hooking_quirk_protection;
-		get_tls()->hooking_quirk_protection = true;
-		HRESULT hr = mOrigSwapChain1->Present1(SyncInterval, PresentFlags, pPresentParameters);
-		get_tls()->hooking_quirk_protection = previous;
-		LogPresentDeviceLossOnce(mHackerDevice, hr);
-		return hr;
-	}
-	DWORD thread = 0;
-	if (!(PresentFlags & DXGI_PRESENT_TEST))
-		mFrameThread.compare_exchange_strong(thread, GetCurrentThreadId(), std::memory_order_relaxed);
-	Profiling::State profiling_state = {0};
-	bool profiling = false;
-
-	LogDebug("HackerSwapChain::Present1(%s@%p) called\n", type_name(this), this);
-	LogDebug("  SyncInterval = %d\n", SyncInterval);
-	LogDebug("  Flags = %d\n", PresentFlags);
-
-	if (!(PresentFlags & DXGI_PRESENT_TEST))
-	{
-		// Profiling::mode may change below, so make a copy
-		profiling = Profiling::mode == Profiling::Mode::SUMMARY;
-		if (profiling)
-			Profiling::start(&profiling_state);
-
-		// Every presented frame, we want to take some CPU time to run our actions,
-		// which enables hunting, and snapshots, and aiming overrides and other inputs
-		RunFrameActions();
-
-		if (profiling)
-			Profiling::end(&profiling_state, &Profiling::present_overhead);
-	}
-
-	get_tls()->hooking_quirk_protection = true; // Present may call D3D11CreateDevice, which we may have hooked
-	HRESULT hr = mOrigSwapChain1->Present1(SyncInterval, PresentFlags, pPresentParameters);
-	get_tls()->hooking_quirk_protection = false;
-
-	LogPresentDeviceLossOnce(mHackerDevice, hr);
-
-	if (!(PresentFlags & DXGI_PRESENT_TEST))
-	{
-		if (profiling)
-			Profiling::start(&profiling_state);
-
-		G->bb_is_upscaling_bb = !!G->SCREEN_UPSCALING && G->upscaling_command_list_using_explicit_bb_flip;
-
-		// Run the post present command list now, which can be used to restore
-		// state changed in the pre-present command list, or to perform some
-		// action at the start of a frame:
-		RunCommandList(mHackerDevice, mHackerContext, &G->post_present_command_list, nullptr, true);
-
-		if (profiling)
-			Profiling::end(&profiling_state, &Profiling::present_overhead);
-	}
-
-	LogDebug("  returns %x\n", hr);
-
-	return hr;
+	return SwapChainFrameCoordinator::ExecutePresent1(this, SyncInterval, PresentFlags, pPresentParameters);
 }
 
 STDMETHODIMP_(BOOL) HackerSwapChain::IsTemporaryMonoSupported(THIS)
@@ -1437,10 +1047,11 @@ void HackerUpscalingSwapChain::CreateRenderTarget(DXGI_SWAP_CHAIN_DESC *pFakeSwa
 
 		// fake swap chain should have no influence on window
 		pFakeSwapChainDesc->Flags &= ~DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
-		IDXGISwapChain *swapChain;
-		get_tls()->hooking_quirk_protection = true;
-		pFactory->CreateSwapChain(mHackerDevice->GetPossiblyHookedOrigDevice1(), pFakeSwapChainDesc, &swapChain);
-		get_tls()->hooking_quirk_protection = false;
+		IDXGISwapChain *swapChain = nullptr;
+		{
+			const ScopedHookingQuirkProtection quirk_protection;
+			pFactory->CreateSwapChain(mHackerDevice->GetPossiblyHookedOrigDevice1(), pFakeSwapChainDesc, &swapChain);
+		}
 
 		pFactory->Release();
 
@@ -1484,7 +1095,7 @@ STDMETHODIMP HackerUpscalingSwapChain::GetBuffer(THIS_
 	LogDebug("HackerUpscalingSwapChain::GetBuffer(%s@%p) called with IID: %s\n", type_name(this), this,
 	         NameFromIID(riid).c_str());
 
-	ObserveProxyPresent();
+	ObserveProxyPresentBoundary();
 	HRESULT hr = S_OK;
 
 	// if upscaling is on give the game fake back buffer
