@@ -39,7 +39,7 @@ def get_mutations(root: Path = ROOT) -> tuple[MutationSpec, ...]:
         MutationSpec(
             "flow--secondary",
             coord_h,
-            "\t\tif (!owner_slot_->TryClaim(chain))\n\t\t\treturn false;",
+            "\t\tif (!owner_slot_->TryClaim(chain, &newly_acquired))\n\t\t\treturn false;",
             "\t\t// Deliberate break: accept another chain.",
         ),
         MutationSpec(

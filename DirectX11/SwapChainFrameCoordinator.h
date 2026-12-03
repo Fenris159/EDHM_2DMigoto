@@ -69,13 +69,20 @@ struct SwapChainFrameOwnerSlot
 {
 	std::atomic<const void *> owner{nullptr};
 
-	bool TryClaim(const void *chain) noexcept
+	bool TryClaim(const void *chain, bool *newly_acquired = nullptr) noexcept
 	{
+		if (newly_acquired)
+			*newly_acquired = false;
 		if (!chain)
 			return false;
 		const void *expected = nullptr;
-		return owner.compare_exchange_strong(expected, chain, std::memory_order_acq_rel, std::memory_order_acquire) ||
-		       expected == chain;
+		if (owner.compare_exchange_strong(expected, chain, std::memory_order_acq_rel, std::memory_order_acquire))
+		{
+			if (newly_acquired)
+				*newly_acquired = true;
+			return true;
+		}
+		return expected == chain;
 	}
 
 	void Retire(const void *chain) noexcept
@@ -147,14 +154,24 @@ class SwapChainFrameCoordinatorCore
 	{
 		if (!chain || thread_id == 0 || !state.owner_tracked_.load(std::memory_order_acquire))
 			return false;
+		const ScopedSpinLock election_guard(election_lock_);
 		uint32_t established_thread = state.frame_thread_.load(std::memory_order_acquire);
-		if (established_thread == 0)
-			state.frame_thread_.compare_exchange_strong(established_thread, thread_id, std::memory_order_acq_rel,
-			                                            std::memory_order_acquire);
 		if (established_thread != 0 && established_thread != thread_id)
 			return false;
-		if (!owner_slot_->TryClaim(chain))
+		bool newly_acquired = false;
+		if (!owner_slot_->TryClaim(chain, &newly_acquired))
 			return false;
+		if (established_thread == 0)
+		{
+			if (!state.frame_thread_.compare_exchange_strong(established_thread, thread_id, std::memory_order_acq_rel,
+			                                                 std::memory_order_acquire) &&
+			    established_thread != thread_id)
+			{
+				if (newly_acquired)
+					owner_slot_->Retire(chain);
+				return false;
+			}
+		}
 		return true;
 	}
 
@@ -230,6 +247,34 @@ class SwapChainFrameCoordinatorCore
 	}
 
   private:
+	class ScopedSpinLock
+	{
+	  public:
+		explicit ScopedSpinLock(std::atomic<bool> &lock) noexcept : lock_(lock)
+		{
+			while (lock_.exchange(true, std::memory_order_acquire))
+			{
+				while (lock_.load(std::memory_order_relaxed))
+				{
+#ifdef _WIN32
+					YieldProcessor();
+#endif
+				}
+			}
+		}
+		~ScopedSpinLock() noexcept
+		{
+			lock_.store(false, std::memory_order_release);
+		}
+		ScopedSpinLock(const ScopedSpinLock &) = delete;
+		ScopedSpinLock &operator=(const ScopedSpinLock &) = delete;
+		ScopedSpinLock(ScopedSpinLock &&) = delete;
+		ScopedSpinLock &operator=(ScopedSpinLock &&) = delete;
+
+	  private:
+		std::atomic<bool> &lock_;
+	};
+
 	static constexpr size_t kFallbackThreadSlots = 32;
 	static constexpr size_t kNoFallbackSlot = kFallbackThreadSlots;
 
@@ -285,7 +330,8 @@ class SwapChainFrameCoordinatorCore
 		ScopedOuterFrame(SwapChainFrameCoordinatorCore &core, SwapChainFrameState &state, PresentAdapter &adapter,
 		                 void *chain) noexcept
 		    : core_(core), state_(state), adapter_(adapter), previous_chain_(adapter.GetThreadOuterChain()),
-		      tls_updated_(adapter.SetThreadOuterChain(chain)), fallback_slot_(kNoFallbackSlot), is_top_level_(false)
+		      tls_updated_(adapter.SetThreadOuterChain(chain) && adapter.GetThreadOuterChain() == chain),
+		      fallback_slot_(kNoFallbackSlot), is_top_level_(false)
 		{
 			state_.active_outer_frames_.fetch_add(1, std::memory_order_acq_rel);
 			const uint32_t thread_id = adapter_.CurrentThreadId();
@@ -355,6 +401,7 @@ class SwapChainFrameCoordinatorCore
 
 	SwapChainFrameOwnerSlot owned_slot_;
 	SwapChainFrameOwnerSlot *owner_slot_;
+	std::atomic<bool> election_lock_{false};
 	std::atomic<uint32_t> fallback_outer_count_{0};
 	std::array<std::atomic<uint32_t>, kFallbackThreadSlots> fallback_outer_threads_{};
 };

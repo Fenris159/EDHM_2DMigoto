@@ -67,29 +67,26 @@ void *GetThreadOuterChainFromTls() noexcept
 	return tls ? tls->outer_present_chain : nullptr;
 }
 
-bool SetThreadOuterChainInTls(void *chain, TLS *&cached_tls) noexcept
+bool SetThreadOuterChainInTls(void *chain) noexcept
 {
 	if (tls_idx == TLS_OUT_OF_INDEXES)
 		return false;
-	if (!chain)
+	auto *tls = static_cast<TLS *>(TlsGetValue(tls_idx));
+	if (!tls)
 	{
-		if (cached_tls)
-		{
-			cached_tls->outer_present_chain = nullptr;
+		if (!chain)
 			return true;
-		}
-		if (auto *tls = static_cast<TLS *>(TlsGetValue(tls_idx)))
+		auto *allocated = new (std::nothrow) TLS();
+		if (!allocated)
+			return false;
+		if (!TlsSetValue(tls_idx, allocated))
 		{
-			cached_tls = tls;
-			tls->outer_present_chain = nullptr;
+			delete allocated;
+			return false;
 		}
-		return true;
+		tls = allocated;
 	}
-	if (!cached_tls)
-		cached_tls = get_tls();
-	if (!cached_tls)
-		return false;
-	cached_tls->outer_present_chain = chain;
+	tls->outer_present_chain = chain;
 	return true;
 }
 
@@ -217,12 +214,12 @@ struct SwapChainFrameCoordinator::Impl
 
 		void *GetThreadOuterChain() const noexcept
 		{
-			return tls_ ? tls_->outer_present_chain : GetThreadOuterChainFromTls();
+			return GetThreadOuterChainFromTls();
 		}
 
 		bool SetThreadOuterChain(void *chain) noexcept
 		{
-			return SetThreadOuterChainInTls(chain, tls_);
+			return SetThreadOuterChainInTls(chain);
 		}
 
 		uint32_t CurrentThreadId() const noexcept

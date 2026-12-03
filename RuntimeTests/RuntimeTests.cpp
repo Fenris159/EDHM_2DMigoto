@@ -4221,9 +4221,20 @@ void verifies_swap_chain_frame_coordinator_invariants()
 	core.ExecuteOuterPresent(&primary_tag, primary_state, false, adapter);
 	require(adapter.pre_count == 1 && adapter.post_count == 1, "foreign thread advanced primary frame");
 
-	adapter.thread_id = 1;
+	// A rejected secondary call on helper thread 4 must not advance the frame or
+	// pin the secondary chain's thread affinity before it actually acquires
+	// ownership.
+	SwapChainFrameState deferred_takeover_state;
+	int deferred_takeover_tag = 0;
+	require(!core.RegisterChain(&deferred_takeover_tag, deferred_takeover_state, true),
+	        "deferred takeover chain stole primary ownership");
+	adapter.thread_id = 4;
 	core.ExecuteOuterPresent(&secondary_tag, secondary_state, false, adapter);
-	require(adapter.pre_count == 1 && adapter.post_count == 1, "secondary chain advanced primary frame");
+	require(adapter.pre_count == 1 && adapter.post_count == 1 && secondary_state.FrameThreadId() == 0,
+	        "rejected secondary chain advanced primary frame or pinned thread affinity");
+	core.ExecuteOuterPresent(&deferred_takeover_tag, deferred_takeover_state, false, adapter);
+	require(adapter.pre_count == 1 && adapter.post_count == 1 && deferred_takeover_state.FrameThreadId() == 0,
+	        "rejected secondary chain pinned affinity on helper thread");
 
 	core.RetireChain(&primary_tag);
 
@@ -4236,19 +4247,28 @@ void verifies_swap_chain_frame_coordinator_invariants()
 	require(adapter.pre_count == 1 && adapter.post_count == 1 && core.PrimaryOwner() == nullptr,
 	        "thread-rejected secondary chain claimed primary ownership");
 
+	// The previously rejected secondary chain (rejected on helper thread 4) must
+	// cleanly acquire ownership on its actual render thread (thread 5).
+	adapter.thread_id = 5;
+	core.ExecuteOuterPresent(&deferred_takeover_tag, deferred_takeover_state, false, adapter);
+	require(adapter.pre_count == 2 && adapter.post_count == 2 && core.PrimaryOwner() == &deferred_takeover_tag &&
+	            deferred_takeover_state.FrameThreadId() == 5,
+	        "previously rejected secondary chain could not take over on a different render thread");
+	core.RetireChain(&deferred_takeover_tag);
+
 	SwapChainFrameState replacement_state;
 	int replacement_tag = 0;
 	require(core.RegisterChain(&replacement_tag, replacement_state, true),
-	        "replacement chain could not claim ownership after thread-rejected secondary");
+	        "replacement chain could not claim ownership after deferred takeover retirement");
 	adapter.thread_id = 3;
 	core.ExecuteOuterPresent(&replacement_tag, replacement_state, false, adapter);
-	require(adapter.pre_count == 2 && adapter.post_count == 2,
+	require(adapter.pre_count == 3 && adapter.post_count == 3,
 	        "replacement chain did not advance frame after primary retirement");
 
 	core.RetireChain(&replacement_tag);
 	adapter.thread_id = 1;
 	core.ExecuteOuterPresent(&secondary_tag, secondary_state, false, adapter);
-	require(adapter.pre_count == 3 && adapter.post_count == 3,
+	require(adapter.pre_count == 4 && adapter.post_count == 4,
 	        "secondary chain did not acquire ownership on its established frame thread");
 
 	// When TLS is unavailable (SetThreadOuterChain returns false), the first
@@ -4318,6 +4338,98 @@ void verifies_swap_chain_frame_coordinator_invariants()
 		core.ExecuteOuterPresent(&secondary_tag, secondary_state, false, no_tls_adapter);
 		require(no_tls_adapter.pre_count == 1 && no_tls_adapter.post_count == 1 && no_tls_adapter.result_count == 2,
 		        "TLS-unavailable fallback failed to preserve primary frame actions or suppress direct Present");
+	}
+
+	// Even when SetThreadOuterChain reports true without publishing to OS TLS
+	// (so a fresh nested adapter still reads nullptr), ScopedOuterFrame must
+	// detect the unpublished marker and engage the per-thread fallback.
+	struct UnpublishedTlsAdapter : FakePresentAdapter
+	{
+		void *forward_outer_chain = nullptr;
+		SwapChainFrameState *forward_outer_state = nullptr;
+		int *shared_pre_count = nullptr;
+		int *shared_post_count = nullptr;
+		int *shared_result_count = nullptr;
+
+		void *GetThreadOuterChain() const noexcept
+		{
+			return nullptr;
+		}
+		bool SetThreadOuterChain(void *) noexcept
+		{
+			return true;
+		}
+		void RunPrePresent()
+		{
+			++pre_count;
+			if (shared_pre_count)
+				++(*shared_pre_count);
+		}
+		void RunPostPresent()
+		{
+			++post_count;
+			if (shared_post_count)
+				++(*shared_post_count);
+		}
+		void OnPresentResult(HRESULT)
+		{
+			++result_count;
+			if (shared_result_count)
+				++(*shared_result_count);
+		}
+		HRESULT InvokePresent()
+		{
+			if (core && forward_outer_chain && forward_outer_state)
+			{
+				UnpublishedTlsAdapter nested_adapter;
+				nested_adapter.thread_id = thread_id;
+				nested_adapter.shared_pre_count = shared_pre_count;
+				nested_adapter.shared_post_count = shared_post_count;
+				nested_adapter.shared_result_count = shared_result_count;
+				core->ExecuteOuterPresent(forward_outer_chain, *forward_outer_state, false, nested_adapter);
+			}
+			else if (core && forward_state)
+			{
+				UnpublishedTlsAdapter nested_adapter;
+				nested_adapter.thread_id = thread_id;
+				nested_adapter.shared_pre_count = shared_pre_count;
+				nested_adapter.shared_post_count = shared_post_count;
+				nested_adapter.shared_result_count = shared_result_count;
+				core->ExecuteDirectPresent(*forward_state, false, nested_adapter);
+			}
+			return result;
+		}
+	};
+	{
+		int pre = 0;
+		int post = 0;
+		int results = 0;
+		UnpublishedTlsAdapter outer_adapter;
+		outer_adapter.thread_id = 1;
+		outer_adapter.core = &core;
+		outer_adapter.forward_outer_chain = &secondary_tag;
+		outer_adapter.forward_outer_state = &secondary_state;
+		outer_adapter.shared_pre_count = &pre;
+		outer_adapter.shared_post_count = &post;
+		outer_adapter.shared_result_count = &results;
+		core.ExecuteOuterPresent(&cross_tag, cross_state, false, outer_adapter);
+		require(pre == 0 && post == 0 && results == 2,
+		        "unpublished TLS marker failed to suppress cross-chain nested outer Present on a fresh adapter");
+	}
+	{
+		int pre = 0;
+		int post = 0;
+		int results = 0;
+		UnpublishedTlsAdapter outer_adapter;
+		outer_adapter.thread_id = 1;
+		outer_adapter.core = &core;
+		outer_adapter.forward_state = &secondary_state;
+		outer_adapter.shared_pre_count = &pre;
+		outer_adapter.shared_post_count = &post;
+		outer_adapter.shared_result_count = &results;
+		core.ExecuteOuterPresent(&cross_tag, cross_state, false, outer_adapter);
+		require(pre == 0 && post == 0 && results == 2,
+		        "unpublished TLS marker failed to suppress cross-chain nested direct Present on a fresh adapter");
 	}
 }
 
