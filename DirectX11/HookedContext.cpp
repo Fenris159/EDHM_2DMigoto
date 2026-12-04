@@ -45,12 +45,12 @@ struct ID3D11DeviceContext1Vtbl orig_vtable;
 // lets 3DMigoto call back into the real context without re-entering our hooks.
 struct ID3D11DeviceContext1Trampoline
 {
-	CONST_VTBL struct ID3D11DeviceContext1Vtbl *lpVtbl;
-	ID3D11DeviceContext1 *orig_this;
-	ID3D11DeviceContext1 *hacker_this;
+	CONST_VTBL struct ID3D11DeviceContext1Vtbl *lpVtbl = nullptr;
+	ID3D11DeviceContext1 *orig_this = nullptr;
+	std::shared_ptr<HookedWrapperSlot> slot;
 };
 
-HookedInterfaceMap context_map(SharedHookedInterfaceLock());
+HookedInterfaceMap context_map;
 VtableHookOnce hooks_once;
 std::atomic<bool> hooks_rollback_incomplete{false};
 
@@ -58,12 +58,13 @@ ULONG STDMETHODCALLTYPE TrampolineRelease(ID3D11DeviceContext1 *This)
 {
 	auto *trampoline = reinterpret_cast<ID3D11DeviceContext1Trampoline *>(This);
 	ID3D11DeviceContext1 *orig_this = trampoline->orig_this;
-	ID3D11DeviceContext1 *hacker_this = trampoline->hacker_this;
+	const std::shared_ptr<HookedWrapperSlot> slot = trampoline->slot;
 
-	// Serialize orig_vtable.Release + alias erasure against concurrent Lookup()
-	// so a thread reusing orig_this's address cannot dispatch to the retiring
-	// wrapper, while releasing the lock before HackerContext::Release teardown.
-	const ULONG ref = context_map.ReleaseAndRetire(hacker_this, [orig_this] { return orig_vtable.Release(orig_this); });
+	// Serialize retirement per wrapper slot (outside context_map's lookup lock)
+	// so native destruction and SetPrivateDataInterface callbacks never block
+	// lookups on independent devices/contexts, while lookups on a reused address
+	// for this slot wait until erasure completes.
+	const ULONG ref = context_map.ReleaseAndRetire(slot, [orig_this] { return orig_vtable.Release(orig_this); });
 	if (!ref)
 		delete trampoline;
 
@@ -200,7 +201,7 @@ void register_hooked_context_alias(ID3D11DeviceContext1 *orig_context, ID3D11Dev
 	if (!hooks_once.IsInstalled() || !orig_context || !hacker_context)
 		return;
 
-	context_map.Insert(orig_context, hacker_context);
+	context_map.InsertAlias(orig_context, hacker_context);
 }
 
 ID3D11DeviceContext1 *lookup_hooked_context(ID3D11DeviceContext1 *orig_context)
@@ -216,12 +217,11 @@ ID3D11DeviceContext1 *hook_context(ID3D11DeviceContext1 *orig_context, ID3D11Dev
 	if (!orig_context || !hacker_context || !install_hooks(orig_context))
 		return nullptr;
 
+	auto slot = context_map.Insert(orig_context, hacker_context);
 	auto *trampoline_context = new ID3D11DeviceContext1Trampoline();
 	trampoline_context->lpVtbl = &trampoline_vtable;
 	trampoline_context->orig_this = orig_context;
-	trampoline_context->hacker_this = hacker_context;
-
-	context_map.Insert(orig_context, hacker_context);
+	trampoline_context->slot = std::move(slot);
 
 	return reinterpret_cast<ID3D11DeviceContext1 *>(trampoline_context);
 }

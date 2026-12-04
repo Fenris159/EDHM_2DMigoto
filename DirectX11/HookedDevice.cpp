@@ -39,12 +39,12 @@ struct ID3D11Device1Vtbl orig_vtable;
 // lets 3DMigoto call back into the real device without re-entering our hooks.
 struct ID3D11Device1Trampoline
 {
-	CONST_VTBL struct ID3D11Device1Vtbl *lpVtbl;
-	ID3D11Device1 *orig_this;
-	ID3D11Device1 *hacker_this;
+	CONST_VTBL struct ID3D11Device1Vtbl *lpVtbl = nullptr;
+	ID3D11Device1 *orig_this = nullptr;
+	std::shared_ptr<HookedWrapperSlot> slot;
 };
 
-HookedInterfaceMap device_map(SharedHookedInterfaceLock());
+HookedInterfaceMap device_map;
 VtableHookOnce hooks_once;
 std::atomic<bool> hooks_rollback_incomplete{false};
 
@@ -52,12 +52,13 @@ ULONG STDMETHODCALLTYPE TrampolineRelease(ID3D11Device1 *This)
 {
 	auto *trampoline = reinterpret_cast<ID3D11Device1Trampoline *>(This);
 	ID3D11Device1 *orig_this = trampoline->orig_this;
-	ID3D11Device1 *hacker_this = trampoline->hacker_this;
+	const std::shared_ptr<HookedWrapperSlot> slot = trampoline->slot;
 
-	// Serialize orig_vtable.Release + erasure against concurrent Lookup() so a
-	// thread reusing orig_this's address cannot dispatch to the retiring wrapper,
-	// while releasing the lock before HackerDevice::Release runs teardown.
-	const ULONG ref = device_map.ReleaseAndRetire(hacker_this, [orig_this] { return orig_vtable.Release(orig_this); });
+	// Serialize retirement per wrapper slot (outside device_map's lookup lock)
+	// so native destruction and SetPrivateDataInterface callbacks never block
+	// lookups on independent devices/contexts, while lookups on a reused address
+	// for this slot wait until erasure completes.
+	const ULONG ref = device_map.ReleaseAndRetire(slot, [orig_this] { return orig_vtable.Release(orig_this); });
 	if (!ref)
 		delete trampoline;
 
@@ -164,12 +165,11 @@ ID3D11Device1 *hook_device(ID3D11Device1 *orig_device, ID3D11Device1 *hacker_dev
 	if (!orig_device || !hacker_device || !install_hooks(orig_device, has_device1))
 		return nullptr;
 
+	auto slot = device_map.Insert(orig_device, hacker_device);
 	auto *trampoline_device = new ID3D11Device1Trampoline();
 	trampoline_device->lpVtbl = &trampoline_vtable;
 	trampoline_device->orig_this = orig_device;
-	trampoline_device->hacker_this = hacker_device;
-
-	device_map.Insert(orig_device, hacker_device);
+	trampoline_device->slot = std::move(slot);
 
 	return reinterpret_cast<ID3D11Device1 *>(trampoline_device);
 }
