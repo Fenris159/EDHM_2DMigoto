@@ -16,28 +16,12 @@
 #include <vector>
 #include <windows.graphics.directx.direct3d11.interop.h>
 
-//#include <Shlobj.h>
-//#include <Winuser.h>
-//#include <map>
-//#include <vector>
-//#include <set>
-//#include <iterator>
-//#include <string>
-//
-//#include "util.h"
-//#include "Override.h"
-//#include "HackerDevice.h"
-//#include "HackerContext.h"
-
 // The Log file and the Globals are both used globally, and these are the actual
 // definitions of the variables.  All other uses will be via the extern in the
 // globals.h and log.h files.
 
-// Globals used to be allocated on the heap, which is pointless given that it
-// is global, and fragile given that we now have a second entry point for the
-// profile helper that does not use the same init paths as the regular dll.
-// Statically allocate it as StaticG and point the old G pointer to it to avoid
-// needing to change every reference.
+// Statically allocate Globals as StaticG and point G at it so every reference
+// remains valid across init and shutdown.
 Globals StaticG;
 Globals *G = &StaticG;
 const std::wstring Globals::gDefaultNamespace = L"d3dx.ini";

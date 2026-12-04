@@ -513,12 +513,6 @@ void RunCommandList(HackerDevice *mHackerDevice, HackerContext *mHackerContext, 
 	RunCommandListComplete(mHackerDevice, mHackerContext, command_list, call_info, resource, nullptr, post);
 }
 
-void RunResourceCommandList(HackerDevice *mHackerDevice, HackerContext *mHackerContext, CommandList *command_list,
-                            ID3D11Resource **resource, bool post)
-{
-	RunCommandListComplete(mHackerDevice, mHackerContext, command_list, nullptr, resource, nullptr, post);
-}
-
 void RunViewCommandList(HackerDevice *mHackerDevice, HackerContext *mHackerContext, CommandList *command_list,
                         ID3D11View *view, bool post)
 {

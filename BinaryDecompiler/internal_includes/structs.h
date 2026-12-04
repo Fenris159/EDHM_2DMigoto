@@ -59,7 +59,6 @@ struct Instruction
 {
 	OPCODE_TYPE eOpcode;
 	INSTRUCTION_TEST_BOOLEAN eBooleanTestType;
-	COMPARISON_DX9 eDX9TestType;
 	uint32_t ui32SyncFlags;
 	uint32_t ui32NumOperands;
 	uint32_t ui32FirstSrc;
@@ -234,7 +233,6 @@ struct Shader
 
 	//int aiOpcodeUsed[NUM_OPCODES];
 
-	bool dx9Shader{false}; // 3DMIGOTO ADDITION
 	uint32_t ui32CurrentVertexOutputStream;
 
 	Shader()

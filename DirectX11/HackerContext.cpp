@@ -3614,19 +3614,6 @@ HackerContext::PSSetShader(THIS_
 	SetShader<ID3D11PixelShader, &ID3D11DeviceContext::PSSetShader>(pPixelShader, ppClassInstances, NumClassInstances,
 	                                                                &G->mVisitedPixelShaders, G->mSelectedPixelShader,
 	                                                                &mCurrentPixelShader, &mCurrentPixelShaderHandle);
-
-	if ((pPixelShader) && (G->ZBufferHashToInject))
-	// Set custom depth texture.
-	{
-		ID3D11ShaderResourceView *z_buffer_view = mHackerDevice->GetZBufferResourceView();
-		if (z_buffer_view)
-		{
-			LogDebug("  adding Z buffer to shader resources in slot 126.\n");
-
-			mOrigContext1->PSSetShaderResources(126, 1, &z_buffer_view);
-			z_buffer_view->Release();
-		}
-	}
 }
 
 STDMETHODIMP_(void)

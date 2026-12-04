@@ -39,9 +39,9 @@ enum class MarkingMode
 	SKIP,
 	ORIGINAL,
 	PINK,
-	MONO,
 
-	INVALID, // Must be last - used for next_marking_mode
+	INVALID, // End of active next_marking_mode cycle
+	MONO,    // Legacy compatibility no-op (accepted in INI, not cycled by next_marking_mode)
 };
 static EnumName_t<const wchar_t *, MarkingMode> MarkingModeNames[] = {
     {L"skip", MarkingMode::SKIP},
@@ -292,7 +292,6 @@ struct TextureOverride
 	bool expand_region_copy;
 	bool deny_cpu_read;
 	float filter_index;
-	float backup_filter_index;
 
 	bool has_draw_context_match;
 	bool has_match_priority;
@@ -399,10 +398,8 @@ struct Globals
 	bool bIntendedTargetExe;
 	std::atomic<bool> gReloadConfigPending;
 	bool gConfigInitialized;
-	bool gLogInput;
 	bool gShowWarnings;
 	bool gShowReloadMessage;
-	bool dump_all_profiles;
 	unsigned gSystemTickCount;
 	float gTime;
 	// 64-bit so elapsed-time arithmetic does not wrap after ~49.7 days:
@@ -417,7 +414,6 @@ struct Globals
 
 	EnableHooks enable_hooks;
 
-	bool enable_check_interface;
 	int enable_create_device;
 	bool enable_platform_update;
 
@@ -429,8 +425,6 @@ struct Globals
 	int SCREEN_FULLSCREEN;
 	int SCREEN_UPSCALING;
 	int UPSCALE_MODE;
-	int FILTER_REFRESH[11];
-	bool SCREEN_ALLOW_COMMANDS;
 	bool upscaling_hooks_armed;
 	bool upscaling_command_list_using_explicit_bb_flip;
 	bool bb_is_upscaling_bb;
@@ -470,11 +464,8 @@ struct Globals
 	bool disassemble_undecipherable_custom_data;
 	bool patch_cb_offsets;
 	int recursive_include;
-	uint32_t ZBufferHashToInject;
 	DecompilerSettings decompiler_settings;
 	bool DumpUsage;
-	bool ENABLE_TUNE;
-	float gTuneValue[4], gTuneStep;
 
 	std::vector<DirectX::XMFLOAT4> iniParams;
 	int iniParamsReserved;
@@ -504,7 +495,6 @@ struct Globals
 	// Wine/Proton: -1 auto, 0 off, 1 force on (see WineCompat.h).
 	int wine_compat;
 	bool wine_compat_profile_applied;
-	bool running_under_wine;
 	bool gSkipEarlyIncludesLoad;
 	// When true, fuzzy TextureOverride matches also run after hash matches
 	// (XXMI AGMG behaviour). Default false restores classic 3Dmigoto / EDHM.
@@ -527,7 +517,6 @@ struct Globals
 	DrawCallInfo gSelectedIndexBufferDrawInfo;
 	DrawCallInfo gSelectedVertexBufferDrawInfo;
 
-	float mVisitedBuffersLastPurgeTime;
 	std::unordered_map<uint32_t, unsigned> mVisitedIndexBuffersLastSeenFrame;
 	std::unordered_map<uint32_t, unsigned> mVisitedVertexBuffersLastSeenFrame;
 
@@ -678,39 +667,34 @@ struct Globals
 
 	      shader_hash_type(ShaderHashType::FNV), track_region_hashes(false), track_implicit_index_buffers(false),
 	      allow_buffer_resize(true), texture_hash_version(0), EXPORT_SHADERS(false), EXPORT_HLSL(0),
-	      EXPORT_FIXED(false), EXPORT_BINARY(false), CACHE_SHADERS(false), DumpUsage(false), ENABLE_TUNE(false),
-	      gTuneStep(0.001f),
+	      EXPORT_FIXED(false), EXPORT_BINARY(false), CACHE_SHADERS(false), DumpUsage(false),
 
 	      iniParamsReserved(0),
 
 	      constants_run(false), frame_no(0), hWnd(nullptr), hide_cursor(false), cursor_upscaling_bypass(true),
 	      check_foreground_window(false), wine_compat(-1), wine_compat_profile_applied(false),
-	      running_under_wine(false),
 
 	      GAME_INTERNAL_WIDTH(
 	          1), // it gonna be used by mouse pos hook in case of softwaremouse is on and it can be called before
 	      GAME_INTERNAL_HEIGHT(
 	          1), //  the swap chain is created and the proper data set to avoid errors in the hooked winapi functions
-	      SCREEN_WIDTH(-1), SCREEN_HEIGHT(-1), SCREEN_REFRESH(-1), SCREEN_FULLSCREEN(0), SCREEN_ALLOW_COMMANDS(false),
-	      upscaling_hooks_armed(true), upscaling_command_list_using_explicit_bb_flip(false), bb_is_upscaling_bb(false),
+	      SCREEN_WIDTH(-1), SCREEN_HEIGHT(-1), SCREEN_REFRESH(-1), SCREEN_FULLSCREEN(0), upscaling_hooks_armed(true),
+	      upscaling_command_list_using_explicit_bb_flip(false), bb_is_upscaling_bb(false),
 	      implicit_post_checktextureoverride_used(false),
 
-	      marking_mode(MarkingMode::INVALID), marking_actions(MarkingAction::INVALID), ZBufferHashToInject(0),
-	      SCISSOR_DISABLE(0),
+	      marking_mode(MarkingMode::INVALID), marking_actions(MarkingAction::INVALID), SCISSOR_DISABLE(0),
 
-	      load_library_redirect(2), enable_hooks(EnableHooks::INVALID), enable_check_interface(false),
-	      enable_create_device(0), enable_platform_update(true), gInitialized(false), bIntendedTargetExe(false),
-	      gReloadConfigPending(false), gConfigInitialized(false), gLogInput(false), gShowWarnings(true),
-	      gShowReloadMessage(true), gDllInitializationDelay(0), gConfigInitializationDelay(0),
+	      load_library_redirect(2), enable_hooks(EnableHooks::INVALID), enable_create_device(0),
+	      enable_platform_update(true), gInitialized(false), bIntendedTargetExe(false), gReloadConfigPending(false),
+	      gConfigInitialized(false), gShowWarnings(true), gShowReloadMessage(true), gDllInitializationDelay(0),
+	      gConfigInitializationDelay(0),
 	      // Classic 3Dmigoto / EDHM: load [Include] files on first parse.
 	      // XXMI defaulted this to true for launcher boot; that leaves EDHM's
 	      // EDHM-ini/* TextureOverrides and Constants unloaded until a delayed reload.
 	      gSkipEarlyIncludesLoad(false), fuzzy_match_alongside_hash(false), auto_refresh_have_last_write(false),
-	      auto_refresh_last_check_time(0.0f), gFallbackScreenWidth(0), gFallbackScreenHeight(0),
-	      dump_all_profiles(false), gSystemTickCount(0), gTime(0)
+	      auto_refresh_last_check_time(0.0f), gFallbackScreenWidth(0), gFallbackScreenHeight(0), gSystemTickCount(0),
+	      gTime(0)
 	{
-		int i;
-
 		SHADER_PATH[0] = 0;
 		SHADER_CACHE_PATH[0] = 0;
 		CHAIN_DLL_PATH[0] = 0;
@@ -718,12 +702,6 @@ struct Globals
 		memset(&auto_refresh_last_write, 0, sizeof(auto_refresh_last_write));
 
 		ANALYSIS_PATH[0] = 0;
-
-		for (i = 0; i < 4; i++)
-			gTuneValue[i] = 1.0f;
-
-		for (i = 0; i < 11; i++)
-			FILTER_REFRESH[i] = 0;
 
 		ticks_at_launch = GetTickCount64();
 	}

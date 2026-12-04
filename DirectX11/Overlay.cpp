@@ -165,24 +165,31 @@ Overlay::Overlay(HackerDevice *pDevice, HackerContext *pContext, IDXGISwapChain 
 
 	mSpriteBatch = std::make_unique<DirectX::SpriteBatch>(mOrigContext);
 
-	// For dark background behind notification text, following
-	// https://github.com/Microsoft/DirectXTK/wiki/Simple-rendering
-	mStates = std::make_unique<DirectX::CommonStates>(mOrigDevice);
-	mEffect = std::make_unique<DirectX::BasicEffect>(mOrigDevice);
+	// 1x1 white texture used to draw tinted overlay rectangles through SpriteBatch
+	// without linking DirectXTK BasicEffect / PrimitiveBatch shaders.
+	static constexpr uint32_t kWhitePixel = 0xFFFFFFFFu;
+	D3D11_TEXTURE2D_DESC whiteDesc{};
+	whiteDesc.Width = 1;
+	whiteDesc.Height = 1;
+	whiteDesc.MipLevels = 1;
+	whiteDesc.ArraySize = 1;
+	whiteDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	whiteDesc.SampleDesc.Count = 1;
+	whiteDesc.Usage = D3D11_USAGE_IMMUTABLE;
+	whiteDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 
-	void const *shaderByteCode;
-	size_t byteCodeLength;
+	D3D11_SUBRESOURCE_DATA whiteInit{};
+	whiteInit.pSysMem = &kWhitePixel;
+	whiteInit.SysMemPitch = sizeof(kWhitePixel);
 
-	mEffect->SetVertexColorEnabled(true);
-	mEffect->GetVertexShaderBytecode(&shaderByteCode, &byteCodeLength);
-
-	HRESULT hr = mOrigDevice->CreateInputLayout(DirectX::VertexPositionColor::InputElements,
-	                                            DirectX::VertexPositionColor::InputElementCount, shaderByteCode,
-	                                            byteCodeLength, mInputLayout.ReleaseAndGetAddressOf());
+	Microsoft::WRL::ComPtr<ID3D11Texture2D> whiteTexture;
+	HRESULT hr = mOrigDevice->CreateTexture2D(&whiteDesc, &whiteInit, whiteTexture.GetAddressOf());
 	if (FAILED(hr))
-		throw std::runtime_error("CreateInputLayout failed");
+		throw std::runtime_error("CreateTexture2D failed for overlay white texture");
 
-	mPrimitiveBatch = std::make_unique<DirectX::PrimitiveBatch<DirectX::VertexPositionColor>>(mOrigContext);
+	hr = mOrigDevice->CreateShaderResourceView(whiteTexture.Get(), nullptr, mWhiteTextureSRV.ReleaseAndGetAddressOf());
+	if (FAILED(hr))
+		throw std::runtime_error("CreateShaderResourceView failed for overlay white texture");
 
 	// Take references after setup so a failed resource allocation cannot leak them.
 	mHackerDevice->AddRef();
@@ -502,33 +509,11 @@ HRESULT Overlay::InitDrawState()
 
 void Overlay::DrawRectangle(float x, float y, float w, float h, float r, float g, float b, float opacity)
 {
-	DirectX::XMVECTORF32 colour = {r, g, b, opacity};
-
-	mOrigContext->OMSetBlendState(mStates->AlphaBlend(), nullptr, 0xFFFFFFFF);
-	mOrigContext->OMSetDepthStencilState(mStates->DepthNone(), 0);
-	mOrigContext->RSSetState(mStates->CullNone());
-
-	// Use pixel coordinates to match SpriteBatch:
-	Matrix proj =
-	    Matrix::CreateScale(2.0f / mResolution.x, -2.0f / mResolution.y, 1) * Matrix::CreateTranslation(-1, 1, 0);
-	mEffect->SetProjection(proj);
-
-	// This call will change VS + PS + constant buffer state:
-	mEffect->Apply(mOrigContext);
-
-	mOrigContext->IASetInputLayout(mInputLayout.Get());
-
-	mPrimitiveBatch->Begin();
-
-	// DirectXTK is using 0,1,2 0,2,3, so layout the vectors clockwise:
-	DirectX::VertexPositionColor v1(Vector3(x, y, 0), colour);
-	DirectX::VertexPositionColor v2(Vector3(x + w, y, 0), colour);
-	DirectX::VertexPositionColor v3(Vector3(x + w, y + h, 0), colour);
-	DirectX::VertexPositionColor v4(Vector3(x, y + h, 0), colour);
-
-	mPrimitiveBatch->DrawQuad(v1, v2, v3, v4);
-
-	mPrimitiveBatch->End();
+	if (!mWhiteTextureSRV || w <= 0.0f || h <= 0.0f)
+		return;
+	const DirectX::XMVECTORF32 colour = {r, g, b, opacity};
+	mSpriteBatch->Draw(mWhiteTextureSRV.Get(), DirectX::XMFLOAT2(x, y), nullptr, colour, 0.0f,
+	                   DirectX::XMFLOAT2(0.0f, 0.0f), DirectX::XMFLOAT2(w, h));
 }
 
 void Overlay::DrawOutlinedString(DirectX::SpriteFont *font, wchar_t const *text, DirectX::XMFLOAT2 const &position,
@@ -780,7 +765,7 @@ void Overlay::DrawAdvancedHuntingInfo(float *y)
 	if (info.verbose)
 	{
 		std::wstring resources;
-		auto draw_resources = [&]()
+		auto draw_resources = [&]
 		{
 			if (resources.empty())
 				return;
@@ -1023,12 +1008,6 @@ void Overlay::DrawOverlay(void)
 
 				DrawShaderInfoLines(&y);
 				DrawAdvancedHuntingInfo(&y);
-
-				// Bottom of screen
-				CreateInfoString(osdString);
-				strSize = mFont->MeasureString(osdString);
-				textPosition = Vector2((mResolution.x - strSize.x) / 2, (mResolution.y - strSize.y - 10));
-				DrawOutlinedString(mFont.get(), osdString, textPosition, DirectX::Colors::LimeGreen);
 			}
 
 			if (has_notice)
@@ -1036,6 +1015,16 @@ void Overlay::DrawOverlay(void)
 
 			if (Profiling::mode != Profiling::Mode::NONE)
 				DrawProfiling(&y);
+
+			if (G->hunting == HUNTING_MODE_ENABLED)
+			{
+				// Bottom of screen (queued after notices/profiling so their
+				// background rectangles never dim the hunting footer).
+				CreateInfoString(osdString);
+				strSize = mFont->MeasureString(osdString);
+				textPosition = Vector2((mResolution.x - strSize.x) / 2, (mResolution.y - strSize.y - 10));
+				DrawOutlinedString(mFont.get(), osdString, textPosition, DirectX::Colors::LimeGreen);
+			}
 		}
 		mSpriteBatch->End();
 	}

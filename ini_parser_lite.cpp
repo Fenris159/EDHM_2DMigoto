@@ -1,5 +1,4 @@
 #include "util_min.h"
-#include "numeric_parse.h"
 
 #include <ctype.h>
 #include <string.h>
@@ -94,30 +93,4 @@ bool find_ini_setting_lite(const char *buf, const char *setting, char *ret, size
 		return false;
 	}
 	return false;
-}
-
-bool find_ini_bool_lite(const char *buf, const char *setting, bool def)
-{
-	char val[8];
-
-	if (!find_ini_setting_lite(buf, setting, val, 8))
-		return def;
-
-	if (!_stricmp(val, "1") || !_stricmp(val, "true") || !_stricmp(val, "yes") || !_stricmp(val, "on"))
-		return true;
-
-	if (!_stricmp(val, "0") || !_stricmp(val, "false") || !_stricmp(val, "no") || !_stricmp(val, "off"))
-		return false;
-
-	return def;
-}
-
-int find_ini_int_lite(const char *buf, const char *setting, int def)
-{
-	char val[16];
-
-	if (!find_ini_setting_lite(buf, setting, val, 16))
-		return def;
-
-	return parse_int_or_zero(val);
 }
