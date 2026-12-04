@@ -10,6 +10,7 @@
 #include "../DirectX11/FeatureLevelPolicy.h"
 #include "../DirectX11/SwapChainFrameCoordinator.h"
 #include "../DirectX11/TypedUavLoadGuard.h"
+#include "../DirectX11/VtableHookHelper.h"
 
 #include <atomic>
 #include <chrono>
@@ -4434,6 +4435,260 @@ void verifies_swap_chain_frame_coordinator_invariants()
 	}
 }
 
+struct MockComIface;
+
+struct MockComBaseVtbl
+{
+	HRESULT(STDMETHODCALLTYPE *Add)(MockComIface *This, int a, int b, int *out);
+	void(STDMETHODCALLTYPE *Touch)(MockComIface *This, int delta);
+};
+
+struct MockComDerivedVtbl
+{
+	HRESULT(STDMETHODCALLTYPE *Add)(MockComIface *This, int a, int b, int *out);
+	void(STDMETHODCALLTYPE *Touch)(MockComIface *This, int delta);
+	HRESULT(STDMETHODCALLTYPE *Extra)(MockComIface *This, int value);
+};
+
+struct MockComIface
+{
+	const MockComDerivedVtbl *lpVtbl;
+	int tag;
+	int touched;
+};
+
+struct MockComTrampoline
+{
+	const MockComDerivedVtbl *lpVtbl;
+	MockComIface *orig_this;
+	MockComIface *hacker_this;
+};
+
+HookedInterfaceMap mock_hook_map;
+MockComDerivedVtbl mock_orig_vtable{};
+
+MockComIface *mock_lookup_iface(MockComIface *orig)
+{
+	return static_cast<MockComIface *>(mock_hook_map.Lookup(orig));
+}
+
+HRESULT STDMETHODCALLTYPE mock_orig_add(MockComIface *This, int a, int b, int *out)
+{
+	*out = This->tag + a + b;
+	return S_OK;
+}
+
+void STDMETHODCALLTYPE mock_orig_touch(MockComIface *This, int delta)
+{
+	This->touched += delta;
+}
+
+HRESULT STDMETHODCALLTYPE mock_orig_extra(MockComIface *This, int value)
+{
+	return This->tag == value ? S_OK : S_FALSE;
+}
+
+HRESULT STDMETHODCALLTYPE mock_wrapper_add(MockComIface *This, int a, int b, int *out)
+{
+	*out = This->tag + (a + b) * 10;
+	return S_OK;
+}
+
+void STDMETHODCALLTYPE mock_wrapper_touch(MockComIface *This, int delta)
+{
+	This->touched += delta * 100;
+}
+
+HRESULT STDMETHODCALLTYPE mock_wrapper_extra(MockComIface *This, int value)
+{
+	return This->tag + value == 100 ? S_OK : E_FAIL;
+}
+
+struct FakeHookMgr
+{
+	SIZE_T next_id = 1;
+	size_t fail_on_call = 0;
+	size_t hook_calls = 0;
+	size_t unhook_calls = 0;
+	std::vector<SIZE_T> active_ids;
+
+	DWORD Hook(SIZE_T *hook_id, LPVOID *orig_slot, LPVOID target, LPVOID)
+	{
+		++hook_calls;
+		if (fail_on_call != 0 && hook_calls == fail_on_call)
+			return ERROR_ACCESS_DENIED;
+		*hook_id = next_id++;
+		*orig_slot = target;
+		active_ids.push_back(*hook_id);
+		return ERROR_SUCCESS;
+	}
+
+	DWORD Unhook(SIZE_T hook_id)
+	{
+		++unhook_calls;
+		active_ids.erase(std::remove(active_ids.begin(), active_ids.end(), hook_id), active_ids.end());
+		return ERROR_SUCCESS;
+	}
+};
+
+void verifies_vtable_hook_helper_thunks_and_map()
+{
+	// Verify HookedInterfaceMap inline storage, overwrite, >16 overflow, and multi-alias erase.
+	{
+		HookedInterfaceMap map;
+		int keys[24]{};
+		int wrapper_a = 1;
+		int wrapper_b = 2;
+		for (int i = 0; i < 20; ++i)
+			map.Insert(&keys[i], i % 2 == 0 ? &wrapper_a : &wrapper_b);
+		map.Insert(&keys[0], &wrapper_b);
+		require(map.Lookup(&keys[0]) == &wrapper_b, "HookedInterfaceMap overwrite failed");
+		require(map.Lookup(&keys[19]) == &wrapper_b, "HookedInterfaceMap overflow lookup failed");
+		require(map.Lookup(&keys[21]) == nullptr, "HookedInterfaceMap returned non-null for absent key");
+
+		map.EraseByWrapper(&wrapper_a);
+		for (int i = 0; i < 20; ++i)
+		{
+			void *expected = (i == 0 || i % 2 == 1) ? &wrapper_b : nullptr;
+			require(map.Lookup(&keys[i]) == expected, "HookedInterfaceMap EraseByWrapper mismatched");
+		}
+		map.EraseByWrapper(&wrapper_b);
+		require(map.Lookup(&keys[0]) == nullptr && map.Lookup(&keys[19]) == nullptr,
+		        "HookedInterfaceMap did not erase remaining entries");
+	}
+
+	// Verify ComVtblMemberTraits STDMETHODCALLTYPE detour and trampoline dispatch.
+	const MockComDerivedVtbl live_orig_vtable{&mock_orig_add, &mock_orig_touch, &mock_orig_extra};
+	const MockComDerivedVtbl wrapper_vtable{&mock_wrapper_add, &mock_wrapper_touch, &mock_wrapper_extra};
+	const MockComDerivedVtbl detour_vtable{
+	    &ComVtblMemberTraits<decltype(&MockComDerivedVtbl::Add)>::Detour<&MockComDerivedVtbl::Add, &mock_lookup_iface,
+		                                                                 &mock_orig_vtable>,
+	    &ComVtblMemberTraits<decltype(&MockComDerivedVtbl::Touch)>::Detour<&MockComDerivedVtbl::Touch,
+		                                                                   &mock_lookup_iface, &mock_orig_vtable>,
+	    &ComVtblMemberTraits<decltype(&MockComDerivedVtbl::Extra)>::Detour<&MockComDerivedVtbl::Extra,
+		                                                                   &mock_lookup_iface, &mock_orig_vtable>,
+	};
+	const MockComDerivedVtbl trampoline_vtable{
+	    &ComVtblMemberTraits<decltype(&MockComDerivedVtbl::Add)>::TrampolineCall<
+	        MockComTrampoline, &MockComDerivedVtbl::Add, &mock_orig_vtable>,
+	    &ComVtblMemberTraits<decltype(&MockComDerivedVtbl::Touch)>::TrampolineCall<
+	        MockComTrampoline, &MockComDerivedVtbl::Touch, &mock_orig_vtable>,
+	    &ComVtblMemberTraits<decltype(&MockComDerivedVtbl::Extra)>::TrampolineCall<
+	        MockComTrampoline, &MockComDerivedVtbl::Extra, &mock_orig_vtable>,
+	};
+
+	SnapshotVtable<MockComBaseVtbl>(mock_orig_vtable, &live_orig_vtable, true);
+	MockComIface orig_obj{&live_orig_vtable, 7, 0};
+	MockComIface wrapper_obj{&wrapper_vtable, 40, 0};
+	MockComTrampoline tramp_obj{&trampoline_vtable, &orig_obj, &wrapper_obj};
+
+	// Unmapped object falls through to orig_vtable.
+	int sum = 0;
+	require(detour_vtable.Add(&orig_obj, 2, 3, &sum) == S_OK && sum == 12,
+	        "ComVtblMemberTraits detour miss did not forward to orig_vtable");
+	detour_vtable.Touch(&orig_obj, 5);
+	require(orig_obj.touched == 5 && wrapper_obj.touched == 0,
+	        "ComVtblMemberTraits void detour miss did not forward to orig_vtable");
+
+	// Mapped object dispatches through wrapper->lpVtbl.
+	mock_hook_map.Insert(&orig_obj, &wrapper_obj);
+	require(detour_vtable.Add(&orig_obj, 2, 3, &sum) == S_OK && sum == 90,
+	        "ComVtblMemberTraits detour hit did not dispatch to wrapper");
+	detour_vtable.Touch(&orig_obj, 4);
+	require(wrapper_obj.touched == 400 && orig_obj.touched == 5,
+	        "ComVtblMemberTraits void detour hit did not dispatch to wrapper");
+	require(detour_vtable.Extra(&orig_obj, 60) == S_OK,
+	        "ComVtblMemberTraits derived detour hit did not dispatch to wrapper");
+
+	// Trampoline always invokes orig_vtable with orig_this, bypassing wrapper.
+	auto *tramp_as_iface = reinterpret_cast<MockComIface *>(&tramp_obj);
+	require(tramp_as_iface->lpVtbl->Add(tramp_as_iface, 2, 3, &sum) == S_OK && sum == 12,
+	        "ComVtblMemberTraits trampoline did not invoke orig_vtable with orig_this");
+	tramp_as_iface->lpVtbl->Touch(tramp_as_iface, 3);
+	require(orig_obj.touched == 8 && wrapper_obj.touched == 400,
+	        "ComVtblMemberTraits void trampoline did not invoke orig_vtable with orig_this");
+	mock_hook_map.EraseByWrapper(&wrapper_obj);
+
+	// Verify VtableHookInstaller::HookVtable base boundary, ICF deduplication, and rollback.
+	{
+		FakeHookMgr mgr;
+		MockComDerivedVtbl snapped{};
+		const MockComDerivedVtbl icf_live{&mock_orig_add, &mock_orig_touch,
+		                                  reinterpret_cast<decltype(MockComDerivedVtbl::Extra)>(&mock_orig_add)};
+		SnapshotVtable<MockComBaseVtbl>(snapped, &icf_live, false);
+		require(snapped.Extra == nullptr, "SnapshotVtable read past base vtable boundary");
+
+		VtableHookInstaller<FakeHookMgr> base_installer(mgr, 4);
+		require(base_installer.HookVtable<MockComBaseVtbl>(snapped, &icf_live, detour_vtable, false),
+		        "HookVtable failed for base interface");
+		require(base_installer.HookedTargetCount() == 2 && mgr.hook_calls == 2,
+		        "HookVtable hooked past base slot count");
+
+		// Derived interface with ICF-folded 3rd slot deduplicates target address.
+		FakeHookMgr icf_mgr;
+		SnapshotVtable<MockComBaseVtbl>(snapped, &icf_live, true);
+		VtableHookInstaller<FakeHookMgr> icf_installer(icf_mgr, 4);
+		require(icf_installer.HookVtable<MockComBaseVtbl>(snapped, &icf_live, detour_vtable, true),
+		        "HookVtable failed with ICF-folded slot");
+		require(icf_installer.HookedTargetCount() == 2 && icf_mgr.hook_calls == 2,
+		        "HookVtable double-hooked an ICF-folded target");
+
+		// Hook failure triggers clean rollback of previously hooked slots.
+		FakeHookMgr fail_mgr;
+		fail_mgr.fail_on_call = 2;
+		SnapshotVtable<MockComBaseVtbl>(snapped, &live_orig_vtable, true);
+		VtableHookInstaller<FakeHookMgr> fail_installer(fail_mgr, 4);
+		require(!fail_installer.HookVtable<MockComBaseVtbl>(snapped, &live_orig_vtable, detour_vtable, true),
+		        "HookVtable did not report failure");
+		require(fail_installer.Failed(), "VtableHookInstaller did not mark failed_");
+		require(fail_installer.Rollback() && fail_mgr.active_ids.empty() && fail_installer.HookedTargetCount() == 0,
+		        "VtableHookInstaller rollback left active hooks");
+	}
+}
+
+void clears_compute_shader_hash_on_clear_state()
+{
+	struct InspectContext : HackerContext
+	{
+		InspectContext(ID3D11Device1 *dev, ID3D11DeviceContext1 *ctx) : HackerContext(dev, ctx) {}
+		UINT64 CurrentComputeShaderHash() const noexcept
+		{
+			return mCurrentComputeShader;
+		}
+	};
+
+	D3DFixture fixture;
+	const char program[] = "[numthreads(1,1,1)] void main(uint3 id:SV_DispatchThreadID) {}";
+	Microsoft::WRL::ComPtr<ID3DBlob> code;
+	Microsoft::WRL::ComPtr<ID3DBlob> errors;
+	require(SUCCEEDED(D3DCompile(program, sizeof(program) - 1, "clear-state-cs", nullptr, nullptr, "main", "cs_5_0", 0,
+	                             0, &code, &errors)),
+	        "compute shader compilation failed");
+	Microsoft::WRL::ComPtr<ID3D11ComputeShader> shader;
+	require(SUCCEEDED(
+	            fixture.device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &shader)),
+	        "compute shader creation failed");
+
+	const UINT hunting_backup = G->hunting;
+	G->hunting = HUNTING_MODE_ENABLED;
+	G->mShaders[shader.Get()] = 0xfeedfaceULL;
+
+	InspectContext ctx(fixture.device.Get(), fixture.context.Get());
+	ctx.CSSetShader(shader.Get(), nullptr, 0);
+	require(ctx.CurrentComputeShaderHash() == 0xfeedfaceULL && ctx.mCurrentComputeShaderHandle == shader.Get(),
+	        "CSSetShader did not track compute shader hash and handle");
+
+	ctx.ClearState();
+	const UINT64 cleared_hash = ctx.CurrentComputeShaderHash();
+	ID3D11ComputeShader *cleared_handle = ctx.mCurrentComputeShaderHandle;
+
+	G->mShaders.erase(shader.Get());
+	G->hunting = hunting_backup;
+
+	require(cleared_hash == 0 && cleared_handle == nullptr,
+	        "ClearState did not reset mCurrentComputeShader and mCurrentComputeShaderHandle");
+}
+
 }
 
 int main(int argc, char **argv)
@@ -4565,6 +4820,8 @@ int main(int argc, char **argv)
 	             {"save-om-state-uavs", save_om_state_preserves_fl11_1_uavs},
 	             {"feature-level-policy", verifies_feature_level_policy_modes_and_step_down},
 	             {"proxy-frame-coordinator", verifies_swap_chain_frame_coordinator_invariants},
+	             {"vtable-hook-helper", verifies_vtable_hook_helper_thunks_and_map},
+	             {"clear-state-compute-hash", clears_compute_shader_hash_on_clear_state},
 	             // Keep resource-retirement last: retiring the global registry is irreversible in-process.
 	             {"resource-retirement", resource_release_survives_registry_destruction}};
 	if (argc == 2 && std::string(argv[1]) == "--list")

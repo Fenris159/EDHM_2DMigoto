@@ -476,7 +476,9 @@ void HackerDevice::HookDevice()
 	if (device1_probe)
 		device1_probe->Release();
 
-	mOrigDevice1 = hook_device(mOrigDevice1, this, has_device1);
+	ID3D11Device1 *trampoline = hook_device(mOrigDevice1, this, has_device1);
+	if (trampoline)
+		mOrigDevice1 = trampoline;
 	mTypedUavGuard.SetPassThroughDevice(mOrigDevice1);
 }
 
@@ -1316,12 +1318,9 @@ char *HackerDevice::_ReplaceShaderFromShaderFixes(UINT64 hash, const wchar_t *sh
 //
 // When hunting is enabled we always save off the original shader because the
 // answer to "do we need the original?" is "...maybe?"
-template <class ID3D11Shader, HRESULT (__stdcall ID3D11Device::*OrigCreateShader)(
-                                  THIS_ __in const void *pShaderBytecode, __in SIZE_T BytecodeLength,
-                                  __in_opt ID3D11ClassLinkage *pClassLinkage, __out_opt ID3D11Shader **ppShader)>
 HRESULT HackerDevice::ReplaceShaderFromShaderFixes(UINT64 hash, const void *pShaderBytecode, SIZE_T BytecodeLength,
-                                                   ID3D11ClassLinkage *pClassLinkage, ID3D11Shader **ppShader,
-                                                   const wchar_t *shaderType)
+                                                   ID3D11ClassLinkage *pClassLinkage, ID3D11DeviceChild **ppShader,
+                                                   const wchar_t *shaderType, CreateOrigShaderFn origCreate)
 {
 	ShaderOverrideMap::iterator shader_override;
 	const char *overrideShaderModel = nullptr;
@@ -1346,7 +1345,7 @@ HRESULT HackerDevice::ReplaceShaderFromShaderFixes(UINT64 hash, const void *pSha
 	LogDebug("    HackerDevice::Create%lsShader.  Device: %p\n", shaderType, this);
 
 	*ppShader = nullptr; // Appease the static analysis gods
-	hr = (mOrigDevice1->*OrigCreateShader)(replaceShader, replaceShaderSize, pClassLinkage, ppShader);
+	hr = origCreate(mOrigDevice1, replaceShader, replaceShaderSize, pClassLinkage, ppShader);
 	mTypedUavGuard.RecordShaderOutcome(hr, *ppShader, replaceShader, replaceShaderSize, shaderType, hash);
 	if (FAILED(hr))
 	{
@@ -1376,8 +1375,7 @@ HRESULT HackerDevice::ReplaceShaderFromShaderFixes(UINT64 hash, const void *pSha
 
 	// Known limitation: We have some very similar data structures that we should merge together:
 	// mReloadedShaders and mOriginalShader.
-	KeepOriginalShader<ID3D11Shader, OrigCreateShader>(hash, shaderType, *ppShader, pShaderBytecode, BytecodeLength,
-	                                                   pClassLinkage);
+	KeepOriginalShader(hash, shaderType, *ppShader, pShaderBytecode, BytecodeLength, pClassLinkage, origCreate);
 
 out_delete:
 	delete[] replaceShader;
@@ -1395,17 +1393,15 @@ out_delete:
 //
 // When hunting is enabled we always save off the original shader because the
 // answer to "do we need the original?" is "...maybe?"
-template <class ID3D11Shader, HRESULT (__stdcall ID3D11Device::*OrigCreateShader)(
-                                  THIS_ __in const void *pShaderBytecode, __in SIZE_T BytecodeLength,
-                                  __in_opt ID3D11ClassLinkage *pClassLinkage, __out_opt ID3D11Shader **ppShader)>
 HRESULT HackerDevice::ProcessShaderNotFoundInShaderFixes(UINT64 hash, const void *pShaderBytecode,
                                                          SIZE_T BytecodeLength, ID3D11ClassLinkage *pClassLinkage,
-                                                         ID3D11Shader **ppShader, const wchar_t *shaderType)
+                                                         ID3D11DeviceChild **ppShader, const wchar_t *shaderType,
+                                                         CreateOrigShaderFn origCreate)
 {
 	HRESULT hr;
 
 	*ppShader = nullptr; // Appease the static analysis gods
-	hr = (mOrigDevice1->*OrigCreateShader)(pShaderBytecode, BytecodeLength, pClassLinkage, ppShader);
+	hr = origCreate(mOrigDevice1, pShaderBytecode, BytecodeLength, pClassLinkage, ppShader);
 	mTypedUavGuard.RecordShaderOutcome(hr, *ppShader, pShaderBytecode, BytecodeLength, shaderType, hash);
 	if (FAILED(hr) || !ppShader || !*ppShader)
 		return FAILED(hr) ? hr : E_POINTER;
@@ -1531,14 +1527,11 @@ void CleanupShaderMaps(ID3D11DeviceChild *handle)
 // Keep the original shader around if it may be needed by a filter in a
 // [ShaderOverride] section, or if hunting is enabled and either the
 // marking_mode=original, or reload_config support is enabled
-template <class ID3D11Shader, HRESULT (__stdcall ID3D11Device::*OrigCreateShader)(
-                                  THIS_ __in const void *pShaderBytecode, __in SIZE_T BytecodeLength,
-                                  __in_opt ID3D11ClassLinkage *pClassLinkage, __out_opt ID3D11Shader **ppShader)>
-void HackerDevice::KeepOriginalShader(UINT64 hash, const wchar_t *shaderType, ID3D11Shader *pShader,
+void HackerDevice::KeepOriginalShader(UINT64 hash, const wchar_t *shaderType, ID3D11DeviceChild *pShader,
                                       const void *pShaderBytecode, SIZE_T BytecodeLength,
-                                      ID3D11ClassLinkage *pClassLinkage)
+                                      ID3D11ClassLinkage *pClassLinkage, CreateOrigShaderFn origCreate)
 {
-	ID3D11Shader *originalShader = nullptr;
+	ID3D11DeviceChild *originalShader = nullptr;
 	HRESULT hr;
 
 	if (!NeedOriginalShader(hash))
@@ -1548,7 +1541,7 @@ void HackerDevice::KeepOriginalShader(UINT64 hash, const wchar_t *shaderType, ID
 
 	EnterCriticalSectionPretty(&G->mCriticalSection);
 
-	hr = (mOrigDevice1->*OrigCreateShader)(pShaderBytecode, BytecodeLength, pClassLinkage, &originalShader);
+	hr = origCreate(mOrigDevice1, pShaderBytecode, BytecodeLength, pClassLinkage, &originalShader);
 	mTypedUavGuard.RecordShaderOutcome(hr, originalShader, pShaderBytecode, BytecodeLength, shaderType, hash);
 	if (SUCCEEDED(hr))
 		G->mOriginalShaders[pShader] = originalShader;
@@ -1873,6 +1866,16 @@ STDMETHODIMP HackerDevice::CreateSamplerState(THIS_
 	return mOrigDevice1->CreateSamplerState(pSamplerDesc, ppSamplerState);
 }
 
+static void RegisterAsyncQuery(HRESULT hr, ID3D11Asynchronous *async, AsyncQueryType type)
+{
+	if (G->hunting && SUCCEEDED(hr) && async)
+	{
+		EnterCriticalSectionPretty(&G->mCriticalSection);
+		G->mQueryTypes[async] = type;
+		LeaveCriticalSection(&G->mCriticalSection);
+	}
+}
+
 STDMETHODIMP HackerDevice::CreateQuery(THIS_
                                            /* [annotation] */
                                            __in const D3D11_QUERY_DESC *pQueryDesc,
@@ -1880,12 +1883,7 @@ STDMETHODIMP HackerDevice::CreateQuery(THIS_
                                        __out_opt ID3D11Query **ppQuery)
 {
 	HRESULT hr = mOrigDevice1->CreateQuery(pQueryDesc, ppQuery);
-	if (G->hunting && SUCCEEDED(hr) && ppQuery && *ppQuery)
-	{
-		EnterCriticalSectionPretty(&G->mCriticalSection);
-		G->mQueryTypes[*ppQuery] = AsyncQueryType::QUERY;
-		LeaveCriticalSection(&G->mCriticalSection);
-	}
+	RegisterAsyncQuery(hr, ppQuery ? *ppQuery : nullptr, AsyncQueryType::QUERY);
 	return hr;
 }
 
@@ -1896,12 +1894,7 @@ STDMETHODIMP HackerDevice::CreatePredicate(THIS_
                                            __out_opt ID3D11Predicate **ppPredicate)
 {
 	HRESULT hr = mOrigDevice1->CreatePredicate(pPredicateDesc, ppPredicate);
-	if (G->hunting && SUCCEEDED(hr) && ppPredicate && *ppPredicate)
-	{
-		EnterCriticalSectionPretty(&G->mCriticalSection);
-		G->mQueryTypes[*ppPredicate] = AsyncQueryType::PREDICATE;
-		LeaveCriticalSection(&G->mCriticalSection);
-	}
+	RegisterAsyncQuery(hr, ppPredicate ? *ppPredicate : nullptr, AsyncQueryType::PREDICATE);
 	return hr;
 }
 
@@ -1912,12 +1905,7 @@ STDMETHODIMP HackerDevice::CreateCounter(THIS_
                                          __out_opt ID3D11Counter **ppCounter)
 {
 	HRESULT hr = mOrigDevice1->CreateCounter(pCounterDesc, ppCounter);
-	if (G->hunting && SUCCEEDED(hr) && ppCounter && *ppCounter)
-	{
-		EnterCriticalSectionPretty(&G->mCriticalSection);
-		G->mQueryTypes[*ppCounter] = AsyncQueryType::COUNTER;
-		LeaveCriticalSection(&G->mCriticalSection);
-	}
+	RegisterAsyncQuery(hr, ppCounter ? *ppCounter : nullptr, AsyncQueryType::COUNTER);
 	return hr;
 }
 
@@ -2223,6 +2211,71 @@ static const DescType *process_texture_override(uint32_t hash, const DescType *o
 	return ret;
 }
 
+static bool heuristic_could_be_possible_resolution(unsigned width, unsigned height)
+{
+	// Exclude very small resolutions:
+	if (width < 640 || height < 480)
+		return false;
+
+	// Assume square textures are not a resolution, like 3D Vision:
+	if (width == height)
+		return false;
+
+	// Special case for WATCH_DOGS2 1.09.154 update, which creates 16384 x 4096
+	// shadow maps on ultra that are mistaken for the resolution.
+	if (width == height * 4)
+		return false;
+
+	return true;
+}
+
+template <typename DescT> static void MaybeRecordDepthStencilResolution(const DescT *pDesc)
+{
+	// Rectangular depth stencil textures of at least 640x480 may indicate
+	// the game's resolution, for games that upscale to their swap chains:
+	if (pDesc && (pDesc->BindFlags & D3D11_BIND_DEPTH_STENCIL) &&
+	    G->mResolutionInfo.from == GetResolutionFrom::DEPTH_STENCIL &&
+	    heuristic_could_be_possible_resolution(pDesc->Width, pDesc->Height))
+	{
+		G->mResolutionInfo.width = static_cast<int>(pDesc->Width);
+		G->mResolutionInfo.height = static_cast<int>(pDesc->Height);
+		LogInfo("Got resolution from depth/stencil buffer: %ix%i\n", G->mResolutionInfo.width,
+		        G->mResolutionInfo.height);
+	}
+}
+
+template <typename DescT>
+static void RegisterCreatedResource(ID3D11Resource *resource, D3D11_RESOURCE_DIMENSION dim, uint32_t hash,
+                                    uint32_t data_hash, const DescT *pDesc)
+{
+	ResourceReleaseTracker::Attach(resource);
+	EnterCriticalSectionPretty(&G->mResourcesLock);
+	ResourceHandleInfo *handle_info = &G->mResources[resource];
+	handle_info->type = dim;
+	handle_info->hash = hash;
+	handle_info->orig_hash = hash;
+	handle_info->data_hash = data_hash;
+	if constexpr (std::is_same_v<DescT, D3D11_TEXTURE2D_DESC>)
+	{
+		if (pDesc)
+			memcpy(&handle_info->desc2D, pDesc, sizeof(D3D11_TEXTURE2D_DESC));
+	}
+	else if constexpr (std::is_same_v<DescT, D3D11_TEXTURE3D_DESC>)
+	{
+		if (pDesc)
+			memcpy(&handle_info->desc3D, pDesc, sizeof(D3D11_TEXTURE3D_DESC));
+	}
+	LeaveCriticalSection(&G->mResourcesLock);
+
+	EnterCriticalSectionPretty(&G->mCriticalSection);
+	if (G->hunting && pDesc)
+	{
+		G->mResourceInfo[hash] = *pDesc;
+		G->mResourceInfo[hash].initial_data_used_in_hash = !!data_hash;
+	}
+	LeaveCriticalSection(&G->mCriticalSection);
+}
+
 STDMETHODIMP HackerDevice::CreateBuffer(THIS_
                                             /* [annotation] */
                                             __in const D3D11_BUFFER_DESC *pDesc,
@@ -2232,14 +2285,12 @@ STDMETHODIMP HackerDevice::CreateBuffer(THIS_
                                         __out_opt ID3D11Buffer **ppBuffer)
 {
 	D3D11_BUFFER_DESC newDesc;
-	const D3D11_BUFFER_DESC *pNewDesc = nullptr;
 
 	LogDebug("HackerDevice::CreateBuffer called\n");
 	if (pDesc)
 		LogDebugResourceDesc(pDesc);
 
-	// Create hash from the raw buffer data if available, but also include
-	// the pDesc data as a unique fingerprint for a buffer.
+	// Create hash from the raw buffer data if available, plus pDesc fingerprint.
 	uint32_t data_hash = 0;
 	uint32_t hash = 0;
 	if (pInitialData && pInitialData->pSysMem && pDesc)
@@ -2247,38 +2298,14 @@ STDMETHODIMP HackerDevice::CreateBuffer(THIS_
 	if (pDesc)
 		hash = crc32c_hw(hash, pDesc, sizeof(D3D11_BUFFER_DESC));
 
-	// Override custom settings?
-	pNewDesc = process_texture_override(hash, pDesc, &newDesc);
+	const D3D11_BUFFER_DESC *pNewDesc = process_texture_override(hash, pDesc, &newDesc);
 
 	LockResourceCreationMode();
 	HRESULT hr = mOrigDevice1->CreateBuffer(pNewDesc, pInitialData, ppBuffer);
 	UnlockResourceCreationMode();
 
 	if (hr == S_OK && ppBuffer && *ppBuffer)
-	{
-		ResourceReleaseTracker::Attach(*ppBuffer);
-		EnterCriticalSectionPretty(&G->mResourcesLock);
-		ResourceHandleInfo *handle_info = &G->mResources[*ppBuffer];
-		handle_info->type = D3D11_RESOURCE_DIMENSION_BUFFER;
-		handle_info->hash = hash;
-		handle_info->orig_hash = hash;
-		handle_info->data_hash = data_hash;
-
-		// XXX: This is only used for hash tracking, which we
-		// don't enable for buffers for performance reasons:
-		// if (pDesc)
-		//	memcpy(&handle_info->descBuf, pDesc, sizeof(D3D11_BUFFER_DESC));
-
-		LeaveCriticalSection(&G->mResourcesLock);
-		EnterCriticalSectionPretty(&G->mCriticalSection);
-		// For stat collection and hash contamination tracking:
-		if (G->hunting && pDesc)
-		{
-			G->mResourceInfo[hash] = *pDesc;
-			G->mResourceInfo[hash].initial_data_used_in_hash = !!data_hash;
-		}
-		LeaveCriticalSection(&G->mCriticalSection);
-	}
+		RegisterCreatedResource(*ppBuffer, D3D11_RESOURCE_DIMENSION_BUFFER, hash, data_hash, pDesc);
 	return hr;
 }
 
@@ -2292,70 +2319,26 @@ STDMETHODIMP HackerDevice::CreateTexture1D(THIS_
                                            __out_opt ID3D11Texture1D **ppTexture1D)
 {
 	D3D11_TEXTURE1D_DESC newDesc;
-	const D3D11_TEXTURE1D_DESC *pNewDesc = nullptr;
-	uint32_t data_hash;
-	uint32_t hash;
 
 	LogDebug("HackerDevice::CreateTexture1D called\n");
 	if (pDesc)
 		LogDebugResourceDesc(pDesc);
 
-	hash = data_hash = CalcTexture1DDataHash(pDesc, pInitialData);
+	uint32_t data_hash = CalcTexture1DDataHash(pDesc, pInitialData);
+	uint32_t hash = data_hash;
 	if (pDesc)
 		hash = crc32c_hw(hash, pDesc, sizeof(D3D11_TEXTURE1D_DESC));
 	LogDebug("  InitialData = %p, hash = %08lx\n", pInitialData, hash);
 
-	// Override custom settings?
-	pNewDesc = process_texture_override(hash, pDesc, &newDesc);
+	const D3D11_TEXTURE1D_DESC *pNewDesc = process_texture_override(hash, pDesc, &newDesc);
 
 	LockResourceCreationMode();
 	HRESULT hr = mOrigDevice1->CreateTexture1D(pNewDesc, pInitialData, ppTexture1D);
 	UnlockResourceCreationMode();
 
 	if (hr == S_OK && ppTexture1D && *ppTexture1D)
-	{
-		ResourceReleaseTracker::Attach(*ppTexture1D);
-		EnterCriticalSectionPretty(&G->mResourcesLock);
-		ResourceHandleInfo *handle_info = &G->mResources[*ppTexture1D];
-		handle_info->type = D3D11_RESOURCE_DIMENSION_TEXTURE1D;
-		handle_info->hash = hash;
-		handle_info->orig_hash = hash;
-		handle_info->data_hash = data_hash;
-
-		// Future work: For hash tracking if we ever need it for Texture1Ds:
-		// if (pDesc)
-		// 	memcpy(&handle_info->desc1D, pDesc, sizeof(D3D11_TEXTURE1D_DESC));
-		LeaveCriticalSection(&G->mResourcesLock);
-		EnterCriticalSectionPretty(&G->mCriticalSection);
-
-		// For stat collection and hash contamination tracking:
-		if (G->hunting && pDesc)
-		{
-			G->mResourceInfo[hash] = *pDesc;
-			G->mResourceInfo[hash].initial_data_used_in_hash = !!data_hash;
-		}
-		LeaveCriticalSection(&G->mCriticalSection);
-	}
+		RegisterCreatedResource(*ppTexture1D, D3D11_RESOURCE_DIMENSION_TEXTURE1D, hash, data_hash, pDesc);
 	return hr;
-}
-
-static bool heuristic_could_be_possible_resolution(unsigned width, unsigned height)
-{
-	// Exclude very small resolutions:
-	if (width < 640 || height < 480)
-		return false;
-
-	// Assume square textures are not a resolution, like 3D Vision:
-	if (width == height)
-		return false;
-
-	// Special case for WATCH_DOGS2 1.09.154 update, which creates 16384 x 4096
-	// shadow maps on ultra that are mistaken for the resolution. I don't
-	// think that 4 is ever a valid aspect radio, so exclude it:
-	if (width == height * 4)
-		return false;
-
-	return true;
 }
 
 STDMETHODIMP HackerDevice::CreateTexture2D(THIS_
@@ -2368,61 +2351,38 @@ STDMETHODIMP HackerDevice::CreateTexture2D(THIS_
                                            __out_opt ID3D11Texture2D **ppTexture2D)
 {
 	D3D11_TEXTURE2D_DESC newDesc;
-	const D3D11_TEXTURE2D_DESC *pNewDesc = nullptr;
 
 	LogDebug("HackerDevice::CreateTexture2D called with parameters\n");
 	if (pDesc)
 		LogDebugResourceDesc(pDesc);
-	if (pInitialData && pInitialData->pSysMem)
+	if (gLogDebug && pInitialData && pInitialData->pSysMem)
 	{
 		LogDebugNoNL("  pInitialData = %p->%p, SysMemPitch: %u, SysMemSlicePitch: %u ", pInitialData,
 		             pInitialData->pSysMem, pInitialData->SysMemPitch, pInitialData->SysMemSlicePitch);
+		size_t dump_bytes = pInitialData->SysMemPitch > 0 ? min<size_t>(16, pInitialData->SysMemPitch) : 0;
+		if (pDesc)
+		{
+			const size_t pixel_bytes = dxgi_format_size(pDesc->Format);
+			if (pixel_bytes > 0)
+			{
+				const size_t row_bytes = static_cast<size_t>(pDesc->Width) * pixel_bytes;
+				dump_bytes = dump_bytes > 0 ? min(dump_bytes, row_bytes) : min<size_t>(16, row_bytes);
+			}
+		}
 		const auto *hex = static_cast<const uint8_t *>(pInitialData->pSysMem);
-		for (size_t i = 0; i < 16; i++)
+		for (size_t i = 0; i < dump_bytes; i++)
 			LogDebugNoNL(" %02hX", hex[i]);
 		LogDebug("\n");
 	}
 
-	// Rectangular depth stencil textures of at least 640x480 may indicate
-	// the game's resolution, for games that upscale to their swap chains:
-	if (pDesc && (pDesc->BindFlags & D3D11_BIND_DEPTH_STENCIL) &&
-	    G->mResolutionInfo.from == GetResolutionFrom::DEPTH_STENCIL &&
-	    heuristic_could_be_possible_resolution(pDesc->Width, pDesc->Height))
-	{
-		G->mResolutionInfo.width = static_cast<int>(pDesc->Width);
-		G->mResolutionInfo.height = static_cast<int>(pDesc->Height);
-		LogInfo("Got resolution from depth/stencil buffer: %ix%i\n", G->mResolutionInfo.width,
-		        G->mResolutionInfo.height);
-	}
+	MaybeRecordDepthStencilResolution(pDesc);
 
-	// Hash based on raw texture data
-	// Future work: Wrap these texture objects and return them to the game.
-	//  That would avoid the hash lookup later.
-
-	// We are using both pDesc and pInitialData if it exists.  Even in the
-	// pInitialData=0 case, we still need to make a hash, as these are often
-	// hashes that are created on the fly, filled in later. So, even though all
-	// we have to go on is the easily duplicated pDesc, we'll still use it and
-	// accept that we might get collisions.
-
-	// Also, we see duplicate hashes happen, sort-of collisions.  These don't
-	// happen because of hash miscalculation, they are literally exactly the
-	// same data. Like a fully black texture screen size, shows up multiple times
-	// and calculates to same hash.
-	// We also see the handle itself get reused. That suggests that maybe we ought
-	// to be tracking Release operations as well, and removing them from the map.
-
-	uint32_t data_hash;
-	uint32_t hash;
-	hash = data_hash = CalcTexture2DDataHash(pDesc, pInitialData);
-	if (pDesc)
-		hash = CalcTexture2DDescHash(hash, pDesc);
+	uint32_t data_hash = CalcTexture2DDataHash(pDesc, pInitialData);
+	uint32_t hash = pDesc ? CalcTexture2DDescHash(data_hash, pDesc) : data_hash;
 	LogDebug("  InitialData = %p, hash = %08lx\n", pInitialData, hash);
 
-	// Override custom settings?
-	pNewDesc = process_texture_override(hash, pDesc, &newDesc);
+	const D3D11_TEXTURE2D_DESC *pNewDesc = process_texture_override(hash, pDesc, &newDesc);
 
-	// Actual creation:
 	LockResourceCreationMode();
 	HRESULT hr = mOrigDevice1->CreateTexture2D(pNewDesc, pInitialData, ppTexture2D);
 	UnlockResourceCreationMode();
@@ -2430,27 +2390,8 @@ STDMETHODIMP HackerDevice::CreateTexture2D(THIS_
 	if (ppTexture2D)
 		LogDebug("  returns result = %x, handle = %p\n", hr, *ppTexture2D);
 
-	// Register texture. Every one seen.
 	if (hr == S_OK && ppTexture2D && *ppTexture2D)
-	{
-		ResourceReleaseTracker::Attach(*ppTexture2D);
-		EnterCriticalSectionPretty(&G->mResourcesLock);
-		ResourceHandleInfo *handle_info = &G->mResources[*ppTexture2D];
-		handle_info->type = D3D11_RESOURCE_DIMENSION_TEXTURE2D;
-		handle_info->hash = hash;
-		handle_info->orig_hash = hash;
-		handle_info->data_hash = data_hash;
-		if (pDesc)
-			memcpy(&handle_info->desc2D, pDesc, sizeof(D3D11_TEXTURE2D_DESC));
-		LeaveCriticalSection(&G->mResourcesLock);
-		EnterCriticalSectionPretty(&G->mCriticalSection);
-		if (G->hunting && pDesc)
-		{
-			G->mResourceInfo[hash] = *pDesc;
-			G->mResourceInfo[hash].initial_data_used_in_hash = !!data_hash;
-		}
-		LeaveCriticalSection(&G->mCriticalSection);
-	}
+		RegisterCreatedResource(*ppTexture2D, D3D11_RESOURCE_DIMENSION_TEXTURE2D, hash, data_hash, pDesc);
 
 	return hr;
 }
@@ -2464,7 +2405,6 @@ STDMETHODIMP HackerDevice::CreateTexture3D(THIS_
                                            __out_opt ID3D11Texture3D **ppTexture3D)
 {
 	D3D11_TEXTURE3D_DESC newDesc;
-	const D3D11_TEXTURE3D_DESC *pNewDesc = nullptr;
 
 	LogDebug("HackerDevice::CreateTexture3D called with parameters\n");
 	if (pDesc)
@@ -2475,55 +2415,20 @@ STDMETHODIMP HackerDevice::CreateTexture3D(THIS_
 		         pInitialData->pSysMem, pInitialData->SysMemPitch, pInitialData->SysMemSlicePitch);
 	}
 
-	// Rectangular depth stencil textures of at least 640x480 may indicate
-	// the game's resolution, for games that upscale to their swap chains:
-	if (pDesc && (pDesc->BindFlags & D3D11_BIND_DEPTH_STENCIL) &&
-	    G->mResolutionInfo.from == GetResolutionFrom::DEPTH_STENCIL &&
-	    heuristic_could_be_possible_resolution(pDesc->Width, pDesc->Height))
-	{
-		G->mResolutionInfo.width = static_cast<int>(pDesc->Width);
-		G->mResolutionInfo.height = static_cast<int>(pDesc->Height);
-		LogInfo("Got resolution from depth/stencil buffer: %ix%i\n", G->mResolutionInfo.width,
-		        G->mResolutionInfo.height);
-	}
+	MaybeRecordDepthStencilResolution(pDesc);
 
-	// Create hash code from raw texture data and description.
-	// Initial data is optional, so we might have zero data to add to the hash there.
-	uint32_t data_hash;
-	uint32_t hash;
-	hash = data_hash = CalcTexture3DDataHash(pDesc, pInitialData);
-	if (pDesc)
-		hash = CalcTexture3DDescHash(hash, pDesc);
+	uint32_t data_hash = CalcTexture3DDataHash(pDesc, pInitialData);
+	uint32_t hash = pDesc ? CalcTexture3DDescHash(data_hash, pDesc) : data_hash;
 	LogDebug("  InitialData = %p, hash = %08lx\n", pInitialData, hash);
 
-	// Override custom settings?
-	pNewDesc = process_texture_override(hash, pDesc, &newDesc);
+	const D3D11_TEXTURE3D_DESC *pNewDesc = process_texture_override(hash, pDesc, &newDesc);
 
 	LockResourceCreationMode();
 	HRESULT hr = mOrigDevice1->CreateTexture3D(pNewDesc, pInitialData, ppTexture3D);
 	UnlockResourceCreationMode();
 
-	// Register texture.
 	if (hr == S_OK && ppTexture3D && *ppTexture3D)
-	{
-		ResourceReleaseTracker::Attach(*ppTexture3D);
-		EnterCriticalSectionPretty(&G->mResourcesLock);
-		ResourceHandleInfo *handle_info = &G->mResources[*ppTexture3D];
-		handle_info->type = D3D11_RESOURCE_DIMENSION_TEXTURE3D;
-		handle_info->hash = hash;
-		handle_info->orig_hash = hash;
-		handle_info->data_hash = data_hash;
-		if (pDesc)
-			memcpy(&handle_info->desc3D, pDesc, sizeof(D3D11_TEXTURE3D_DESC));
-		LeaveCriticalSection(&G->mResourcesLock);
-		EnterCriticalSectionPretty(&G->mCriticalSection);
-		if (G->hunting && pDesc)
-		{
-			G->mResourceInfo[hash] = *pDesc;
-			G->mResourceInfo[hash].initial_data_used_in_hash = !!data_hash;
-		}
-		LeaveCriticalSection(&G->mCriticalSection);
-	}
+		RegisterCreatedResource(*ppTexture3D, D3D11_RESOURCE_DIMENSION_TEXTURE3D, hash, data_hash, pDesc);
 
 	LogDebug("  returns result = %x\n", hr);
 
@@ -2662,7 +2567,44 @@ static UINT64 hash_shader(const void *pShaderBytecode, SIZE_T BytecodeLength)
 	return hash;
 }
 
-// C++ function template of common code shared by all CreateXXXShader functions:
+HRESULT HackerDevice::CreateShaderImpl(const void *pShaderBytecode, SIZE_T BytecodeLength,
+                                       ID3D11ClassLinkage *pClassLinkage, ID3D11DeviceChild **ppShader,
+                                       const wchar_t *shaderType, CreateOrigShaderFn origCreate)
+{
+	if (!ppShader || !pShaderBytecode)
+	{
+		// Let DX worry about the error code
+		const HRESULT result = origCreate(mOrigDevice1, pShaderBytecode, BytecodeLength, pClassLinkage, ppShader);
+		if (FAILED(result) && pShaderBytecode)
+			mTypedUavGuard.RecordShaderOutcome(result, nullptr, pShaderBytecode, BytecodeLength, shaderType,
+			                                   hash_shader(pShaderBytecode, BytecodeLength));
+		return result;
+	}
+
+	const UINT64 hash = hash_shader(pShaderBytecode, BytecodeLength);
+
+	HRESULT hr = ReplaceShaderFromShaderFixes(hash, pShaderBytecode, BytecodeLength, pClassLinkage, ppShader,
+	                                          shaderType, origCreate);
+	if (hr != S_OK)
+	{
+		hr = ProcessShaderNotFoundInShaderFixes(hash, pShaderBytecode, BytecodeLength, pClassLinkage, ppShader,
+		                                        shaderType, origCreate);
+	}
+
+	if (hr == S_OK)
+	{
+		EnterCriticalSectionPretty(&G->mCriticalSection);
+		G->mShaders[*ppShader] = hash;
+		LogDebugW(L"    %ls: handle = %p, hash = %016I64x\n", shaderType, *ppShader, hash);
+		LeaveCriticalSection(&G->mCriticalSection);
+	}
+
+	LogDebug("  returns result = %x, handle = %p\n", hr, *ppShader);
+
+	return hr;
+}
+
+// Thin typed bridge to the shared non-template CreateShaderImpl implementation:
 template <class ID3D11Shader, HRESULT (__stdcall ID3D11Device::*OrigCreateShader)(
                                   THIS_ __in const void *pShaderBytecode, __in SIZE_T BytecodeLength,
                                   __in_opt ID3D11ClassLinkage *pClassLinkage, __out_opt ID3D11Shader **ppShader)>
@@ -2676,42 +2618,24 @@ STDMETHODIMP HackerDevice::CreateShader(THIS_
                                         /* [annotation] */
                                         __out_opt ID3D11Shader **ppShader, const wchar_t *shaderType)
 {
-	HRESULT hr;
-	UINT64 hash;
-
-	if (!ppShader || !pShaderBytecode)
+	const CreateOrigShaderFn orig_create = [](ID3D11Device1 *dev, const void *code, SIZE_T len,
+	                                          ID3D11ClassLinkage *linkage, ID3D11DeviceChild **out) -> HRESULT
 	{
-		// Let DX worry about the error code
-		const HRESULT result =
-		    (mOrigDevice1->*OrigCreateShader)(pShaderBytecode, BytecodeLength, pClassLinkage, ppShader);
-		if (FAILED(result) && pShaderBytecode)
-			mTypedUavGuard.RecordShaderOutcome(result, nullptr, pShaderBytecode, BytecodeLength, shaderType,
-			                                   hash_shader(pShaderBytecode, BytecodeLength));
-		return result;
-	}
+		if (!out)
+			return (dev->*OrigCreateShader)(code, len, linkage, nullptr);
+		ID3D11Shader *typed = nullptr;
+		const HRESULT hr = (dev->*OrigCreateShader)(code, len, linkage, &typed);
+		*out = typed;
+		return hr;
+	};
 
-	// Calculate hash
-	hash = hash_shader(pShaderBytecode, BytecodeLength);
+	if (!ppShader)
+		return CreateShaderImpl(pShaderBytecode, BytecodeLength, pClassLinkage, nullptr, shaderType, orig_create);
 
-	hr = ReplaceShaderFromShaderFixes<ID3D11Shader, OrigCreateShader>(hash, pShaderBytecode, BytecodeLength,
-	                                                                  pClassLinkage, ppShader, shaderType);
-
-	if (hr != S_OK)
-	{
-		hr = ProcessShaderNotFoundInShaderFixes<ID3D11Shader, OrigCreateShader>(hash, pShaderBytecode, BytecodeLength,
-		                                                                        pClassLinkage, ppShader, shaderType);
-	}
-
-	if (hr == S_OK)
-	{
-		EnterCriticalSectionPretty(&G->mCriticalSection);
-		G->mShaders[*ppShader] = hash;
-		LogDebugW(L"    %ls: handle = %p, hash = %016I64x\n", shaderType, *ppShader, hash);
-		LeaveCriticalSection(&G->mCriticalSection);
-	}
-
-	LogDebug("  returns result = %x, handle = %p\n", hr, *ppShader);
-
+	ID3D11DeviceChild *created = nullptr;
+	const HRESULT hr =
+	    CreateShaderImpl(pShaderBytecode, BytecodeLength, pClassLinkage, &created, shaderType, orig_create);
+	*ppShader = static_cast<ID3D11Shader *>(created);
 	return hr;
 }
 
@@ -2965,174 +2889,13 @@ HackerContext *HackerDevice::WrapDeferredContext(ID3D11DeviceContext *raw_contex
 
 // A deferred context is for multithreading part of the drawing.
 
-STDMETHODIMP HackerDevice::CreateDeferredContext(THIS_ UINT ContextFlags,
-                                                 /* [annotation] */
-                                                 __out_opt ID3D11DeviceContext **ppDeferredContext)
+template <typename ContextT, auto OrigCreateDeferred>
+HRESULT HackerDevice::CreateDeferredContextImpl(const char *methodName, UINT ContextFlags, ContextT **ppDeferredContext)
 {
-	LogInfo("HackerDevice::CreateDeferredContext(%s@%p) called with flags = %#x, ptr:%p\n", type_name(this), this,
+	LogInfo("HackerDevice::%s(%s@%p) called with flags = %#x, ptr:%p\n", methodName, type_name(this), this,
 	        ContextFlags, ppDeferredContext);
 
-	HRESULT hr = mOrigDevice1->CreateDeferredContext(ContextFlags, ppDeferredContext);
-	if (FAILED(hr))
-	{
-		LogInfo("  failed result = %x for %p\n", hr, ppDeferredContext);
-		return hr;
-	}
-
-	if (ppDeferredContext && *ppDeferredContext)
-	{
-		HackerContext *hackerContext = WrapDeferredContext(*ppDeferredContext);
-		if (hackerContext != nullptr)
-		{
-			if (!hackerContext->IsHooked())
-				*ppDeferredContext = hackerContext;
-			else
-				*ppDeferredContext = hackerContext->GetPossiblyHookedOrigContext1();
-		}
-	}
-
-	LogInfo("  returns result = %x for %p\n", hr, ppDeferredContext ? *ppDeferredContext : nullptr);
-	return hr;
-}
-
-// A variant where we want to return a HackerContext instead of the
-// real one.  Creating a new HackerContext is not correct here, because we
-// need to provide the one created originally with the device.
-
-// This is a main way to get the context when you only have the device.
-// There is only one immediate context per device, so if they are requesting
-// it, we need to return them the HackerContext.
-//
-// It is apparently possible for poorly written games to call this function
-// with null as the ppImmediateContext. This not an optional parameter, and
-// that call makes no sense, but apparently happens if they pass null to
-// CreateDeviceAndSwapChain for ImmediateContext.  A bug in an older SDK.
-// WatchDogs seems to do this.
-//
-// Also worth noting here is that by not calling through to GetImmediateContext
-// we did not properly account for references.
-// "The GetImmediateContext method increments the reference count of the immediate context by one. "
-//
-// Fairly common to see this called all the time, so switching to LogDebug for
-// this as a way to trim down normal log.
-
-STDMETHODIMP_(void)
-HackerDevice::GetImmediateContext(THIS_
-                                      /* [annotation] */
-                                      __out ID3D11DeviceContext **ppImmediateContext)
-{
-	LogDebug("HackerDevice::GetImmediateContext(%s@%p) called with:%p\n", type_name(this), this, ppImmediateContext);
-
-	if (ppImmediateContext == nullptr)
-	{
-		LogInfo("  *** no return possible, nullptr input.\n");
-		return;
-	}
-
-	// XXX: We might need to add locking here if one thread can call
-	// GetImmediateContext() while another calls Release on the same
-	// immediate context. Thought this might have been necessary to
-	// eliminate a race in Far Cry 4, but that turned out to be due to the
-	// HackerContext not having a link back to the HackerDevice, and the
-	// same device was not being accessed from multiple threads so there
-	// was no race.
-
-	// We still need to call the original function to make sure the reference counts are correct:
-	mOrigDevice1->GetImmediateContext(ppImmediateContext);
-	if (*ppImmediateContext == nullptr)
-	{
-		LogDebug("  returns handle = %p\n", *ppImmediateContext);
-		return;
-	}
-
-	// We can arrive here with no mHackerContext created if one was not
-	// requested from CreateDevice/CreateDeviceAndSwapChain. In that case
-	// adopt and initialize the immediate context now:
-	const bool adopted_new = (mHackerContext == nullptr);
-	if (adopted_new)
-	{
-		LogInfo("*** HackerContext missing at HackerDevice::GetImmediateContext\n");
-		analyse_iunknown(*ppImmediateContext);
-	}
-
-	HackerContext *context = AdoptImmediateContext(*ppImmediateContext, true);
-	if (context != nullptr)
-	{
-		if (!context->IsHooked())
-			*ppImmediateContext = context;
-		else if (adopted_new)
-			*ppImmediateContext = context->GetPossiblyHookedOrigContext1();
-	}
-	LogDebug("  returns handle = %p\n", *ppImmediateContext);
-}
-
-// -----------------------------------------------------------------------------
-// -----------------------------------------------------------------------------
-// HackerDevice1 methods.  Requires Win7 Platform Update
-//
-// This object requires implementation of every single method in the object
-// hierarchy ID3D11Device1->ID3D11Device->IUnknown
-//
-// Everything outside of the methods directly related to the ID3D11Device1
-// will call through to the HackerDevice object using the local reference
-// as composition, instead of inheritance.  We cannot use inheritance, because
-// the vtable needs to remain exactly as defined by COM.
-
-// Follow the lead for GetImmediateContext and return the wrapped version.
-
-STDMETHODIMP_(void)
-HackerDevice::GetImmediateContext1(
-    /* [annotation] */
-    _Out_ ID3D11DeviceContext1 **ppImmediateContext)
-{
-	LogInfo("HackerDevice::GetImmediateContext1(%s@%p) called with:%p\n", type_name(this), this, ppImmediateContext);
-
-	if (ppImmediateContext == nullptr)
-	{
-		LogInfo("  *** no return possible, nullptr input.\n");
-		return;
-	}
-
-	// We still need to call the original function to make sure the reference counts are correct:
-	mOrigDevice1->GetImmediateContext1(ppImmediateContext);
-	if (*ppImmediateContext == nullptr)
-	{
-		LogInfo("  returns handle = %p\n", *ppImmediateContext);
-		return;
-	}
-
-	// We can arrive here with no mHackerContext created if one was not
-	// requested from CreateDevice/CreateDeviceAndSwapChain. In that case
-	// adopt and initialize the immediate context now:
-	const bool adopted_new = (mHackerContext == nullptr);
-	if (adopted_new)
-	{
-		LogInfo("*** HackerContext1 missing at HackerDevice::GetImmediateContext1\n");
-		analyse_iunknown(*ppImmediateContext);
-	}
-
-	HackerContext *context = AdoptImmediateContext(*ppImmediateContext, true);
-	if (context != nullptr)
-	{
-		if (!context->IsHooked())
-			*ppImmediateContext = context;
-		else if (adopted_new)
-			*ppImmediateContext = context->GetPossiblyHookedOrigContext1();
-	}
-	LogInfo("  returns handle = %p\n", *ppImmediateContext);
-}
-
-// Now used for platform_update games.  Dishonored2 uses this.
-// Updated to follow the lead of CreateDeferredContext.
-
-STDMETHODIMP HackerDevice::CreateDeferredContext1(UINT ContextFlags,
-                                                  /* [annotation] */
-                                                  _Out_opt_ ID3D11DeviceContext1 **ppDeferredContext)
-{
-	LogInfo("HackerDevice::CreateDeferredContext1(%s@%p) called with flags = %#x, ptr:%p\n", type_name(this), this,
-	        ContextFlags, ppDeferredContext);
-
-	HRESULT hr = mOrigDevice1->CreateDeferredContext1(ContextFlags, ppDeferredContext);
+	HRESULT hr = (mOrigDevice1->*OrigCreateDeferred)(ContextFlags, ppDeferredContext);
 	if (FAILED(hr))
 	{
 		LogInfo("  failed result = %x for %p\n", hr, ppDeferredContext);
@@ -3151,6 +2914,88 @@ STDMETHODIMP HackerDevice::CreateDeferredContext1(UINT ContextFlags,
 
 	LogInfo("  returns result = %x for %p\n", hr, ppDeferredContext ? *ppDeferredContext : nullptr);
 	return hr;
+}
+
+template <typename ContextT, auto OrigGetImmediate>
+void HackerDevice::GetImmediateContextImpl(const char *methodName, const char *missingContextLabel, bool logInfoLevel,
+                                           ContextT **ppImmediateContext)
+{
+	if (logInfoLevel)
+		LogInfo("HackerDevice::%s(%s@%p) called with:%p\n", methodName, type_name(this), this, ppImmediateContext);
+	else
+		LogDebug("HackerDevice::%s(%s@%p) called with:%p\n", methodName, type_name(this), this, ppImmediateContext);
+
+	if (ppImmediateContext == nullptr)
+	{
+		LogInfo("  *** no return possible, nullptr input.\n");
+		return;
+	}
+
+	// Still call the original method so immediate-context reference counts stay accurate:
+	(mOrigDevice1->*OrigGetImmediate)(ppImmediateContext);
+	if (*ppImmediateContext == nullptr)
+	{
+		if (logInfoLevel)
+			LogInfo("  returns handle = %p\n", *ppImmediateContext);
+		else
+			LogDebug("  returns handle = %p\n", *ppImmediateContext);
+		return;
+	}
+
+	// Adopt and initialize the immediate context if none was created at CreateDevice time:
+	const bool adopted_new = (mHackerContext == nullptr);
+	if (adopted_new)
+	{
+		LogInfo("*** %s missing at HackerDevice::%s\n", missingContextLabel, methodName);
+		analyse_iunknown(*ppImmediateContext);
+	}
+
+	HackerContext *context = AdoptImmediateContext(*ppImmediateContext, true);
+	if (context != nullptr)
+	{
+		if (!context->IsHooked())
+			*ppImmediateContext = context;
+		else if (adopted_new)
+			*ppImmediateContext = context->GetPossiblyHookedOrigContext1();
+	}
+	if (logInfoLevel)
+		LogInfo("  returns handle = %p\n", *ppImmediateContext);
+	else
+		LogDebug("  returns handle = %p\n", *ppImmediateContext);
+}
+
+STDMETHODIMP HackerDevice::CreateDeferredContext(THIS_ UINT ContextFlags,
+                                                 /* [annotation] */
+                                                 __out_opt ID3D11DeviceContext **ppDeferredContext)
+{
+	return CreateDeferredContextImpl<ID3D11DeviceContext, &ID3D11Device1::CreateDeferredContext>(
+	    "CreateDeferredContext", ContextFlags, ppDeferredContext);
+}
+
+STDMETHODIMP_(void)
+HackerDevice::GetImmediateContext(THIS_
+                                      /* [annotation] */
+                                      __out ID3D11DeviceContext **ppImmediateContext)
+{
+	GetImmediateContextImpl<ID3D11DeviceContext, &ID3D11Device1::GetImmediateContext>(
+	    "GetImmediateContext", "HackerContext", false, ppImmediateContext);
+}
+
+STDMETHODIMP_(void)
+HackerDevice::GetImmediateContext1(
+    /* [annotation] */
+    _Out_ ID3D11DeviceContext1 **ppImmediateContext)
+{
+	GetImmediateContextImpl<ID3D11DeviceContext1, &ID3D11Device1::GetImmediateContext1>(
+	    "GetImmediateContext1", "HackerContext1", true, ppImmediateContext);
+}
+
+STDMETHODIMP HackerDevice::CreateDeferredContext1(UINT ContextFlags,
+                                                  /* [annotation] */
+                                                  _Out_opt_ ID3D11DeviceContext1 **ppDeferredContext)
+{
+	return CreateDeferredContextImpl<ID3D11DeviceContext1, &ID3D11Device1::CreateDeferredContext1>(
+	    "CreateDeferredContext1", ContextFlags, ppDeferredContext);
 }
 
 STDMETHODIMP HackerDevice::CreateBlendState1(

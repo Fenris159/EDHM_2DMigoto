@@ -127,6 +127,7 @@ void HackerContext::ResetTrackedState()
 	mCurrentGeometryShaderHandle = nullptr;
 	mCurrentPixelShader = 0;
 	mCurrentPixelShaderHandle = nullptr;
+	mCurrentComputeShader = 0;
 	mCurrentComputeShaderHandle = nullptr;
 	// mOriginalInputLayout holds its own AddRef from OverrideInputLayout.
 	if (mOriginalInputLayout)
@@ -593,16 +594,36 @@ void HackerContext::ProcessShaderOverride(ShaderOverride *shaderOverride, bool i
 // ShaderFixes, either at shader creation time, or dynamically by the
 // mReloadedShaders map - user replaced shaders should always take priority
 // over automatically replaced shaders.
-template <class ID3D11Shader,
-          void (__stdcall ID3D11DeviceContext::*GetShaderVS2013BUGWORKAROUND)(ID3D11Shader **, ID3D11ClassInstance **,
-                                                                              UINT *),
-          void (__stdcall ID3D11DeviceContext::*SetShaderVS2013BUGWORKAROUND)(ID3D11Shader *,
-                                                                              ID3D11ClassInstance *const *, UINT),
-          HRESULT (__stdcall ID3D11Device::*CreateShader)(const void *, SIZE_T, ID3D11ClassLinkage *, ID3D11Shader **)>
-void HackerContext::DeferredShaderReplacement(ID3D11DeviceChild *shader, UINT64 hash, const wchar_t *shader_type)
+template <typename ShaderT,
+          void (STDMETHODCALLTYPE ID3D11DeviceContext::*GetFn)(ShaderT **, ID3D11ClassInstance **, UINT *),
+          void (STDMETHODCALLTYPE ID3D11DeviceContext::*SetFn)(ShaderT *, ID3D11ClassInstance *const *, UINT),
+          HRESULT (STDMETHODCALLTYPE ID3D11Device::*CreateFn)(const void *, SIZE_T, ID3D11ClassLinkage *, ShaderT **)>
+constexpr HackerContext::DeferredShaderStageOps HackerContext::MakeDeferredShaderStageOps() noexcept
 {
-	ID3D11Shader *orig_shader = nullptr;
-	ID3D11Shader *patched_shader = nullptr;
+	return {
+	    [](ID3D11DeviceContext1 *ctx, ID3D11DeviceChild **out, ID3D11ClassInstance **inst, UINT *n)
+	    {
+		    ShaderT *typed = nullptr;
+		    (ctx->*GetFn)(&typed, inst, n);
+		    *out = typed;
+	    },
+	    [](ID3D11DeviceContext1 *ctx, ID3D11DeviceChild *shader, ID3D11ClassInstance *const *inst, UINT n)
+	    { (ctx->*SetFn)(static_cast<ShaderT *>(shader), inst, n); },
+	    [](ID3D11Device1 *dev, const void *code, SIZE_T len, ID3D11ClassLinkage *linkage, ID3D11DeviceChild **out)
+	    {
+		    ShaderT *typed = nullptr;
+		    const HRESULT hr = (dev->*CreateFn)(code, len, linkage, &typed);
+		    *out = typed;
+		    return hr;
+	    },
+	};
+}
+
+void HackerContext::DeferredShaderReplacement(ID3D11DeviceChild *shader, UINT64 hash, const wchar_t *shader_type,
+                                              const DeferredShaderStageOps &ops)
+{
+	ID3D11DeviceChild *orig_shader = nullptr;
+	ID3D11DeviceChild *patched_shader = nullptr;
 	ID3D11ClassInstance *class_instances[256];
 	ShaderReloadMap::iterator orig_info_i;
 	OriginalShaderInfo *orig_info = nullptr;
@@ -663,7 +684,7 @@ void HackerContext::DeferredShaderReplacement(ID3D11DeviceChild *shader, UINT64 
 					LogInfo("%S %016I64x shader model detection from bytecode failed.\n", shader_type, hash);
 					goto out_drop;
 				}
-				// Store shader modeli in cache.
+				// Store shader model in cache.
 				G->mShaderModelCache.emplace(hash, ShaderModelCacheEntry{orig_info->shaderModel});
 				LogInfo("%S %016I64x shader model %s detected from bytecode.\n", shader_type, hash,
 				        orig_info->shaderModel.c_str());
@@ -686,12 +707,6 @@ void HackerContext::DeferredShaderReplacement(ID3D11DeviceChild *shader, UINT64 
 		// Disassemble shader bytecode.
 		asm_text = BinaryToAsmText(orig_info->byteCode->GetBufferPointer(), orig_info->byteCode->GetBufferSize(),
 		                           G->patch_cb_offsets, G->disassemble_undecipherable_custom_data);
-
-		if (asm_text.empty())
-			goto out_drop;
-
-		asm_text = BinaryToAsmText(orig_info->byteCode->GetBufferPointer(), orig_info->byteCode->GetBufferSize(),
-		                           G->patch_cb_offsets, G->disassemble_undecipherable_custom_data);
 		if (asm_text.empty())
 			goto out_drop;
 
@@ -711,11 +726,6 @@ void HackerContext::DeferredShaderReplacement(ID3D11DeviceChild *shader, UINT64 
 			LogInfo("Patch did not apply\n");
 			goto out_drop;
 		}
-
-		// No longer logging this since we can output to ShaderFixes
-		// via hunting if marking_actions = regex, or it could be
-		// disassembled from the regex cache with cmd_Decompiler
-		// LogInfo("Patched Shader:\n%s\n", asm_text.c_str());
 
 		asm_vector.assign(asm_text.begin(), asm_text.end());
 
@@ -745,8 +755,8 @@ void HackerContext::DeferredShaderReplacement(ID3D11DeviceChild *shader, UINT64 
 		save_shader_regex_cache_bin(hash, shader_type, &patched_bytecode);
 	}
 
-	hr = (mOrigDevice1->*CreateShader)(patched_bytecode.data(), patched_bytecode.size(), orig_info->linkage,
-	                                   &patched_shader);
+	hr = ops.create_shader(mOrigDevice1, patched_bytecode.data(), patched_bytecode.size(), orig_info->linkage,
+	                       &patched_shader);
 	mHackerDevice->GetTypedUavGuard().RecordShaderOutcome(hr, patched_shader, patched_bytecode.data(),
 	                                                      patched_bytecode.size(), shader_type, hash);
 	if (FAILED(hr))
@@ -756,27 +766,17 @@ void HackerContext::DeferredShaderReplacement(ID3D11DeviceChild *shader, UINT64 
 	}
 
 	// Update replacement map so we don't have to repeat this process.
-	// Not updating the bytecode in the replaced shader map - we do that
-	// elsewhere, but I think that is a bug. Need to untangle that first.
 	if (orig_info->replacement)
 		orig_info->replacement->Release();
 	orig_info->replacement = patched_shader;
 	orig_info->infoText = tagline;
 
-	// Now that we've finished updating our data structures we can drop the
-	// critical section before calling into DirectX to bind the replacement
-	// shader. This was necessary to avoid a deadlock with the resource
-	// release tracker, but that now uses a different lock.
+	// Drop the critical section before calling into DirectX to bind the replacement shader.
 	LeaveCriticalSection(&G->mCriticalSection);
 
-	// And bind the replaced shader in time for this draw call:
-	// VSBUGWORKAROUND: VS2013 toolchain has a bug that mistakes a member
-	// pointer called "SetShader" for the SetShader we have in
-	// HackerContext, even though the member pointer we were passed very
-	// clearly points to a member function of ID3D11DeviceContext. VS2015
-	// toolchain does not suffer from this bug.
-	(mOrigContext1->*GetShaderVS2013BUGWORKAROUND)(&orig_shader, class_instances, &num_instances);
-	(mOrigContext1->*SetShaderVS2013BUGWORKAROUND)(patched_shader, class_instances, num_instances);
+	// Bind the replaced shader in time for this draw/dispatch call:
+	ops.get_shader(mOrigContext1, &orig_shader, class_instances, &num_instances);
+	ops.set_shader(mOrigContext1, patched_shader, class_instances, num_instances);
 	if (orig_shader)
 		orig_shader->Release();
 	for (i = 0; i < num_instances; i++)
@@ -800,36 +800,32 @@ void HackerContext::DeferredShaderReplacementBeforeDraw()
 	if (Profiling::mode == Profiling::Mode::SUMMARY)
 		Profiling::start(&profiling_state);
 
+	static constexpr DeferredShaderStageOps kVsOps =
+	    MakeDeferredShaderStageOps<ID3D11VertexShader, &ID3D11DeviceContext::VSGetShader,
+		                           &ID3D11DeviceContext::VSSetShader, &ID3D11Device::CreateVertexShader>();
+	static constexpr DeferredShaderStageOps kHsOps =
+	    MakeDeferredShaderStageOps<ID3D11HullShader, &ID3D11DeviceContext::HSGetShader,
+		                           &ID3D11DeviceContext::HSSetShader, &ID3D11Device::CreateHullShader>();
+	static constexpr DeferredShaderStageOps kDsOps =
+	    MakeDeferredShaderStageOps<ID3D11DomainShader, &ID3D11DeviceContext::DSGetShader,
+		                           &ID3D11DeviceContext::DSSetShader, &ID3D11Device::CreateDomainShader>();
+	static constexpr DeferredShaderStageOps kGsOps =
+	    MakeDeferredShaderStageOps<ID3D11GeometryShader, &ID3D11DeviceContext::GSGetShader,
+		                           &ID3D11DeviceContext::GSSetShader, &ID3D11Device::CreateGeometryShader>();
+	static constexpr DeferredShaderStageOps kPsOps =
+	    MakeDeferredShaderStageOps<ID3D11PixelShader, &ID3D11DeviceContext::PSGetShader,
+		                           &ID3D11DeviceContext::PSSetShader, &ID3D11Device::CreatePixelShader>();
+
 	if (mCurrentVertexShaderHandle)
-	{
-		DeferredShaderReplacement<ID3D11VertexShader, &ID3D11DeviceContext::VSGetShader,
-		                          &ID3D11DeviceContext::VSSetShader, &ID3D11Device::CreateVertexShader>(
-		    mCurrentVertexShaderHandle, mCurrentVertexShader, L"vs");
-	}
+		DeferredShaderReplacement(mCurrentVertexShaderHandle, mCurrentVertexShader, L"vs", kVsOps);
 	if (mCurrentHullShaderHandle)
-	{
-		DeferredShaderReplacement<ID3D11HullShader, &ID3D11DeviceContext::HSGetShader,
-		                          &ID3D11DeviceContext::HSSetShader, &ID3D11Device::CreateHullShader>(
-		    mCurrentHullShaderHandle, mCurrentHullShader, L"hs");
-	}
+		DeferredShaderReplacement(mCurrentHullShaderHandle, mCurrentHullShader, L"hs", kHsOps);
 	if (mCurrentDomainShaderHandle)
-	{
-		DeferredShaderReplacement<ID3D11DomainShader, &ID3D11DeviceContext::DSGetShader,
-		                          &ID3D11DeviceContext::DSSetShader, &ID3D11Device::CreateDomainShader>(
-		    mCurrentDomainShaderHandle, mCurrentDomainShader, L"ds");
-	}
+		DeferredShaderReplacement(mCurrentDomainShaderHandle, mCurrentDomainShader, L"ds", kDsOps);
 	if (mCurrentGeometryShaderHandle)
-	{
-		DeferredShaderReplacement<ID3D11GeometryShader, &ID3D11DeviceContext::GSGetShader,
-		                          &ID3D11DeviceContext::GSSetShader, &ID3D11Device::CreateGeometryShader>(
-		    mCurrentGeometryShaderHandle, mCurrentGeometryShader, L"gs");
-	}
+		DeferredShaderReplacement(mCurrentGeometryShaderHandle, mCurrentGeometryShader, L"gs", kGsOps);
 	if (mCurrentPixelShaderHandle)
-	{
-		DeferredShaderReplacement<ID3D11PixelShader, &ID3D11DeviceContext::PSGetShader,
-		                          &ID3D11DeviceContext::PSSetShader, &ID3D11Device::CreatePixelShader>(
-		    mCurrentPixelShaderHandle, mCurrentPixelShader, L"ps");
-	}
+		DeferredShaderReplacement(mCurrentPixelShaderHandle, mCurrentPixelShader, L"ps", kPsOps);
 
 	if (Profiling::mode == Profiling::Mode::SUMMARY)
 		Profiling::end(&profiling_state, &Profiling::shaderregex_overhead);
@@ -837,15 +833,13 @@ void HackerContext::DeferredShaderReplacementBeforeDraw()
 
 void HackerContext::DeferredShaderReplacementBeforeDispatch()
 {
-	if (shader_regex_groups.empty())
+	if (shader_regex_groups.empty() || !mCurrentComputeShaderHandle)
 		return;
 
-	if (!mCurrentComputeShaderHandle)
-		return;
-
-	DeferredShaderReplacement<ID3D11ComputeShader, &ID3D11DeviceContext::CSGetShader, &ID3D11DeviceContext::CSSetShader,
-	                          &ID3D11Device::CreateComputeShader>(mCurrentComputeShaderHandle, mCurrentComputeShader,
-	                                                              L"cs");
+	static constexpr DeferredShaderStageOps kCsOps =
+	    MakeDeferredShaderStageOps<ID3D11ComputeShader, &ID3D11DeviceContext::CSGetShader,
+		                           &ID3D11DeviceContext::CSSetShader, &ID3D11Device::CreateComputeShader>();
+	DeferredShaderReplacement(mCurrentComputeShaderHandle, mCurrentComputeShader, L"cs", kCsOps);
 }
 
 ID3D11Buffer *HackerContext::GetReadbackBuffer(UINT size)
@@ -3743,6 +3737,30 @@ HackerContext::VSSetShaderResources(THIS_
 	SetShaderResources<&ID3D11DeviceContext::VSSetShaderResources>(StartSlot, NumViews, ppShaderResourceViews);
 }
 
+void HackerContext::RecordRenderTargetsAndDepth(UINT num_rtvs, ID3D11RenderTargetView *const *rtvs,
+                                                ID3D11DepthStencilView *dsv)
+{
+	if (!G->DumpUsage)
+		return;
+
+	Profiling::State profiling_state{};
+	if (Profiling::mode == Profiling::Mode::SUMMARY)
+		Profiling::start(&profiling_state);
+
+	if (rtvs)
+	{
+		for (UINT i = 0; i < num_rtvs; ++i)
+		{
+			if (rtvs[i])
+				RecordRenderTargetInfo(rtvs[i], i);
+		}
+	}
+	RecordDepthStencil(dsv);
+
+	if (Profiling::mode == Profiling::Mode::SUMMARY)
+		Profiling::end(&profiling_state, &Profiling::stat_overhead);
+}
+
 STDMETHODIMP_(void)
 HackerContext::OMSetRenderTargets(THIS_
                                       /* [annotation] */
@@ -3752,8 +3770,6 @@ HackerContext::OMSetRenderTargets(THIS_
                                   /* [annotation] */
                                   __in_opt ID3D11DepthStencilView *pDepthStencilView)
 {
-	Profiling::State profiling_state{};
-
 	if (G->hunting == HUNTING_MODE_ENABLED)
 	{
 		EnterCriticalSectionPretty(&G->mCriticalSection);
@@ -3762,26 +3778,7 @@ HackerContext::OMSetRenderTargets(THIS_
 		mCurrentPSNumUAVs = 0;
 		LeaveCriticalSection(&G->mCriticalSection);
 
-		if (G->DumpUsage)
-		{
-			if (Profiling::mode == Profiling::Mode::SUMMARY)
-				Profiling::start(&profiling_state);
-
-			if (ppRenderTargetViews)
-			{
-				for (UINT i = 0; i < NumViews; ++i)
-				{
-					if (!ppRenderTargetViews[i])
-						continue;
-					RecordRenderTargetInfo(ppRenderTargetViews[i], i);
-				}
-			}
-
-			RecordDepthStencil(pDepthStencilView);
-
-			if (Profiling::mode == Profiling::Mode::SUMMARY)
-				Profiling::end(&profiling_state, &Profiling::stat_overhead);
-		}
+		RecordRenderTargetsAndDepth(NumViews, ppRenderTargetViews, pDepthStencilView);
 	}
 
 	mOrigContext1->OMSetRenderTargets(NumViews, ppRenderTargetViews, pDepthStencilView);
@@ -3812,44 +3809,27 @@ HackerContext::OMSetRenderTargetsAndUnorderedAccessViews(THIS_
                                                          /* [annotation] */
                                                          __in_ecount_opt(NumUAVs) const UINT *pUAVInitialCounts)
 {
-	Profiling::State profiling_state{};
-
 	if (G->hunting == HUNTING_MODE_ENABLED)
 	{
+		const bool update_rtvs = (NumRTVs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL);
 		EnterCriticalSectionPretty(&G->mCriticalSection);
-
-		if (NumRTVs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
+		if (update_rtvs)
 		{
 			mCurrentRenderTargets.clear();
 			mCurrentDepthTarget = nullptr;
-			if (G->DumpUsage)
-			{
-				if (Profiling::mode == Profiling::Mode::SUMMARY)
-					Profiling::start(&profiling_state);
-
-				if (ppRenderTargetViews)
-				{
-					for (UINT i = 0; i < NumRTVs; ++i)
-					{
-						if (ppRenderTargetViews[i])
-							RecordRenderTargetInfo(ppRenderTargetViews[i], i);
-					}
-				}
-				RecordDepthStencil(pDepthStencilView);
-
-				if (Profiling::mode == Profiling::Mode::SUMMARY)
-					Profiling::end(&profiling_state, &Profiling::stat_overhead);
-			}
 		}
-
 		if (NumUAVs != D3D11_KEEP_UNORDERED_ACCESS_VIEWS)
 		{
 			mCurrentPSUAVStartSlot = UAVStartSlot;
 			mCurrentPSNumUAVs = NumUAVs;
 			// Future work: Record UAV stats
 		}
-
 		LeaveCriticalSection(&G->mCriticalSection);
+
+		// Record RTV/DSV metadata after dropping G->mCriticalSection so view->GetResource()
+		// is never invoked while holding our global lock.
+		if (update_rtvs)
+			RecordRenderTargetsAndDepth(NumRTVs, ppRenderTargetViews, pDepthStencilView);
 	}
 
 	mOrigContext1->OMSetRenderTargetsAndUnorderedAccessViews(NumRTVs, ppRenderTargetViews, pDepthStencilView,

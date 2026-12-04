@@ -215,7 +215,8 @@ static HackerDevice *sort_out_swap_chain_device_mess(IUnknown **device)
 		// we didn't wrap the swap chain that will probably never
 		// happen. Flush it now to ensure the above message shows up so
 		// we know why:
-		fflush(LogFile);
+		if (LogFile)
+			fflush(LogFile);
 
 		// The swap chain is being created with a device that does NOT
 		// support the DX11 API. 3DMigoto is probably doomed to fail at
@@ -238,28 +239,38 @@ static HackerDevice *sort_out_swap_chain_device_mess(IUnknown **device)
 	return hackerDevice;
 }
 
-void ForceDisplayMode(DXGI_MODE_DESC *BufferDesc)
+static void ForceRefreshRate(DXGI_RATIONAL &refresh_rate)
 {
 	// Historically we have only forced the refresh rate when full-screen.
-	// I don't know if we ever had a good reason for that, but it
-	// complicates forcing the refresh rate in games that start windowed
-	// and later switch to full screen, so now forcing it unconditionally
-	// to see how that goes. Helps Unity games work with 3D TV Play.
-	//
-	// UE4 does SetFullscreenState -> ResizeBuffers -> ResizeTarget
-	// Unity does ResizeTarget -> SetFullscreenState -> ResizeBuffers
+	// Forcing unconditionally handles games that start windowed and later
+	// switch to full screen (UE4: SetFullscreenState -> ResizeBuffers ->
+	// ResizeTarget; Unity: ResizeTarget -> SetFullscreenState -> ResizeBuffers).
 	if (G->SCREEN_REFRESH >= 0)
 	{
-		// Known limitation: This may disable flipping (and use blitting instead)
-		// if the forced numerator and denominator does not exactly
-		// match a mode enumerated on the output. e.g. We would force
-		// 60Hz as 60/1, but the display might actually use 60000/1001
-		// for 60Hz and we would lose flipping and degrade performance.
-		BufferDesc->RefreshRate.Numerator = G->SCREEN_REFRESH;
-		BufferDesc->RefreshRate.Denominator = 1;
-		LogInfo("->Forcing refresh rate to = %f\n",
-		        (float)BufferDesc->RefreshRate.Numerator / (float)BufferDesc->RefreshRate.Denominator);
+		refresh_rate.Numerator = G->SCREEN_REFRESH;
+		refresh_rate.Denominator = 1;
+		LogInfo("->Forcing refresh rate to = %f\n", (float)refresh_rate.Numerator / (float)refresh_rate.Denominator);
 	}
+}
+
+static void RecordSwapChainResolution(UINT width, UINT height, const char *indent)
+{
+	// Required in case the software mouse and upscaling are on at the same time
+	G->GAME_INTERNAL_WIDTH = static_cast<int>(width);
+	G->GAME_INTERNAL_HEIGHT = static_cast<int>(height);
+
+	if (G->mResolutionInfo.from == GetResolutionFrom::SWAP_CHAIN)
+	{
+		G->mResolutionInfo.width = static_cast<int>(width);
+		G->mResolutionInfo.height = static_cast<int>(height);
+		LogInfo("%sGot resolution from swap chain: %ix%i\n", indent, G->mResolutionInfo.width,
+		        G->mResolutionInfo.height);
+	}
+}
+
+void ForceDisplayMode(DXGI_MODE_DESC *BufferDesc)
+{
+	ForceRefreshRate(BufferDesc->RefreshRate);
 	if (G->SCREEN_WIDTH >= 0)
 	{
 		BufferDesc->Width = G->SCREEN_WIDTH;
@@ -276,8 +287,6 @@ void ForceDisplayMode(DXGI_MODE_DESC *BufferDesc)
 // This tweaks the parameters passed to the real CreateSwapChain, to change behavior.
 // These global parameters come originally from the d3dx.ini, so the user can
 // change them.
-//
-// There is now also ForceDisplayParams1 which has some overlap.
 
 static void ForceDisplayParams(DXGI_SWAP_CHAIN_DESC *pDesc)
 {
@@ -300,25 +309,12 @@ static void ForceDisplayParams(DXGI_SWAP_CHAIN_DESC *pDesc)
 	}
 
 	if (G->SCREEN_FULLSCREEN == 2 || G->SCREEN_UPSCALING > 0)
-	{
-		// We install this hook on demand to avoid any possible
-		// issues with hooking the call when we don't need it:
-		// Unconfirmed, but possibly related to:
-		// https://forums.geforce.com/default/topic/685657/3d-vision/3dmigoto-now-open-source-/post/4801159/#4801159
-		//
-		// This hook is also very important in case of Upscaling
 		InstallSetWindowPosHook();
-	}
 
 	ForceDisplayMode(&pDesc->BufferDesc);
 }
 
-// Different variant for the CreateSwapChainForHwnd.
-//
-// We absolutely need the force full screen in order to enable 3D.
-// Batman Telltale needs this.
-// The rest of the variants are less clear.
-
+// Different variant for CreateSwapChainForHwnd.
 static void ForceDisplayParams1(DXGI_SWAP_CHAIN_DESC1 *pDesc, DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pFullscreenDesc)
 {
 	if (pFullscreenDesc)
@@ -333,32 +329,11 @@ static void ForceDisplayParams1(DXGI_SWAP_CHAIN_DESC1 *pDesc, DXGI_SWAP_CHAIN_FU
 			LogInfo("->Forcing Windowed to = %d\n", pFullscreenDesc->Windowed);
 		}
 
-		if (G->SCREEN_REFRESH >= 0)
-		{
-			// Historically we have only forced the refresh rate when full-screen.
-			// I don't know if we ever had a good reason for that, but it
-			// complicates forcing the refresh rate in games that start windowed
-			// and later switch to full screen, so now forcing it unconditionally
-			// to see how that goes. Helps Unity games work with 3D TV Play.
-			//
-			// UE4 does SetFullscreenState -> ResizeBuffers -> ResizeTarget
-			// Unity does ResizeTarget -> SetFullscreenState -> ResizeBuffers
-			pFullscreenDesc->RefreshRate.Numerator = G->SCREEN_REFRESH;
-			pFullscreenDesc->RefreshRate.Denominator = 1;
-			LogInfo("->Forcing refresh rate to = %f\n",
-			        (float)pFullscreenDesc->RefreshRate.Numerator / (float)pFullscreenDesc->RefreshRate.Denominator);
-		}
+		ForceRefreshRate(pFullscreenDesc->RefreshRate);
 	}
 
 	if (G->SCREEN_FULLSCREEN == 2)
-	{
-		// We install this hook on demand to avoid any possible
-		// issues with hooking the call when we don't need it:
-		// Unconfirmed, but possibly related to:
-		// https://forums.geforce.com/default/topic/685657/3d-vision/3dmigoto-now-open-source-/post/4801159/#4801159
-
 		InstallSetWindowPosHook();
-	}
 
 	if (pDesc)
 	{
@@ -369,23 +344,11 @@ static void ForceDisplayParams1(DXGI_SWAP_CHAIN_DESC1 *pDesc, DXGI_SWAP_CHAIN_FU
 		LogInfo("     Flags = 0x%x\n", pDesc->Flags);
 
 		if (G->SCREEN_WIDTH >= 0)
-		{
 			LogOverlay(LOG_DIRE, "*** Unimplemented feature to force screen width in CreateSwapChainForHwnd\n");
-		}
 		if (G->SCREEN_HEIGHT >= 0)
-		{
 			LogOverlay(LOG_DIRE, "*** Unimplemented feature to force screen height in CreateSwapChainForHwnd\n");
-		}
 	}
 }
-
-// If we ever restored D3D11CreateDeviceAndSwapChain to call through to the
-// original it would need to call these two functions that have been refactored
-// out of CreateSwapChain. The factory 2 variants have their own override /
-// wrap helpers refactored out for now, because there are a few small
-// differences between the two, and we currently lack upscaling on the factory
-// 2 variants - we could likely go further and share more code if we wanted
-// though.
 
 void override_swap_chain(DXGI_SWAP_CHAIN_DESC *pDesc, DXGI_SWAP_CHAIN_DESC *origSwapChainDesc)
 {
@@ -404,18 +367,7 @@ void override_swap_chain(DXGI_SWAP_CHAIN_DESC *pDesc, DXGI_SWAP_CHAIN_DESC *orig
 		pDesc->Windowed = true;
 	}
 
-	// Required in case the software mouse and upscaling are on at the same time
-	// Future work: Use a helper class to track *all* different resolutions
-	G->GAME_INTERNAL_WIDTH = static_cast<int>(pDesc->BufferDesc.Width);
-	G->GAME_INTERNAL_HEIGHT = static_cast<int>(pDesc->BufferDesc.Height);
-
-	if (G->mResolutionInfo.from == GetResolutionFrom::SWAP_CHAIN)
-	{
-		// Future work: Use a helper class to track *all* different resolutions
-		G->mResolutionInfo.width = static_cast<int>(pDesc->BufferDesc.Width);
-		G->mResolutionInfo.height = static_cast<int>(pDesc->BufferDesc.Height);
-		LogInfo("Got resolution from swap chain: %ix%i\n", G->mResolutionInfo.width, G->mResolutionInfo.height);
-	}
+	RecordSwapChainResolution(pDesc->BufferDesc.Width, pDesc->BufferDesc.Height, "");
 
 	ForceDisplayParams(pDesc);
 }
@@ -426,33 +378,14 @@ static void override_factory2_swap_chain(_In_ const DXGI_SWAP_CHAIN_DESC1 **ppDe
 {
 	if (ppDesc && *ppDesc != nullptr)
 	{
-		// Required in case the software mouse and upscaling are on at the same time
-		// Future work: Use a helper class to track *all* different resolutions
-		G->GAME_INTERNAL_WIDTH = static_cast<int>((*ppDesc)->Width);
-		G->GAME_INTERNAL_HEIGHT = static_cast<int>((*ppDesc)->Height);
+		RecordSwapChainResolution((*ppDesc)->Width, (*ppDesc)->Height, "  ");
 
-		if (G->mResolutionInfo.from == GetResolutionFrom::SWAP_CHAIN)
-		{
-			// Future work: Use a helper class to track *all* different resolutions
-			G->mResolutionInfo.width = static_cast<int>((*ppDesc)->Width);
-			G->mResolutionInfo.height = static_cast<int>((*ppDesc)->Height);
-			LogInfo("  Got resolution from swap chain: %ix%i\n", G->mResolutionInfo.width, G->mResolutionInfo.height);
-		}
-	}
-
-	// Inputs structures are const, so copy them to allow modification. The
-	// storage for the copies is allocated by the caller, but the caller
-	// doesn't directly use the copies themselves - we update the pointers
-	// to point at the copies instead, which allows the cases where these
-	// pointers were originally nullptr to maintain that.
-	if (ppDesc && *ppDesc)
-	{
+		// Input struct is const, so copy into caller storage and repoint so
+		// nullptr inputs remain nullptr.
 		memcpy(descCopy, *ppDesc, sizeof(DXGI_SWAP_CHAIN_DESC1));
 		*ppDesc = descCopy;
 	}
 	ForceDisplayParams1(descCopy, fullscreenCopy);
-
-	// Known limitation: Implement upscaling
 }
 
 void wrap_swap_chain(HackerDevice *hackerDevice, IDXGISwapChain **ppSwapChain,
@@ -799,47 +732,35 @@ static HRESULT __stdcall Hooked_CreateSwapChainForComposition(IDXGIFactory2 *Thi
 // This hook should work in all variants, including the CreateSwapChain1
 // and CreateSwapChainForHwnd
 
+static bool HookDxgiVtblSlot(void **orig_fn_slot, void *target_fn, void *detour_fn, const char *label)
+{
+	if (*orig_fn_slot)
+		return true;
+
+	SIZE_T hook_id = 0;
+	const DWORD dwOsErr = cHookMgr.Hook(&hook_id, orig_fn_slot, target_fn, detour_fn, 0);
+	if (dwOsErr == ERROR_SUCCESS)
+		LogInfo("  Successfully installed %s hook.\n", label);
+	else
+		LogInfo("  *** Failed install %s hook.\n", label);
+	return dwOsErr == ERROR_SUCCESS && *orig_fn_slot != nullptr;
+}
+
 static bool HookFactory2CreateSwapChainMethods(IDXGIFactory2 *dxgiFactory)
 {
-	DWORD dwOsErr;
-	SIZE_T hook_id;
-
 	LogInfo("*** IDXGIFactory2 creating hooks for CreateSwapChain variants. \n");
 
-	if (!fnOrigCreateSwapChainForHwnd)
-	{
-		dwOsErr = cHookMgr.Hook(&hook_id, (void **)&fnOrigCreateSwapChainForHwnd,
-		                        lpvtbl_CreateSwapChainForHwnd(dxgiFactory), Hooked_CreateSwapChainForHwnd, 0);
-
-		if (dwOsErr == ERROR_SUCCESS)
-			LogInfo("  Successfully installed IDXGIFactory2->CreateSwapChainForHwnd hook.\n");
-		else
-			LogInfo("  *** Failed install IDXGIFactory2->CreateSwapChainForHwnd hook.\n");
-	}
-
-	if (!fnOrigCreateSwapChainForCoreWindow)
-	{
-		dwOsErr =
-		    cHookMgr.Hook(&hook_id, (void **)&fnOrigCreateSwapChainForCoreWindow,
-			              lpvtbl_CreateSwapChainForCoreWindow(dxgiFactory), Hooked_CreateSwapChainForCoreWindow, 0);
-
-		if (dwOsErr == ERROR_SUCCESS)
-			LogInfo("  Successfully installed IDXGIFactory2->CreateSwapChainForCoreWindow hook.\n");
-		else
-			LogInfo("  *** Failed install IDXGIFactory2->CreateSwapChainForCoreWindow hook.\n");
-	}
-
-	if (!fnOrigCreateSwapChainForComposition)
-	{
-		dwOsErr =
-		    cHookMgr.Hook(&hook_id, (void **)&fnOrigCreateSwapChainForComposition,
-			              lpvtbl_CreateSwapChainForComposition(dxgiFactory), Hooked_CreateSwapChainForComposition, 0);
-
-		if (dwOsErr == ERROR_SUCCESS)
-			LogInfo("  Successfully installed IDXGIFactory2->CreateSwapChainForComposition hook.\n");
-		else
-			LogInfo("  *** Failed install IDXGIFactory2->CreateSwapChainForComposition hook.\n");
-	}
+	HookDxgiVtblSlot(reinterpret_cast<void **>(&fnOrigCreateSwapChainForHwnd),
+	                 lpvtbl_CreateSwapChainForHwnd(dxgiFactory),
+	                 reinterpret_cast<void *>(Hooked_CreateSwapChainForHwnd), "IDXGIFactory2->CreateSwapChainForHwnd");
+	HookDxgiVtblSlot(reinterpret_cast<void **>(&fnOrigCreateSwapChainForCoreWindow),
+	                 lpvtbl_CreateSwapChainForCoreWindow(dxgiFactory),
+	                 reinterpret_cast<void *>(Hooked_CreateSwapChainForCoreWindow),
+	                 "IDXGIFactory2->CreateSwapChainForCoreWindow");
+	HookDxgiVtblSlot(reinterpret_cast<void **>(&fnOrigCreateSwapChainForComposition),
+	                 lpvtbl_CreateSwapChainForComposition(dxgiFactory),
+	                 reinterpret_cast<void *>(Hooked_CreateSwapChainForComposition),
+	                 "IDXGIFactory2->CreateSwapChainForComposition");
 
 	return fnOrigCreateSwapChainForHwnd && fnOrigCreateSwapChainForCoreWindow && fnOrigCreateSwapChainForComposition;
 }
@@ -921,17 +842,8 @@ static HRESULT __stdcall Hooked_CreateSwapChain(IDXGIFactory *This,
 static bool HookCreateSwapChain(IDXGIFactory *dxgiFactory)
 {
 	LogInfo("*** IDXGIFactory creating hook for CreateSwapChain. \n");
-
-	SIZE_T hook_id;
-	DWORD dwOsErr = cHookMgr.Hook(&hook_id, (void **)&fnOrigCreateSwapChain, lpvtbl_CreateSwapChain(dxgiFactory),
-	                              Hooked_CreateSwapChain, 0);
-
-	if (dwOsErr == ERROR_SUCCESS)
-		LogInfo("  Successfully installed IDXGIFactory->CreateSwapChain hook.\n");
-	else
-		LogInfo("  *** Failed install IDXGIFactory->CreateSwapChain hook.\n");
-
-	return dwOsErr == ERROR_SUCCESS && fnOrigCreateSwapChain != nullptr;
+	return HookDxgiVtblSlot(reinterpret_cast<void **>(&fnOrigCreateSwapChain), lpvtbl_CreateSwapChain(dxgiFactory),
+	                        reinterpret_cast<void *>(Hooked_CreateSwapChain), "IDXGIFactory->CreateSwapChain");
 }
 
 // -----------------------------------------------------------------------------
@@ -996,8 +908,8 @@ static void InstallFactorySwapChainHooks(void *factory)
 // CreateDXGIFactory2. Each entry point forwards through its own original
 // trampoline so external hooks and call expectations remain intact.
 
-template <typename InvokeOrigFn>
-static HRESULT InterceptCreateFactory(const char *apiName, REFIID riid, void **ppFactory, InvokeOrigFn &&invokeOrig)
+static HRESULT InterceptCreateFactory(const char *apiName, REFIID riid, void **ppFactory, HRESULT (*invokeOrig)(void *),
+                                      void *ctx)
 {
 	LogInfo("*** Hooked_%s called with riid: %s\n", apiName, NameFromIID(riid).c_str());
 
@@ -1008,7 +920,7 @@ static HRESULT InterceptCreateFactory(const char *apiName, REFIID riid, void **p
 	if (!G->bIntendedTargetExe)
 	{
 		LogInfo("   Not intended target exe, passing through to real DX\n");
-		return invokeOrig();
+		return invokeOrig(ctx);
 	}
 
 	// If allow_platform_update=0 was explicitly requested, refuse IDXGIFactory2.
@@ -1022,7 +934,7 @@ static HRESULT InterceptCreateFactory(const char *apiName, REFIID riid, void **p
 
 	// Call original factory, regardless of what they requested, to keep the
 	// same expected sequence from their perspective.  (Which includes refcounts)
-	HRESULT hr = invokeOrig();
+	HRESULT hr = invokeOrig(ctx);
 	if (FAILED(hr))
 	{
 		LogInfo("->failed with HRESULT=%x\n", hr);
@@ -1034,6 +946,14 @@ static HRESULT InterceptCreateFactory(const char *apiName, REFIID riid, void **p
 
 	LogInfo("  %s returned factory = %p, result = %x\n", apiName, ppFactory ? *ppFactory : nullptr, hr);
 	return hr;
+}
+
+template <typename InvokeOrigFn>
+static HRESULT InterceptCreateFactory(const char *apiName, REFIID riid, void **ppFactory, InvokeOrigFn &&invokeOrig)
+{
+	return InterceptCreateFactory(
+	    apiName, riid, ppFactory, [](void *ctx) -> HRESULT
+	    { return (*static_cast<std::remove_reference_t<InvokeOrigFn> *>(ctx))(); }, &invokeOrig);
 }
 
 // -----------------------------------------------------------------------------
@@ -1059,9 +979,8 @@ HRESULT __stdcall Hooked_CreateDXGIFactory1(REFIID riid, void **ppFactory1)
 }
 
 // We cannot statically initialise this, since the function doesn't exist until
-// Win 8.1, and refering to it would prevent the dynamic linker from loading us
-// on Win 7 (this warning is only applicable to the vs2015 branch with newer
-// Windows SDKs, since it is not possible to refer to this on the older SDK):
+// Win 8.1, and referring to it would prevent the dynamic linker from loading us
+// on Win 7.
 HRESULT(__stdcall *fnOrigCreateDXGIFactory2)(UINT Flags, REFIID riid, _Out_ void **ppFactory) = nullptr;
 
 HRESULT __stdcall Hooked_CreateDXGIFactory2(UINT Flags, REFIID riid, void **ppFactory2)
@@ -1069,146 +988,3 @@ HRESULT __stdcall Hooked_CreateDXGIFactory2(UINT Flags, REFIID riid, void **ppFa
 	return InterceptCreateFactory("CreateDXGIFactory2", riid, ppFactory2,
 	                              [&] { return fnOrigCreateDXGIFactory2(Flags, riid, ppFactory2); });
 }
-
-// -----------------------------------------------------------------------------
-
-// Some partly obsolete comments, but still maybe worthwhile as thoughts on DXGI.
-
-// The hooks need to be installed late, and cannot be installed during DLLMain, because
-// they need to be installed in the COM object vtable itself, and the order cannot be
-// defined that early.  Because the documentation says it's not viable at DLLMain time,
-// we'll install these hooks at InitD311() time, essentially the first call of D3D11.
-//
-// The piece we care about in DXGI is the swap chain, and we don't otherwise have a
-// good way to access it.  It can be created directly via DXGI, and not through
-// CreateDeviceAndSwapChain.
-//
-// Not certain, but it seems likely that we only need to hook a given instance of the
-// calls we want, because they are not true objects with attached vtables, they have
-// a non-standard vtable/indexing system, and the main differentiator is the object
-// passed in as 'this'.
-//
-// After much experimentation and study, it seems clear that we should use the in-proc
-// version of Deviare. I tried to see if Deviare2 would be a match, but they have a
-// funny event callback mechanism that requires an ATL object connection, and is not
-// really suited for same-process operations.  It's really built with separate
-// processes in mind.
-
-// For this object, we want to use the CINTERFACE, not the C++ interface.
-// The reason is that it allows us easy access to the COM object vtable, which
-// we need to hook in order to override the functions.  Once we include dxgi.h
-// it will be defined with C headers instead.
-//
-// This is a little odd, but it's the way that Detours hooks COM objects, and
-// thus it seems superior to the Nektra approach of groping the vtable directly
-// using constants and void* pointers.
-//
-// This is only used for .cpp file here, not the .h file, because otherwise other
-// units get compiled with this CINTERFACE, which wrecks their calling out.
-
-// -----------------------------------------------------------------------------
-// Functionality removed during refactoring.
-//
-// These are here, because our HackerDXGI is only HackerSwapChain now.
-// If we want these calls, we'll need to add further hooks here.
-
-//STDMETHODIMP HackerDXGIFactory::MakeWindowAssociation(THIS_
-//	HWND WindowHandle,
-//	UINT Flags)
-//{
-//	if (LogFile)
-//	{
-//		LogInfo("HackerDXGIFactory::MakeWindowAssociation(%s@%p) called with WindowHandle = %p, Flags = %x\n", type_name(this), this, WindowHandle, Flags);
-//		if (Flags) LogInfoNoNL("  Flags =");
-//		if (Flags & DXGI_MWA_NO_WINDOW_CHANGES) LogInfoNoNL(" DXGI_MWA_NO_WINDOW_CHANGES(no monitoring)");
-//		if (Flags & DXGI_MWA_NO_ALT_ENTER) LogInfoNoNL(" DXGI_MWA_NO_ALT_ENTER");
-//		if (Flags & DXGI_MWA_NO_PRINT_SCREEN) LogInfoNoNL(" DXGI_MWA_NO_PRINT_SCREEN");
-//		if (Flags) LogInfo("\n");
-//	}
-//
-//	if (G->SCREEN_ALLOW_COMMANDS && Flags)
-//	{
-//		LogInfo("  overriding Flags to allow all window commands\n");
-//
-//		Flags = 0;
-//	}
-//	HRESULT hr = mOrigFactory->MakeWindowAssociation(WindowHandle, Flags);
-//	LogInfo("  returns result = %x\n", hr);
-//
-//	return hr;
-//}
-//
-//
-
-//
-//static bool FilterRate(int rate)
-//{
-//	if (!G->FILTER_REFRESH[0]) return false;
-//	int i = 0;
-//	while (G->FILTER_REFRESH[i] && G->FILTER_REFRESH[i] != rate)
-//		++i;
-//	return G->FILTER_REFRESH[i] == 0;
-//}
-//
-//STDMETHODIMP HackerDXGIOutput::GetDisplayModeList(THIS_
-//	/* [in] */ DXGI_FORMAT EnumFormat,
-//	/* [in] */ UINT Flags,
-//	/* [annotation][out][in] */
-//	__inout  UINT *pNumModes,
-//	/* [annotation][out] */
-//	__out_ecount_part_opt(*pNumModes, *pNumModes)  DXGI_MODE_DESC *pDesc)
-//{
-//	LogInfo("HackerDXGIOutput::GetDisplayModeList(%s@%p) called\n", type_name(this), this);
-//
-//	HRESULT ret = mOrigOutput->GetDisplayModeList(EnumFormat, Flags, pNumModes, pDesc);
-//	if (ret == S_OK && pDesc)
-//	{
-//		for (UINT j = 0; j < *pNumModes; ++j)
-//		{
-//			int rate = pDesc[j].RefreshRate.Numerator / pDesc[j].RefreshRate.Denominator;
-//			if (FilterRate(rate))
-//			{
-//				LogInfo("  Skipping mode: width=%d, height=%d, refresh rate=%f\n", pDesc[j].Width, pDesc[j].Height,
-//					(float)pDesc[j].RefreshRate.Numerator / (float)pDesc[j].RefreshRate.Denominator);
-//				// ToDo: Does this work?  I have no idea why setting width and height to 8 would matter.
-//				pDesc[j].Width = 8; pDesc[j].Height = 8;
-//			}
-//			else
-//			{
-//				LogInfo("  Mode detected: width=%d, height=%d, refresh rate=%f\n", pDesc[j].Width, pDesc[j].Height,
-//					(float)pDesc[j].RefreshRate.Numerator / (float)pDesc[j].RefreshRate.Denominator);
-//			}
-//		}
-//	}
-//
-//	return ret;
-//}
-//
-//STDMETHODIMP HackerDXGIOutput::FindClosestMatchingMode(THIS_
-//	/* [annotation][in] */
-//	__in  const DXGI_MODE_DESC *pModeToMatch,
-//	/* [annotation][out] */
-//	__out  DXGI_MODE_DESC *pClosestMatch,
-//	/* [annotation][in] */
-//	__in_opt  IUnknown *pConcernedDevice)
-//{
-//	if (pModeToMatch) LogInfo("HackerDXGIOutput::FindClosestMatchingMode(%s@%p) called: width=%d, height=%d, refresh rate=%f\n", type_name(this), this,
-//		pModeToMatch->Width, pModeToMatch->Height, (float)pModeToMatch->RefreshRate.Numerator / (float)pModeToMatch->RefreshRate.Denominator);
-//
-//	HRESULT hr = mOrigOutput->FindClosestMatchingMode(pModeToMatch, pClosestMatch, pConcernedDevice);
-//
-//	if (pClosestMatch && G->SCREEN_REFRESH >= 0)
-//	{
-//		pClosestMatch->RefreshRate.Numerator = G->SCREEN_REFRESH;
-//		pClosestMatch->RefreshRate.Denominator = 1;
-//	}
-//	if (pClosestMatch && G->SCREEN_WIDTH >= 0) pClosestMatch->Width = G->SCREEN_WIDTH;
-//	if (pClosestMatch && G->SCREEN_HEIGHT >= 0) pClosestMatch->Height = G->SCREEN_HEIGHT;
-//	if (pClosestMatch) LogInfo("  returning width=%d, height=%d, refresh rate=%f\n",
-//		pClosestMatch->Width, pClosestMatch->Height, (float)pClosestMatch->RefreshRate.Numerator / (float)pClosestMatch->RefreshRate.Denominator);
-//
-//	LogInfo("  returns hr=%x\n", hr);
-//	return hr;
-//}
-//
-//
