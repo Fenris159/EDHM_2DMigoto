@@ -57,35 +57,32 @@ class HackerDevice : public ID3D11Device1
 	HackerSwapChain *mHackerSwapChain{};
 
 	// Utility routines
+	using CreateOrigShaderFn = HRESULT (*)(ID3D11Device1 *, const void *, SIZE_T, ID3D11ClassLinkage *,
+	                                       ID3D11DeviceChild **);
+
 	char *_ReplaceShaderFromShaderFixes(UINT64 hash, const wchar_t *shaderType, const void *pShaderBytecode,
 	                                    SIZE_T BytecodeLength, SIZE_T &pCodeSize, string &foundShaderModel,
 	                                    FILETIME &timeStamp, wstring &headerLine, const char *overrideShaderModel);
 
-	template <class ID3D11Shader, HRESULT (__stdcall ID3D11Device::*OrigCreateShader)(
-	                                  THIS_ __in const void *pShaderBytecode, __in SIZE_T BytecodeLength,
-	                                  __in_opt ID3D11ClassLinkage *pClassLinkage, __out_opt ID3D11Shader **ppShader)>
 	HRESULT ReplaceShaderFromShaderFixes(UINT64 hash, const void *pShaderBytecode, SIZE_T BytecodeLength,
-	                                     ID3D11ClassLinkage *pClassLinkage, ID3D11Shader **ppShader,
-	                                     const wchar_t *shaderType);
+	                                     ID3D11ClassLinkage *pClassLinkage, ID3D11DeviceChild **ppShader,
+	                                     const wchar_t *shaderType, CreateOrigShaderFn origCreate);
 
-	template <class ID3D11Shader, HRESULT (__stdcall ID3D11Device::*OrigCreateShader)(
-	                                  THIS_ __in const void *pShaderBytecode, __in SIZE_T BytecodeLength,
-	                                  __in_opt ID3D11ClassLinkage *pClassLinkage, __out_opt ID3D11Shader **ppShader)>
 	HRESULT ProcessShaderNotFoundInShaderFixes(UINT64 hash, const void *pShaderBytecode, SIZE_T BytecodeLength,
-	                                           ID3D11ClassLinkage *pClassLinkage, ID3D11Shader **ppShader,
-	                                           const wchar_t *shaderType);
+	                                           ID3D11ClassLinkage *pClassLinkage, ID3D11DeviceChild **ppShader,
+	                                           const wchar_t *shaderType, CreateOrigShaderFn origCreate);
 
 	bool NeedOriginalShader(UINT64 hash);
 
-	template <class ID3D11Shader, HRESULT (__stdcall ID3D11Device::*OrigCreateShader)(
-	                                  THIS_ __in const void *pShaderBytecode, __in SIZE_T BytecodeLength,
-	                                  __in_opt ID3D11ClassLinkage *pClassLinkage, __out_opt ID3D11Shader **ppShader)>
-	void KeepOriginalShader(UINT64 hash, const wchar_t *shaderType, ID3D11Shader *pShader, const void *pShaderBytecode,
-	                        SIZE_T BytecodeLength, ID3D11ClassLinkage *pClassLinkage);
+	void KeepOriginalShader(UINT64 hash, const wchar_t *shaderType, ID3D11DeviceChild *pShader,
+	                        const void *pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage *pClassLinkage,
+	                        CreateOrigShaderFn origCreate);
 
 	void CreatePinkHuntingResources();
 
-	// Templates of nearly identical functions
+	HRESULT CreateShaderImpl(const void *pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage *pClassLinkage,
+	                         ID3D11DeviceChild **ppShader, const wchar_t *shaderType, CreateOrigShaderFn origCreate);
+
 	template <class ID3D11Shader, HRESULT (__stdcall ID3D11Device::*OrigCreateShader)(
 	                                  THIS_ __in const void *pShaderBytecode, __in SIZE_T BytecodeLength,
 	                                  __in_opt ID3D11ClassLinkage *pClassLinkage, __out_opt ID3D11Shader **ppShader)>
@@ -98,6 +95,13 @@ class HackerDevice : public ID3D11Device1
 	                          __in_opt ID3D11ClassLinkage *pClassLinkage,
 	                          /* [annotation] */
 	                          __out_opt ID3D11Shader **ppShader, const wchar_t *shaderType);
+
+	template <typename ContextT, auto OrigGetImmediate>
+	void GetImmediateContextImpl(const char *methodName, const char *missingContextLabel, bool logInfoLevel,
+	                             ContextT **ppImmediateContext);
+
+	template <typename ContextT, auto OrigCreateDeferred>
+	HRESULT CreateDeferredContextImpl(const char *methodName, UINT ContextFlags, ContextT **ppDeferredContext);
 
   public:
 	ID3D11Texture1D *mIniTexture;

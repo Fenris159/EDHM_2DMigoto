@@ -155,16 +155,23 @@ class HackerContext : public ID3D11DeviceContext1
 	void AfterDraw(DrawContext &data);
 	bool BeforeDispatch(DispatchContext *context);
 	void AfterDispatch(DispatchContext *context);
-	template <class ID3D11Shader,
-	          void (__stdcall ID3D11DeviceContext::*GetShaderVS2013BUGWORKAROUND)(ID3D11Shader **,
-	                                                                              ID3D11ClassInstance **, UINT *),
-	          void (__stdcall ID3D11DeviceContext::*SetShaderVS2013BUGWORKAROUND)(ID3D11Shader *,
-	                                                                              ID3D11ClassInstance *const *, UINT),
-	          HRESULT (__stdcall ID3D11Device::*CreateShader)(const void *, SIZE_T, ID3D11ClassLinkage *,
-	                                                          ID3D11Shader **)>
-	void DeferredShaderReplacement(ID3D11DeviceChild *shader, UINT64 hash, const wchar_t *shader_type);
+	struct DeferredShaderStageOps
+	{
+		void (*get_shader)(ID3D11DeviceContext1 *, ID3D11DeviceChild **, ID3D11ClassInstance **, UINT *);
+		void (*set_shader)(ID3D11DeviceContext1 *, ID3D11DeviceChild *, ID3D11ClassInstance *const *, UINT);
+		HRESULT (*create_shader)(ID3D11Device1 *, const void *, SIZE_T, ID3D11ClassLinkage *, ID3D11DeviceChild **);
+	};
+	template <typename ShaderT,
+	          void (STDMETHODCALLTYPE ID3D11DeviceContext::*GetFn)(ShaderT **, ID3D11ClassInstance **, UINT *),
+	          void (STDMETHODCALLTYPE ID3D11DeviceContext::*SetFn)(ShaderT *, ID3D11ClassInstance *const *, UINT),
+	          HRESULT (STDMETHODCALLTYPE ID3D11Device::*CreateFn)(const void *, SIZE_T, ID3D11ClassLinkage *,
+	                                                              ShaderT **)>
+	static constexpr DeferredShaderStageOps MakeDeferredShaderStageOps() noexcept;
+	void DeferredShaderReplacement(ID3D11DeviceChild *shader, UINT64 hash, const wchar_t *shader_type,
+	                               const DeferredShaderStageOps &ops);
 	void DeferredShaderReplacementBeforeDraw();
 	void DeferredShaderReplacementBeforeDispatch();
+	void RecordRenderTargetsAndDepth(UINT num_rtvs, ID3D11RenderTargetView *const *rtvs, ID3D11DepthStencilView *dsv);
 	bool ExpandRegionCopy(ID3D11Resource *pDstResource, UINT DstX, UINT DstY, ID3D11Resource *pSrcResource,
 	                      const D3D11_BOX *pSrcBox, UINT *replaceDstX, D3D11_BOX *replaceBox);
 	bool MapDenyCPURead(ID3D11Resource *pResource, UINT Subresource, D3D11_MAP MapType, UINT MapFlags,

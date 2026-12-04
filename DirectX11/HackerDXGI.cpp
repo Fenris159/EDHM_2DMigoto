@@ -438,30 +438,20 @@ STDMETHODIMP HackerSwapChain::QueryInterface(THIS_
 	// entire wrapping strategy.  If the object we've wrapped is a superclass of the
 	// object they desire, the vtable is not going to match.
 
+	// Return IDXGISwapChain2/3/4 without wrapping so HDR color space, HDR10
+	// metadata (SetHDRMetaData), and DXGI 1.3-1.5 pipelines work natively.
+	// Known limitation: Present/Present1 calls made directly through these
+	// unwrapped pointers bypass HackerSwapChain::Present.
+	const char *unwrapped_swapchain_name = nullptr;
 	if (riid == __uuidof(IDXGISwapChain2))
+		unwrapped_swapchain_name = "IDXGISwapChain2";
+	else if (riid == __uuidof(IDXGISwapChain3))
+		unwrapped_swapchain_name = "IDXGISwapChain3";
+	else if (riid == __uuidof(IDXGISwapChain4))
+		unwrapped_swapchain_name = "IDXGISwapChain4";
+	if (unwrapped_swapchain_name)
 	{
-		// Return interface without wrapper to support Endfield's pipeline.
-		LogInfo("  return IDXGISwapChain2 interface (%p) without wrapper.\n", ppvObject);
-		LogInfo("  returns result = %x for %p\n", hr, ppvObject);
-		return hr;
-	}
-	if (riid == __uuidof(IDXGISwapChain3))
-	{
-		// Return interface without wrapper to support HDR color space setup.
-		LogInfo("  return IDXGISwapChain3 interface (%p) without wrapper.\n", ppvObject);
-		LogInfo("  returns result = %x for %p\n", hr, ppvObject);
-		return hr;
-	}
-	if (riid == __uuidof(IDXGISwapChain4))
-	{
-		// Return interface without wrapper to support HDR10 metadata (SetHDRMetaData)
-		// and modern DXGI 1.5 consumers, matching IDXGISwapChain2 and IDXGISwapChain3.
-		// Known limitation: like IDXGISwapChain2/3, Present/Present1 calls made
-		// directly through this unwrapped pointer bypass HackerSwapChain::Present
-		// (RunFrameActions, overlay, and pre/post-present command lists); games that
-		// present via IDXGISwapChain/IDXGISwapChain1 and only QI IDXGISwapChain4 for
-		// metadata or color-space setup are unaffected.
-		LogInfo("  return IDXGISwapChain4 interface (%p) without wrapper.\n", ppvObject);
+		LogInfo("  return %s interface (%p) without wrapper.\n", unwrapped_swapchain_name, ppvObject);
 		LogInfo("  returns result = %x for %p\n", hr, ppvObject);
 		return hr;
 	}
@@ -629,7 +619,7 @@ STDMETHODIMP HackerSwapChain::GetDevice(
 	         NameFromIID(riid).c_str());
 
 	HRESULT hr = mOrigSwapChain1->GetDevice(riid, ppDevice);
-	LogDebug("  returns result = %x, handle = %p\n", hr, *ppDevice);
+	LogDebug("  returns result = %x, handle = %p\n", hr, ppDevice ? *ppDevice : nullptr);
 	return hr;
 }
 
@@ -924,7 +914,7 @@ STDMETHODIMP HackerSwapChain::GetRestrictToOutput(THIS_
 {
 	LogInfo("HackerSwapChain::GetRestrictToOutput(%s@%p) called\n", type_name(this), this);
 	HRESULT hr = mOrigSwapChain1->GetRestrictToOutput(ppRestrictToOutput);
-	LogInfo("  returns result = %x, handle = %p\n", hr, *ppRestrictToOutput);
+	LogInfo("  returns result = %x, handle = %p\n", hr, ppRestrictToOutput ? *ppRestrictToOutput : nullptr);
 	return hr;
 }
 
@@ -1044,19 +1034,27 @@ void HackerUpscalingSwapChain::CreateRenderTarget(DXGI_SWAP_CHAIN_DESC *pFakeSwa
 		IDXGISwapChain *swapChain = nullptr;
 		{
 			const ScopedHookingQuirkProtection quirk_protection;
-			pFactory->CreateSwapChain(mHackerDevice->GetPossiblyHookedOrigDevice1(), pFakeSwapChainDesc, &swapChain);
+			hr = pFactory->CreateSwapChain(mHackerDevice->GetPossiblyHookedOrigDevice1(), pFakeSwapChainDesc,
+			                               &swapChain);
 		}
 
 		pFactory->Release();
 
-		HRESULT res = swapChain->QueryInterface(IID_PPV_ARGS(&mFakeSwapChain1));
-		if (SUCCEEDED(res))
-			swapChain->Release();
-		else
-			mFakeSwapChain1 = reinterpret_cast<IDXGISwapChain1 *>(swapChain);
-
-		// restore old state in case fall back is required ToDo: Unlikely needed now.
+		// restore old state in case fall back is required
 		pFakeSwapChainDesc->Flags = flagBackup;
+
+		if (SUCCEEDED(hr) && swapChain)
+		{
+			HRESULT res = swapChain->QueryInterface(IID_PPV_ARGS(&mFakeSwapChain1));
+			if (SUCCEEDED(res))
+				swapChain->Release();
+			else
+				mFakeSwapChain1 = reinterpret_cast<IDXGISwapChain1 *>(swapChain);
+		}
+		else if (SUCCEEDED(hr))
+		{
+			hr = E_POINTER;
+		}
 	}
 	break;
 	default:
