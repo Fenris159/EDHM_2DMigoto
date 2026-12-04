@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <type_traits>
 #include <vector>
@@ -15,7 +16,9 @@
 //     INIT_ONCE (InitOnceExecuteOnce) plus an acquire/release installed flag.
 //   - SnapshotVtable: safe vtable copy bounded by BaseVtbl when the derived
 //     interface (e.g. ID3D11Device1 / ID3D11DeviceContext1) is unavailable.
-//   - HookedInterfaceMap: SRWLOCK-protected original->wrapper mapping with an
+//   - ReentrantSrwLock / SharedHookedInterfaceLock: shared reader-writer lock
+//     supporting concurrent shared lookups and re-entrant exclusive retirement.
+//   - HookedInterfaceMap: lock-protected original->wrapper mapping with an
 //     inline fast table so hot-path lookups avoid hashing and heap indirection.
 //   - ComVtblMemberTraits: STDMETHODCALLTYPE-preserving detour and trampoline
 //     thunks generated directly from CINTERFACE vtable member pointers.
@@ -73,10 +76,119 @@ class VtableHookOnce
 	std::atomic<bool> installed_{false};
 };
 
+// Reader-writer lock that stays concurrent on shared lookups while allowing
+// the exclusive owner thread to re-enter both shared and exclusive acquisitions
+// (e.g. when orig_vtable.Release internally invokes another hooked COM method
+// on the same thread). Trivially destructible so process-exit releases remain
+// safe after CRT teardown.
+class ReentrantSrwLock
+{
+  public:
+	constexpr ReentrantSrwLock() noexcept = default;
+	ReentrantSrwLock(const ReentrantSrwLock &) = delete;
+	ReentrantSrwLock &operator=(const ReentrantSrwLock &) = delete;
+	ReentrantSrwLock(ReentrantSrwLock &&) = delete;
+	ReentrantSrwLock &operator=(ReentrantSrwLock &&) = delete;
+
+	void LockShared() noexcept
+	{
+		if (owner_thread_.load(std::memory_order_relaxed) == GetCurrentThreadId())
+		{
+			++exclusive_depth_;
+			return;
+		}
+		AcquireSRWLockShared(&lock_);
+	}
+
+	void UnlockShared() noexcept
+	{
+		if (owner_thread_.load(std::memory_order_relaxed) == GetCurrentThreadId())
+		{
+			--exclusive_depth_;
+			return;
+		}
+		ReleaseSRWLockShared(&lock_);
+	}
+
+	void LockExclusive() noexcept
+	{
+		const DWORD tid = GetCurrentThreadId();
+		if (owner_thread_.load(std::memory_order_relaxed) == tid)
+		{
+			++exclusive_depth_;
+			return;
+		}
+		AcquireSRWLockExclusive(&lock_);
+		owner_thread_.store(tid, std::memory_order_relaxed);
+		exclusive_depth_ = 1;
+	}
+
+	void UnlockExclusive() noexcept
+	{
+		if (--exclusive_depth_ == 0)
+		{
+			owner_thread_.store(0, std::memory_order_relaxed);
+			ReleaseSRWLockExclusive(&lock_);
+		}
+	}
+
+	class SharedGuard
+	{
+	  public:
+		explicit SharedGuard(ReentrantSrwLock &lock) noexcept : lock_(lock)
+		{
+			lock_.LockShared();
+		}
+		~SharedGuard()
+		{
+			lock_.UnlockShared();
+		}
+		SharedGuard(const SharedGuard &) = delete;
+		SharedGuard &operator=(const SharedGuard &) = delete;
+
+	  private:
+		ReentrantSrwLock &lock_;
+	};
+
+	class ExclusiveGuard
+	{
+	  public:
+		explicit ExclusiveGuard(ReentrantSrwLock &lock) noexcept : lock_(lock)
+		{
+			lock_.LockExclusive();
+		}
+		~ExclusiveGuard()
+		{
+			lock_.UnlockExclusive();
+		}
+		ExclusiveGuard(const ExclusiveGuard &) = delete;
+		ExclusiveGuard &operator=(const ExclusiveGuard &) = delete;
+
+	  private:
+		ReentrantSrwLock &lock_;
+	};
+
+  private:
+	SRWLOCK lock_ = SRWLOCK_INIT;
+	std::atomic<DWORD> owner_thread_{0};
+	uint32_t exclusive_depth_ = 0;
+};
+
+static_assert(std::is_trivially_destructible_v<ReentrantSrwLock>,
+              "ReentrantSrwLock must remain trivially destructible for shutdown safety");
+
+// Single lock shared by HookedDevice and HookedContext so cross-interface
+// re-entry during orig_vtable.Release cannot form an AB/BA lock-order cycle.
+inline ReentrantSrwLock &SharedHookedInterfaceLock() noexcept
+{
+	static ReentrantSrwLock lock;
+	return lock;
+}
+
 class HookedInterfaceMap
 {
   public:
-	HookedInterfaceMap() = default;
+	explicit HookedInterfaceMap(ReentrantSrwLock &lock) noexcept : lock_(lock) {}
 	HookedInterfaceMap(const HookedInterfaceMap &) = delete;
 	HookedInterfaceMap &operator=(const HookedInterfaceMap &) = delete;
 	HookedInterfaceMap(HookedInterfaceMap &&) = delete;
@@ -84,7 +196,7 @@ class HookedInterfaceMap
 
 	void Insert(void *orig, void *wrapper)
 	{
-		const ExclusiveGuard guard(lock_);
+		const ReentrantSrwLock::ExclusiveGuard guard(lock_);
 		for (size_t i = 0; i < inline_count_; ++i)
 		{
 			if (inline_entries_[i].orig == orig)
@@ -109,7 +221,7 @@ class HookedInterfaceMap
 
 	void *Lookup(void *orig) const noexcept
 	{
-		const SharedGuard guard(lock_);
+		const ReentrantSrwLock::SharedGuard guard(lock_);
 		for (size_t i = 0; i < inline_count_; ++i)
 		{
 			if (inline_entries_[i].orig == orig)
@@ -128,7 +240,32 @@ class HookedInterfaceMap
 
 	void EraseByWrapper(void *wrapper) noexcept
 	{
-		const ExclusiveGuard guard(lock_);
+		const ReentrantSrwLock::ExclusiveGuard guard(lock_);
+		EraseByWrapperLocked(wrapper);
+	}
+
+	// Execute the underlying COM Release and erase all entries for wrapper
+	// under the same exclusive lock so another thread allocating a new COM
+	// object at the freed address cannot look up and dispatch to the retiring
+	// wrapper before erasure completes.
+	template <typename ReleaseFn> ULONG ReleaseAndRetire(void *wrapper, ReleaseFn &&release_fn)
+	{
+		const ReentrantSrwLock::ExclusiveGuard guard(lock_);
+		const ULONG ref = release_fn();
+		if (ref == 0)
+			EraseByWrapperLocked(wrapper);
+		return ref;
+	}
+
+  private:
+	struct Entry
+	{
+		void *orig = nullptr;
+		void *wrapper = nullptr;
+	};
+
+	void EraseByWrapperLocked(void *wrapper) noexcept
+	{
 		for (size_t i = 0; i < inline_count_;)
 		{
 			if (inline_entries_[i].wrapper == wrapper)
@@ -150,51 +287,8 @@ class HookedInterfaceMap
 		}
 	}
 
-  private:
-	struct Entry
-	{
-		void *orig = nullptr;
-		void *wrapper = nullptr;
-	};
-
-	class SharedGuard
-	{
-	  public:
-		explicit SharedGuard(SRWLOCK &lock) noexcept : lock_(lock)
-		{
-			AcquireSRWLockShared(&lock_);
-		}
-		~SharedGuard()
-		{
-			ReleaseSRWLockShared(&lock_);
-		}
-		SharedGuard(const SharedGuard &) = delete;
-		SharedGuard &operator=(const SharedGuard &) = delete;
-
-	  private:
-		SRWLOCK &lock_;
-	};
-
-	class ExclusiveGuard
-	{
-	  public:
-		explicit ExclusiveGuard(SRWLOCK &lock) noexcept : lock_(lock)
-		{
-			AcquireSRWLockExclusive(&lock_);
-		}
-		~ExclusiveGuard()
-		{
-			ReleaseSRWLockExclusive(&lock_);
-		}
-		ExclusiveGuard(const ExclusiveGuard &) = delete;
-		ExclusiveGuard &operator=(const ExclusiveGuard &) = delete;
-
-	  private:
-		SRWLOCK &lock_;
-	};
-
 	static constexpr size_t kInlineCapacity = 16;
-	mutable SRWLOCK lock_ = SRWLOCK_INIT;
+	ReentrantSrwLock &lock_;
 	size_t inline_count_ = 0;
 	Entry inline_entries_[kInlineCapacity]{};
 	std::vector<Entry> overflow_;

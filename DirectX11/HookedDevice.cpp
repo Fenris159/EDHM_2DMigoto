@@ -44,7 +44,7 @@ struct ID3D11Device1Trampoline
 	ID3D11Device1 *hacker_this;
 };
 
-HookedInterfaceMap device_map;
+HookedInterfaceMap device_map(SharedHookedInterfaceLock());
 VtableHookOnce hooks_once;
 std::atomic<bool> hooks_rollback_incomplete{false};
 
@@ -54,14 +54,12 @@ ULONG STDMETHODCALLTYPE TrampolineRelease(ID3D11Device1 *This)
 	ID3D11Device1 *orig_this = trampoline->orig_this;
 	ID3D11Device1 *hacker_this = trampoline->hacker_this;
 
-	const ULONG ref = orig_vtable.Release(orig_this);
+	// Serialize orig_vtable.Release + erasure against concurrent Lookup() so a
+	// thread reusing orig_this's address cannot dispatch to the retiring wrapper,
+	// while releasing the lock before HackerDevice::Release runs teardown.
+	const ULONG ref = device_map.ReleaseAndRetire(hacker_this, [orig_this] { return orig_vtable.Release(orig_this); });
 	if (!ref)
-	{
-		// Erase while hacker_this is still live inside HackerDevice::Release
-		// (before delete this), never holding device_map's lock across Release.
-		device_map.EraseByWrapper(hacker_this);
 		delete trampoline;
-	}
 
 	return ref;
 }
