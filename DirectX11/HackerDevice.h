@@ -125,6 +125,10 @@ class HackerDevice : public ID3D11Device1
 	ID3D11DeviceContext1 *GetPassThroughOrigContext1();
 	IUnknown *GetIUnknown();
 	void HookDevice();
+	bool IsHooked() const noexcept
+	{
+		return mOrigDevice1 != mRealOrigDevice1;
+	}
 	TypedUavLoadGuard &GetTypedUavGuard() noexcept
 	{
 		return mTypedUavGuard;

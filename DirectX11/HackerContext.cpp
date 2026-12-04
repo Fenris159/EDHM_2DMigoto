@@ -1441,8 +1441,8 @@ HackerContext::GetDevice(THIS_
 	// any side-effects (including ref counting) are activated.
 	mOrigContext1->GetDevice(ppDevice);
 
-	// Return our wrapped device though.
-	if (!(G->enable_hooks & EnableHooks::DEVICE))
+	// Return our wrapped device when the device is not hooked.
+	if (ppDevice && mHackerDevice && !mHackerDevice->IsHooked())
 		*ppDevice = mHackerDevice;
 }
 

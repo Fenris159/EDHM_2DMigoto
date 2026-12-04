@@ -479,6 +479,8 @@ void HackerDevice::HookDevice()
 	ID3D11Device1 *trampoline = hook_device(mOrigDevice1, this, has_device1);
 	if (trampoline)
 		mOrigDevice1 = trampoline;
+	else
+		LogInfo("  HookDevice failed; falling back to HackerDevice wrapper %p\n", this);
 	mTypedUavGuard.SetPassThroughDevice(mOrigDevice1);
 }
 
@@ -1649,7 +1651,7 @@ HRESULT STDMETHODCALLTYPE HackerDevice::QueryInterface(
 
 	if (riid == __uuidof(ID3D11Device))
 	{
-		if (!(G->enable_hooks & EnableHooks::DEVICE))
+		if (!IsHooked())
 		{
 			// If we are hooking we don't return the wrapped device
 			*ppvObject = this;
@@ -1685,7 +1687,7 @@ HRESULT STDMETHODCALLTYPE HackerDevice::QueryInterface(
 			return E_NOINTERFACE;
 		}
 
-		if (!(G->enable_hooks & EnableHooks::DEVICE))
+		if (!IsHooked())
 		{
 			// If we are hooking we don't return the wrapped device
 			*ppvObject = this;

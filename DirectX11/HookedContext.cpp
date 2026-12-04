@@ -50,7 +50,7 @@ struct ID3D11DeviceContext1Trampoline
 	ID3D11DeviceContext1 *hacker_this;
 };
 
-HookedInterfaceMap context_map;
+HookedInterfaceMap context_map(SharedHookedInterfaceLock());
 VtableHookOnce hooks_once;
 std::atomic<bool> hooks_rollback_incomplete{false};
 
@@ -60,15 +60,12 @@ ULONG STDMETHODCALLTYPE TrampolineRelease(ID3D11DeviceContext1 *This)
 	ID3D11DeviceContext1 *orig_this = trampoline->orig_this;
 	ID3D11DeviceContext1 *hacker_this = trampoline->hacker_this;
 
-	const ULONG ref = orig_vtable.Release(orig_this);
+	// Serialize orig_vtable.Release + alias erasure against concurrent Lookup()
+	// so a thread reusing orig_this's address cannot dispatch to the retiring
+	// wrapper, while releasing the lock before HackerContext::Release teardown.
+	const ULONG ref = context_map.ReleaseAndRetire(hacker_this, [orig_this] { return orig_vtable.Release(orig_this); });
 	if (!ref)
-	{
-		// Erase primary and QI alias entries while hacker_this is still live
-		// inside HackerContext::Release (before delete this), never holding
-		// context_map's lock across Release.
-		context_map.EraseByWrapper(hacker_this);
 		delete trampoline;
-	}
 
 	return ref;
 }

@@ -621,7 +621,7 @@ static HackerDevice *wrap_d3d11_device_and_context(ID3D11Device **ppDevice, ID3D
 
 		if (G->enable_hooks & EnableHooks::DEVICE)
 			deviceWrap->HookDevice();
-		else if (ppDevice)
+		if (ppDevice && !deviceWrap->IsHooked())
 			*ppDevice = deviceWrap;
 		LogInfo("  HackerDevice %p created to wrap %p\n", deviceWrap, origDevice1);
 
