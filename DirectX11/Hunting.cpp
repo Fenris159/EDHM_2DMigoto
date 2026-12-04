@@ -2002,28 +2002,6 @@ static void MarkRenderTarget(HackerDevice *device, void *private_data [[maybe_un
 	LeaveCriticalSection(&G->mCriticalSection);
 }
 
-static void TuneUp(HackerDevice *device [[maybe_unused]], void *private_data)
-{
-	auto index = (intptr_t)private_data;
-
-	if (G->hunting != HUNTING_MODE_ENABLED)
-		return;
-
-	G->gTuneValue[index] += G->gTuneStep;
-	LogInfo("> Value %Ii tuned to %f\n", index + 1, G->gTuneValue[index]);
-}
-
-static void TuneDown(HackerDevice *device [[maybe_unused]], void *private_data)
-{
-	auto index = (intptr_t)private_data;
-
-	if (G->hunting != HUNTING_MODE_ENABLED)
-		return;
-
-	G->gTuneValue[index] -= G->gTuneStep;
-	LogInfo("> Value %Ii tuned to %f\n", index + 1, G->gTuneValue[index]);
-}
-
 // Start with a fresh set of shaders in the scene - either called explicitly
 // via keypress, or after no hunting for 1 minute (see comment in RunFrameActions)
 // Caller must have taken G->mCriticalSection (if enabled)
@@ -2099,7 +2077,6 @@ static void ToggleHunting(HackerDevice *device [[maybe_unused]], void *private_d
 
 void ParseHuntingSection()
 {
-	intptr_t i;
 	wchar_t buf[MAX_PATH];
 	int repeat = 8;
 	int noRepeat = 0;
@@ -2228,18 +2205,6 @@ void ParseHuntingSection()
 	// Quick hacks to see if DX11 features that we only have limited support for are responsible for anything important:
 	RegisterIniKeyBinding(L"Hunting", L"kill_deferred", DisableDeferred, EnableDeferred, noRepeat, nullptr);
 
-	G->ENABLE_TUNE = GetIniBool(L"Hunting", L"tune_enable", false, nullptr);
-	G->gTuneStep = GetIniFloat(L"Hunting", L"tune_step", 1.0f, nullptr);
-
-	for (i = 0; i < 4; i++)
-	{
-		_snwprintf(buf, 16, L"tune%Ii_up", i + 1);
-		RegisterIniKeyBinding(L"Hunting", buf, TuneUp, nullptr, repeat, (void *)i);
-
-		_snwprintf(buf, 16, L"tune%Ii_down", i + 1);
-		RegisterIniKeyBinding(L"Hunting", buf, TuneDown, nullptr, repeat, (void *)i);
-	}
-
 	G->verbose_overlay = GetIniBool(L"Hunting", L"verbose_overlay", false, nullptr);
 }
 
@@ -2270,13 +2235,6 @@ void RegisterVisitedVertexBufferNoLock(uint32_t hash, uint32_t slot_id)
 	G->mVisitedVertexBuffers.insert(hash);
 	if (G->overlay_buffer_hash_lifetime >= 0)
 		G->mVisitedVertexBuffersLastSeenFrame[hash] = G->frame_no;
-}
-
-void RegisterVisitedVertexBuffer(uint32_t hash, uint32_t slot_id)
-{
-	EnterCriticalSectionPretty(&G->mCriticalSection);
-	RegisterVisitedVertexBufferNoLock(hash, slot_id);
-	LeaveCriticalSection(&G->mCriticalSection);
 }
 
 static void PurgeStaleBuffers(std::set<uint32_t> *hashes, std::unordered_map<uint32_t, unsigned> *lastSeenFrames,

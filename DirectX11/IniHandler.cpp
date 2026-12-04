@@ -4972,7 +4972,6 @@ static void LoadConfigFromDirectoryInternal(const wchar_t *dir, HackerDevice *de
 	ParseIniFile(iniFile);
 	InsertBuiltInIniSections();
 
-	G->gLogInput = GetIniBool(L"Logging", L"input", false, nullptr);
 	gLogDebug = GetIniBool(L"Logging", L"debug", false, nullptr);
 	if (gLogDebug)
 		LogInfo("  debug=1 (VERBOSE: FrameAnalysis/context spam - do not leave on for long sessions)\n");
@@ -5011,8 +5010,6 @@ static void LoadConfigFromDirectoryInternal(const wchar_t *dir, HackerDevice *de
 	debugger = GetIniInt(L"Logging", L"crash", false, nullptr);
 	if (debugger)
 		install_crash_handler(debugger);
-
-	G->dump_all_profiles = GetIniBool(L"Logging", L"dump_all_profiles", false, nullptr);
 
 	if (GetIniBool(L"Logging", L"debug_locks", false, nullptr))
 		enable_lock_dependency_checks();
@@ -5065,7 +5062,6 @@ static void LoadConfigFromDirectoryInternal(const wchar_t *dir, HackerDevice *de
 		if (G->enable_hooks & EnableHooks::DEPRECATED)
 			LogOverlay(LOG_NOTICE, "Deprecated hook options: Please remove \"except\" and \"skip\" options\n");
 	}
-	G->enable_check_interface = GetIniBool(L"System", L"allow_check_interface", false, nullptr);
 	G->enable_create_device = GetIniInt(L"System", L"allow_create_device", 0, nullptr);
 	G->enable_platform_update = GetIniBool(L"System", L"allow_platform_update", true, nullptr);
 	// Future work: Enable this by default if wider testing goes well:
@@ -5074,7 +5070,6 @@ static void LoadConfigFromDirectoryInternal(const wchar_t *dir, HackerDevice *de
 	// wine_compat: -1 auto (default), 0 off, 1 force on. Under Wine/Proton the
 	// auto profile disables load_library_redirect and foreground checks that
 	// commonly break EDHM -> DXVK chaining and key/reload handling.
-	G->running_under_wine = DetectWineEnvironment();
 	G->wine_compat = GetIniInt(L"System", L"wine_compat", -1, nullptr);
 	if (G->wine_compat < -1)
 		G->wine_compat = -1;
@@ -5157,17 +5152,9 @@ static void LoadConfigFromDirectoryInternal(const wchar_t *dir, HackerDevice *de
 	G->SCREEN_UPSCALING = GetIniInt(L"Device", L"upscaling", 0, nullptr);
 	G->UPSCALE_MODE = GetIniInt(L"Device", L"upscale_mode", 0, nullptr);
 
-	if (GetIniStringAndLog(L"Device", L"filter_refresh_rate", nullptr, setting, MAX_PATH))
-	{
-		swscanf_s(setting, L"%d,%d,%d,%d,%d,%d,%d,%d,%d,%d", G->FILTER_REFRESH + 0, G->FILTER_REFRESH + 1,
-		          G->FILTER_REFRESH + 2, G->FILTER_REFRESH + 3, G->FILTER_REFRESH + 4, G->FILTER_REFRESH + 5,
-		          G->FILTER_REFRESH + 6, G->FILTER_REFRESH + 7, G->FILTER_REFRESH + 8, G->FILTER_REFRESH + 9);
-	}
-
 	G->SCREEN_FULLSCREEN = GetIniInt(L"Device", L"full_screen", -1, nullptr);
 	RegisterIniKeyBinding(L"Device", L"toggle_full_screen", ToggleFullScreen, nullptr, 0, nullptr);
 	RegisterIniKeyBinding(L"Device", L"force_full_screen_on_key", ForceFullScreen, nullptr, 0, nullptr);
-	G->SCREEN_ALLOW_COMMANDS = GetIniBool(L"Device", L"allow_windowcommands", false, nullptr);
 
 	G->mResolutionInfo.from =
 	    GetIniEnumClass(L"Device", L"get_resolution_from", GetResolutionFrom::INVALID, nullptr, GetResolutionFromNames);
@@ -5256,133 +5243,6 @@ static void LoadConfigFromDirectoryInternal(const wchar_t *dir, HackerDevice *de
 		            INI_FILENAME);
 		G->decompiler_settings.StereoParamsReg = -1;
 	}
-
-	// Automatic section
-	G->decompiler_settings.fixSvPosition = GetIniBool(L"Rendering", L"fix_sv_position", false, nullptr);
-	G->decompiler_settings.recompileVs = GetIniBool(L"Rendering", L"recompile_all_vs", false, nullptr);
-	if (GetIniStringAndLog(L"Rendering", L"fix_ZRepair_DepthTexture1", nullptr, setting, MAX_PATH))
-	{
-		char buf[MAX_PATH];
-		wcstombs(buf, setting, MAX_PATH);
-		char *end = RightStripA(buf);
-		if (end == buf)
-		{
-			LogInfo("WARNING: Invalid fix_ZRepair_DepthTexture1 value: %S\n", setting);
-		}
-		else
-		{
-			G->decompiler_settings.ZRepair_DepthTextureReg1 = *end;
-			*(end - 1) = 0;
-			char *start = buf;
-			while (isspace(*start))
-				start++;
-			G->decompiler_settings.ZRepair_DepthTexture1 = start;
-		}
-	}
-	if (GetIniStringAndLog(L"Rendering", L"fix_ZRepair_DepthTexture2", nullptr, setting, MAX_PATH))
-	{
-		char buf[MAX_PATH];
-		wcstombs(buf, setting, MAX_PATH);
-		char *end = RightStripA(buf);
-		if (end == buf)
-		{
-			LogInfo("WARNING: Invalid fix_ZRepair_DepthTexture2 value: %S\n", setting);
-		}
-		else
-		{
-			G->decompiler_settings.ZRepair_DepthTextureReg2 = *end;
-			*(end - 1) = 0;
-			char *start = buf;
-			while (isspace(*start))
-				start++;
-			G->decompiler_settings.ZRepair_DepthTexture2 = start;
-		}
-	}
-	if (GetIniStringAndLog(L"Rendering", L"fix_ZRepair_ZPosCalc1", nullptr, setting, MAX_PATH))
-		G->decompiler_settings.ZRepair_ZPosCalc1 = readStringParameter(setting);
-	if (GetIniStringAndLog(L"Rendering", L"fix_ZRepair_ZPosCalc2", nullptr, setting, MAX_PATH))
-		G->decompiler_settings.ZRepair_ZPosCalc2 = readStringParameter(setting);
-	if (GetIniStringAndLog(L"Rendering", L"fix_ZRepair_PositionTexture", nullptr, setting, MAX_PATH))
-		G->decompiler_settings.ZRepair_PositionTexture = readStringParameter(setting);
-	if (GetIniStringAndLog(L"Rendering", L"fix_ZRepair_PositionCalc", nullptr, setting, MAX_PATH))
-		G->decompiler_settings.ZRepair_WorldPosCalc = readStringParameter(setting);
-	if (GetIniStringAndLog(L"Rendering", L"fix_ZRepair_Dependencies1", nullptr, setting, MAX_PATH))
-	{
-		char buf[MAX_PATH];
-		wcstombs(buf, setting, MAX_PATH);
-		char *start = buf;
-		while (isspace(*start))
-			++start;
-		while (*start)
-		{
-			char *end = start;
-			while (*end != ',' && *end && *end != ' ')
-				++end;
-			G->decompiler_settings.ZRepair_Dependencies1.push_back(string(start, end));
-			start = end;
-			if (*start == ',')
-				++start;
-		}
-	}
-	if (GetIniStringAndLog(L"Rendering", L"fix_ZRepair_Dependencies2", nullptr, setting, MAX_PATH))
-	{
-		char buf[MAX_PATH];
-		wcstombs(buf, setting, MAX_PATH);
-		char *start = buf;
-		while (isspace(*start))
-			++start;
-		while (*start)
-		{
-			char *end = start;
-			while (*end != ',' && *end && *end != ' ')
-				++end;
-			G->decompiler_settings.ZRepair_Dependencies2.push_back(string(start, end));
-			start = end;
-			if (*start == ',')
-				++start;
-		}
-	}
-	if (GetIniStringAndLog(L"Rendering", L"fix_InvTransform", nullptr, setting, MAX_PATH))
-	{
-		char buf[MAX_PATH];
-		wcstombs(buf, setting, MAX_PATH);
-		char *start = buf;
-		while (isspace(*start))
-			++start;
-		while (*start)
-		{
-			char *end = start;
-			while (*end != ',' && *end && *end != ' ')
-				++end;
-			G->decompiler_settings.InvTransforms.push_back(string(start, end));
-			start = end;
-			if (*start == ',')
-				++start;
-		}
-	}
-	if (GetIniStringAndLog(L"Rendering", L"fix_ZRepair_DepthTextureHash", nullptr, setting, MAX_PATH))
-	{
-		uint32_t hash;
-		swscanf_s(setting, L"%08lx", &hash);
-		G->ZBufferHashToInject = hash;
-		G->decompiler_settings.ZRepair_DepthBuffer = !!G->ZBufferHashToInject;
-	}
-	if (GetIniStringAndLog(L"Rendering", L"fix_BackProjectionTransform1", nullptr, setting, MAX_PATH))
-		G->decompiler_settings.BackProject_Vector1 = readStringParameter(setting);
-	if (GetIniStringAndLog(L"Rendering", L"fix_BackProjectionTransform2", nullptr, setting, MAX_PATH))
-		G->decompiler_settings.BackProject_Vector2 = readStringParameter(setting);
-	if (GetIniStringAndLog(L"Rendering", L"fix_ObjectPosition1", nullptr, setting, MAX_PATH))
-		G->decompiler_settings.ObjectPos_ID1 = readStringParameter(setting);
-	if (GetIniStringAndLog(L"Rendering", L"fix_ObjectPosition2", nullptr, setting, MAX_PATH))
-		G->decompiler_settings.ObjectPos_ID2 = readStringParameter(setting);
-	if (GetIniStringAndLog(L"Rendering", L"fix_ObjectPosition1Multiplier", nullptr, setting, MAX_PATH))
-		G->decompiler_settings.ObjectPos_MUL1 = readStringParameter(setting);
-	if (GetIniStringAndLog(L"Rendering", L"fix_ObjectPosition2Multiplier", nullptr, setting, MAX_PATH))
-		G->decompiler_settings.ObjectPos_MUL2 = readStringParameter(setting);
-	if (GetIniStringAndLog(L"Rendering", L"fix_MatrixOperand1", nullptr, setting, MAX_PATH))
-		G->decompiler_settings.MatrixPos_ID1 = readStringParameter(setting);
-	if (GetIniStringAndLog(L"Rendering", L"fix_MatrixOperand1Multiplier", nullptr, setting, MAX_PATH))
-		G->decompiler_settings.MatrixPos_MUL1 = readStringParameter(setting);
 
 	if (GetIniString(L"System", L"additional_foreground_window", nullptr, setting, MAX_PATH))
 		G->additionalForegroundWindowTitle = setting;
@@ -5485,58 +5345,6 @@ void LoadConfigFromDirectory(const wchar_t *dir)
 void LoadConfigFile()
 {
 	LoadConfigFromDirectory(nullptr);
-}
-
-// This variant is called by the profile manager helper with the path to the
-// game's executable passed in. It doesn't need to parse most of the config,
-// only the [Profile] section and some of the logging. It uses a separate log
-// file from the main DLL.
-void LoadProfileManagerConfig(const wchar_t *config_dir)
-{
-	wchar_t iniFile[MAX_PATH];
-	wchar_t logFilename[MAX_PATH];
-	wchar_t *filename;
-
-	G->gInitialized = true;
-
-	if (!config_dir || FAILED(StringCchCopyW(iniFile, MAX_PATH, config_dir)))
-		return;
-	filename = wcsrchr(iniFile, L'\\');
-	if (!filename)
-		return;
-	filename[1] = 0;
-	if (FAILED(StringCchCopyW(logFilename, MAX_PATH, iniFile)) ||
-	    FAILED(StringCchCatW(iniFile, MAX_PATH, INI_FILENAME)) ||
-	    FAILED(StringCchCatW(logFilename, MAX_PATH, L"d3d11_profile_log.txt")))
-		return;
-
-	// [Logging] - same enabled/calls split as LoadConfigFile()
-	int log_enabled = GetPrivateProfileInt(L"Logging", L"enabled", 1, iniFile);
-	int log_calls = GetPrivateProfileInt(L"Logging", L"calls", 0, iniFile);
-	if (log_enabled || log_calls)
-	{
-		if (!LogFile)
-			LogFile = _wfsopen(logFilename, L"w", _SH_DENYNO);
-		LogInfo("\n3DMigoto profile helper starting init - v %s - %s\n\n", VER_FILE_VERSION_STR, LogTime().c_str());
-		LogInfoW(L"----------- " INI_FILENAME L" settings -----------\n");
-	}
-	LogInfo("[Logging]\n");
-	LogInfo("  enabled=%d\n", log_enabled);
-	LogInfo("  calls=%d\n", log_calls);
-
-	ParseIniFile(iniFile);
-
-	gLogDebug = GetIniBool(L"Logging", L"debug", false, nullptr);
-
-	// Unbuffered logging to remove need for fflush calls, and r/w access to make it easy
-	// to open active files.
-	if (LogFile && GetIniBool(L"Logging", L"unbuffered", false, nullptr))
-	{
-		int unbuffered = setvbuf(LogFile, nullptr, _IONBF, 0);
-		LogInfo("    unbuffered return: %d\n", unbuffered);
-	}
-
-	LogInfo("\n");
 }
 
 bool SavePersistentSettings()

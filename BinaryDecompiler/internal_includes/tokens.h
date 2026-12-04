@@ -77,12 +77,6 @@ typedef enum RESOURCE_RETURN_TYPE
 
 typedef enum
 {
-	//For DX9
-	OPCODE_POW = -6,
-	OPCODE_DP2ADD = -5,
-	OPCODE_LRP = -4,
-	OPCODE_ENDREP = -3,
-	OPCODE_REP = -2,
 	OPCODE_SPECIAL_DCL_IMMCONST = -1,
 
 	OPCODE_ADD,
@@ -799,7 +793,5 @@ typedef enum RESINFO_RETURN_TYPE
 {
 	return (RESINFO_RETURN_TYPE)((ui32Token & 0x00001800) >> 11);
 }
-
-#include "tokensDX9.h"
 
 #endif

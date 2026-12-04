@@ -8,7 +8,6 @@ void FlagConfigReload(HackerDevice *device, void *private_data);
 void LoadConfigFile();
 void LoadConfigFromDirectory(const wchar_t *dir);
 void ReloadConfig(HackerDevice *device);
-void LoadProfileManagerConfig(const wchar_t *config_dir);
 // Thin forwarding entry points to GetPersistentSettingsStore().
 // True when there are no pending settings or the complete file was replaced.
 bool SavePersistentSettings();

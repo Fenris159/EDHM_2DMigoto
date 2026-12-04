@@ -3,10 +3,6 @@
 #include "../numeric_parse.h"
 #include <cstring>
 
-#if MIGOTO_DX == 9
-#include <d3dx9shader.h>
-#endif
-
 #include <stdexcept>
 
 using namespace std;
@@ -18,8 +14,6 @@ using namespace std;
 
 // for sscanf_s convinience. Explanation in DecompileHLSL.cpp
 #define UCOUNTOF(...) (unsigned)_countof(__VA_ARGS__)
-
-static unordered_map<string, vector<DWORD>> codeBin;
 
 static DWORD strToDWORD(string s)
 {
@@ -188,55 +182,6 @@ static string convertD(DWORD v1, DWORD v2)
 		sprintf_s(buf, 80, "%#.*gl", DBL_DECIMAL_DIG, *d);
 	}
 	return buf;
-}
-
-void writeLUT()
-{
-	FILE *f;
-
-	fopen_s(&f, "lut.asm", "wb");
-	if (!f)
-		return;
-
-	for (auto it = codeBin.begin(); it != codeBin.end(); ++it)
-	{
-		fputs(it->first.c_str(), f);
-		fputs(":->", f);
-		vector<DWORD> b = it->second;
-		int nextOperand [[maybe_unused]] = 1;
-		for (DWORD i = 0; i < b.size(); i++)
-		{
-			if (i == 0)
-			{
-				char hex[40];
-				auto *ins = (shader_ins *)&b[0];
-				if (ins->_11_23 > 0)
-				{
-					if (ins->extended)
-						sprintf_s(hex, "0x%08X: %d,%d,%d<>%d->", b[0], ins->opcode, ins->_11_23, ins->length,
-						          ins->extended);
-					else
-						sprintf_s(hex, "0x%08X: %d,%d,%d->", b[0], ins->opcode, ins->_11_23, ins->length);
-				}
-				else
-				{
-					if (ins->extended)
-						sprintf_s(hex, "0x%08X: %d,%d<>%d->", b[0], ins->opcode, ins->length, ins->extended);
-					else
-						sprintf_s(hex, "0x%08X: %d,%d->", b[0], ins->opcode, ins->length);
-				}
-				fputs(hex, f);
-			}
-			else
-			{
-				char hex[20];
-				sprintf_s(hex, " 0x%08X", b[i]);
-				fputs(hex, f);
-			}
-		}
-		fputs("\n", f);
-	}
-	fclose(f);
 }
 
 static void handleSwizzle(string s, token_operand *tOp, bool special = false)
@@ -742,18 +687,6 @@ static void parse_min_precision_tag(string &s, vector<DWORD> &v [[maybe_unused]]
 	if (tag == string::npos)
 		return;
 
-#if 0 // Debugging
-	size_t as = s.find(" as ", tag + 1);
-	if (as != string::npos) {
-		string stype1 = s.substr(tag+1, as - tag - 1);
-		string stype2 = s.substr(as + 4, s.size() - as - 5);
-		printf("min precision cast from: \"%s\" to: \"%s\"\n", stype1.c_str(), stype2.c_str());
-	} else {
-		string stype1 = s.substr(tag+1, s.length() - tag - 2);
-		printf("min precision type: \"%s\"\n", stype1.c_str());
-	}
-#endif
-
 	DWORD type1 = encode_min_precision_type(s.c_str() + tag + 1);
 	if (type1)
 	{
@@ -799,21 +732,6 @@ static vector<DWORD> assembleOp(string s, bool special)
 		tOp->extended = 1;
 		ext |= 0x81;
 	}
-
-#if 0
-	// These ones were special cased in the DX9 port, but I don't think we need
-	// them since we aren't using Flugan's assembler for DX9? Disabling -DSS
-	if (s == "vCoverage.x") {
-		v.push_back(0x2300A);
-		return v;
-
-	}
-	if (s == "rasterizer.x") {
-		v.push_back(0x0000E00A);
-		return v;
-
-	}
-#endif
 
 	// Processing this after absolute value so that |var {type}| will be
 	// processed in a natural order, though this function also strips the
@@ -2575,7 +2493,6 @@ static vector<DWORD> assembleIns(string s)
 
 static string assembleAndCompare(string s, vector<DWORD> v)
 {
-	string s2;
 	int numSpaces = 0;
 	while (memcmp(s.c_str(), " ", 1) == 0)
 	{
@@ -2587,7 +2504,6 @@ static string assembleAndCompare(string s, vector<DWORD> v)
 	vector<DWORD> v2;
 	string sNew = s;
 	string s3;
-	bool valid = true;
 
 	try
 	{
@@ -2605,107 +2521,25 @@ static string assembleAndCompare(string s, vector<DWORD> v)
 		return s;
 	}
 
-	if (!v2.empty())
+	if (!v2.empty() && v2.size() == v.size())
 	{
-		if (v2.size() == v.size())
+		for (DWORD i = 0; i < v.size(); i++)
 		{
-			for (DWORD i = 0; i < v.size(); i++)
+			if (v[i] == 0x1835)
 			{
-				if (v[i] == 0x1835)
+				int size = static_cast<int>(v[++i]);
+				int loopSize = (size - 2) / 4;
+				lastLiteral = sNew.find("{ { ");
+				for (int j = 0; j < loopSize; j++)
 				{
-					int size = static_cast<int>(v[++i]);
-					int loopSize = (size - 2) / 4;
-					lastLiteral = sNew.find("{ { ");
-					for (int j = 0; j < loopSize; j++)
-					{
-						i++;
-						lastLiteral = sNew.find("{ ", lastLiteral + 1);
-						lastEnd = sNew.find(',', lastLiteral + 1);
-						s3 = sNew.substr(lastLiteral + 2, lastEnd - 2 - lastLiteral);
-						if (v[i] != v2[i])
-						{
-							string sLiteral = convertF(v[i]);
-							string sBegin = sNew.substr(0, lastLiteral + 2); // +2 matches length of "{ "
-							lastLiteral = sBegin.size();
-							sBegin.append(sLiteral);
-							sBegin.append(sNew.substr(lastEnd));
-							sNew = sBegin;
-						}
-						i++;
-						lastLiteral = sNew.find(',', lastLiteral + 1);
-						lastEnd = sNew.find(',', lastLiteral + 1);
-						s3 = sNew.substr(lastLiteral + 2, lastEnd - 2 - lastLiteral);
-						if (v[i] != v2[i])
-						{
-							string sLiteral = convertF(v[i]);
-							string sBegin = sNew.substr(
-							    0, lastLiteral + 1); // BUG FIXED: Was using +2, but "," is only length 1 -DSS
-							if (sNew[lastLiteral + 1] == ' ')
-								sBegin = sNew.substr(0, lastLiteral + 2); // Keep the space
-							lastLiteral = sBegin.size();
-							sBegin.append(sLiteral);
-							sBegin.append(sNew.substr(lastEnd));
-							sNew = sBegin;
-						}
-						i++;
-						lastLiteral = sNew.find(',', lastLiteral + 1);
-						lastEnd = sNew.find(',', lastLiteral + 1);
-						s3 = sNew.substr(lastLiteral + 2, lastEnd - 2 - lastLiteral);
-						if (v[i] != v2[i])
-						{
-							string sLiteral = convertF(v[i]);
-							string sBegin = sNew.substr(
-							    0, lastLiteral + 1); // BUG FIXED: Was using +2, but "," is only length 1 -DSS
-							if (sNew[lastLiteral + 1] == ' ')
-								sBegin = sNew.substr(0, lastLiteral + 2); // Keep the space
-							lastLiteral = sBegin.size();
-							sBegin.append(sLiteral);
-							sBegin.append(sNew.substr(lastEnd));
-							sNew = sBegin;
-						}
-						i++;
-						lastLiteral = sNew.find(',', lastLiteral + 1);
-						lastEnd = sNew.find('}', lastLiteral + 1);
-						s3 = sNew.substr(lastLiteral + 2, lastEnd - 2 - lastLiteral);
-						if (v[i] != v2[i])
-						{
-							string sLiteral = convertF(v[i]);
-							string sBegin = sNew.substr(
-							    0, lastLiteral + 1); // BUG FIXED: Was using +2, but "," is only length 1 -DSS
-							if (sNew[lastLiteral + 1] == ' ')
-								sBegin = sNew.substr(0, lastLiteral + 2); // Keep the space
-							lastLiteral = sBegin.size();
-							sBegin.append(sLiteral);
-							sBegin.append(sNew.substr(lastEnd));
-							sNew = sBegin;
-						}
-					}
 					i++;
-				}
-				else if (v[i] == 0x4001)
-				{ // One component float literal
-					i++;
-					lastLiteral = sNew.find("l(", lastLiteral + 1);
-					lastEnd = sNew.find(')', lastLiteral);
+					lastLiteral = sNew.find("{ ", lastLiteral + 1);
+					lastEnd = sNew.find(',', lastLiteral + 1);
+					s3 = sNew.substr(lastLiteral + 2, lastEnd - 2 - lastLiteral);
 					if (v[i] != v2[i])
 					{
 						string sLiteral = convertF(v[i]);
-						string sBegin = sNew.substr(0, lastLiteral + 2); // +2 matches length of "l("
-						lastLiteral = sBegin.size();
-						sBegin.append(sLiteral);
-						sBegin.append(sNew.substr(lastEnd));
-						sNew = sBegin;
-					}
-				}
-				else if (v[i] == 0x4002)
-				{ // Four component float literal
-					i++;
-					lastLiteral = sNew.find("l(", lastLiteral);
-					lastEnd = sNew.find(',', lastLiteral);
-					if (v[i] != v2[i])
-					{
-						string sLiteral = convertF(v[i]);
-						string sBegin = sNew.substr(0, lastLiteral + 2); // +2 matches length of "l("
+						string sBegin = sNew.substr(0, lastLiteral + 2); // +2 matches length of "{ "
 						lastLiteral = sBegin.size();
 						sBegin.append(sLiteral);
 						sBegin.append(sNew.substr(lastEnd));
@@ -2714,6 +2548,7 @@ static string assembleAndCompare(string s, vector<DWORD> v)
 					i++;
 					lastLiteral = sNew.find(',', lastLiteral + 1);
 					lastEnd = sNew.find(',', lastLiteral + 1);
+					s3 = sNew.substr(lastLiteral + 2, lastEnd - 2 - lastLiteral);
 					if (v[i] != v2[i])
 					{
 						string sLiteral = convertF(v[i]);
@@ -2729,6 +2564,7 @@ static string assembleAndCompare(string s, vector<DWORD> v)
 					i++;
 					lastLiteral = sNew.find(',', lastLiteral + 1);
 					lastEnd = sNew.find(',', lastLiteral + 1);
+					s3 = sNew.substr(lastLiteral + 2, lastEnd - 2 - lastLiteral);
 					if (v[i] != v2[i])
 					{
 						string sLiteral = convertF(v[i]);
@@ -2743,7 +2579,8 @@ static string assembleAndCompare(string s, vector<DWORD> v)
 					}
 					i++;
 					lastLiteral = sNew.find(',', lastLiteral + 1);
-					lastEnd = sNew.find(')', lastLiteral + 1);
+					lastEnd = sNew.find('}', lastLiteral + 1);
+					s3 = sNew.substr(lastLiteral + 2, lastEnd - 2 - lastLiteral);
 					if (v[i] != v2[i])
 					{
 						string sLiteral = convertF(v[i]);
@@ -2751,106 +2588,124 @@ static string assembleAndCompare(string s, vector<DWORD> v)
 						    sNew.substr(0, lastLiteral + 1); // BUG FIXED: Was using +2, but "," is only length 1 -DSS
 						if (sNew[lastLiteral + 1] == ' ')
 							sBegin = sNew.substr(0, lastLiteral + 2); // Keep the space
-						sBegin.append(sLiteral);
 						lastLiteral = sBegin.size();
+						sBegin.append(sLiteral);
 						sBegin.append(sNew.substr(lastEnd));
 						sNew = sBegin;
 					}
 				}
-				else if (v[i] == 0x5002)
-				{ // Double literal (two doubles x two components/double)
-					i += 2;
-					lastLiteral = sNew.find("d(", lastLiteral);
-					lastEnd = sNew.find(',', lastLiteral);
-					// If it's a hex literal it is split over four components instead of two:
-					if (!sNew.compare(lastLiteral + 2, 2, "0x"))
-						lastEnd = sNew.find(',', lastLiteral + 1);
-					if (v[i - 1] != v2[i - 1] || v[i] != v2[i])
-					{
-						string sLiteral = convertD(v[i - 1], v[i]);
-						string sBegin = sNew.substr(0, lastLiteral + 2);
-						lastLiteral = sBegin.size();
-						sBegin.append(sLiteral);
-						sBegin.append(sNew.substr(lastEnd));
-						sNew = sBegin;
-					}
-					i += 2;
-					lastLiteral = sNew.find(',', lastLiteral + 1);
-					// If it's a hex literal it is split over four components instead of two:
-					if (!sNew.compare(lastLiteral + 2, 2, "0x"))
-						lastLiteral = sNew.find(',', lastLiteral + 1);
-					lastEnd = sNew.find(')', lastLiteral + 1);
-					if (v[i - 1] != v2[i - 1] || v[i] != v2[i])
-					{
-						string sLiteral = convertD(v[i - 1], v[i]);
-						string sBegin = sNew.substr(0, lastLiteral + 1);
-						if (sNew[lastLiteral + 1] == ' ')
-							sBegin = sNew.substr(0, lastLiteral + 2);
-						sBegin.append(sLiteral);
-						lastLiteral = sBegin.size();
-						sBegin.append(sNew.substr(lastEnd));
-						sNew = sBegin;
-					}
-				}
-				else if (v[i] != v2[i])
-					valid = false;
+				i++;
 			}
-		}
-		else
-		{
-			valid = false;
-		}
-		if (valid)
-		{
-			s2 = "!success ";
-			s2.append(s);
-			// codeBin[s2] = v;
-		}
-		else
-		{
-			if (v.size() == (v2.size() + 1))
-			{
-				valid = true;
-				int j = 0;
-				for (size_t i = 1; i < v2.size() && valid; i++)
+			else if (v[i] == 0x4001)
+			{ // One component float literal
+				i++;
+				lastLiteral = sNew.find("l(", lastLiteral + 1);
+				lastEnd = sNew.find(')', lastLiteral);
+				if (v[i] != v2[i])
 				{
-					if (v[i + j] != v2[i])
-					{
-						if (v[i + 1] == 0x1 && (v[i] & 0x7FFFFFFF) == v2[i])
-						{
-							j = 1;
-						}
-						else
-						{
-							valid = false;
-						}
-					}
+					string sLiteral = convertF(v[i]);
+					string sBegin = sNew.substr(0, lastLiteral + 2); // +2 matches length of "l("
+					lastLiteral = sBegin.size();
+					sBegin.append(sLiteral);
+					sBegin.append(sNew.substr(lastEnd));
+					sNew = sBegin;
 				}
 			}
-			if (valid)
-			{
-				s2 = "!success ";
-				s2.append(s);
-				// codeBin[s2] = v;
+			else if (v[i] == 0x4002)
+			{ // Four component float literal
+				i++;
+				lastLiteral = sNew.find("l(", lastLiteral);
+				lastEnd = sNew.find(',', lastLiteral);
+				if (v[i] != v2[i])
+				{
+					string sLiteral = convertF(v[i]);
+					string sBegin = sNew.substr(0, lastLiteral + 2); // +2 matches length of "l("
+					lastLiteral = sBegin.size();
+					sBegin.append(sLiteral);
+					sBegin.append(sNew.substr(lastEnd));
+					sNew = sBegin;
+				}
+				i++;
+				lastLiteral = sNew.find(',', lastLiteral + 1);
+				lastEnd = sNew.find(',', lastLiteral + 1);
+				if (v[i] != v2[i])
+				{
+					string sLiteral = convertF(v[i]);
+					string sBegin =
+					    sNew.substr(0, lastLiteral + 1); // BUG FIXED: Was using +2, but "," is only length 1 -DSS
+					if (sNew[lastLiteral + 1] == ' ')
+						sBegin = sNew.substr(0, lastLiteral + 2); // Keep the space
+					lastLiteral = sBegin.size();
+					sBegin.append(sLiteral);
+					sBegin.append(sNew.substr(lastEnd));
+					sNew = sBegin;
+				}
+				i++;
+				lastLiteral = sNew.find(',', lastLiteral + 1);
+				lastEnd = sNew.find(',', lastLiteral + 1);
+				if (v[i] != v2[i])
+				{
+					string sLiteral = convertF(v[i]);
+					string sBegin =
+					    sNew.substr(0, lastLiteral + 1); // BUG FIXED: Was using +2, but "," is only length 1 -DSS
+					if (sNew[lastLiteral + 1] == ' ')
+						sBegin = sNew.substr(0, lastLiteral + 2); // Keep the space
+					lastLiteral = sBegin.size();
+					sBegin.append(sLiteral);
+					sBegin.append(sNew.substr(lastEnd));
+					sNew = sBegin;
+				}
+				i++;
+				lastLiteral = sNew.find(',', lastLiteral + 1);
+				lastEnd = sNew.find(')', lastLiteral + 1);
+				if (v[i] != v2[i])
+				{
+					string sLiteral = convertF(v[i]);
+					string sBegin =
+					    sNew.substr(0, lastLiteral + 1); // BUG FIXED: Was using +2, but "," is only length 1 -DSS
+					if (sNew[lastLiteral + 1] == ' ')
+						sBegin = sNew.substr(0, lastLiteral + 2); // Keep the space
+					sBegin.append(sLiteral);
+					lastLiteral = sBegin.size();
+					sBegin.append(sNew.substr(lastEnd));
+					sNew = sBegin;
+				}
 			}
-			else
-			{
-				s2 = s;
-				s2.append(" orig");
-				codeBin[s2] = v;
-				s2 = s;
-				s2.append(" fail");
-				codeBin[s2] = v2;
+			else if (v[i] == 0x5002)
+			{ // Double literal (two doubles x two components/double)
+				i += 2;
+				lastLiteral = sNew.find("d(", lastLiteral);
+				lastEnd = sNew.find(',', lastLiteral);
+				// If it's a hex literal it is split over four components instead of two:
+				if (!sNew.compare(lastLiteral + 2, 2, "0x"))
+					lastEnd = sNew.find(',', lastLiteral + 1);
+				if (v[i - 1] != v2[i - 1] || v[i] != v2[i])
+				{
+					string sLiteral = convertD(v[i - 1], v[i]);
+					string sBegin = sNew.substr(0, lastLiteral + 2);
+					lastLiteral = sBegin.size();
+					sBegin.append(sLiteral);
+					sBegin.append(sNew.substr(lastEnd));
+					sNew = sBegin;
+				}
+				i += 2;
+				lastLiteral = sNew.find(',', lastLiteral + 1);
+				// If it's a hex literal it is split over four components instead of two:
+				if (!sNew.compare(lastLiteral + 2, 2, "0x"))
+					lastLiteral = sNew.find(',', lastLiteral + 1);
+				lastEnd = sNew.find(')', lastLiteral + 1);
+				if (v[i - 1] != v2[i - 1] || v[i] != v2[i])
+				{
+					string sLiteral = convertD(v[i - 1], v[i]);
+					string sBegin = sNew.substr(0, lastLiteral + 1);
+					if (sNew[lastLiteral + 1] == ' ')
+						sBegin = sNew.substr(0, lastLiteral + 2);
+					sBegin.append(sLiteral);
+					lastLiteral = sBegin.size();
+					sBegin.append(sNew.substr(lastEnd));
+					sNew = sBegin;
+				}
 			}
-		}
-	}
-	else
-	{
-		if (s != "undecipherable custom data")
-		{
-			s2 = "!missing ";
-			s2.append(s);
-			codeBin[s2] = v;
 		}
 	}
 	string ret;
@@ -2905,57 +2760,6 @@ vector<string> stringToLines(const char *start, size_t size)
 		// gotcha go away.
 		while (!s.empty() && s[s.size() - 1] == ' ')
 			s.erase(--s.end());
-
-		lines[i] = s;
-	}
-	return lines;
-}
-[[maybe_unused]] static vector<string> stringToLinesDX9(const char *start, size_t size)
-{
-	vector<string> lines;
-	const char *pStart = start;
-	const char *pEnd = pStart;
-	const char *pRealEnd = pStart + size;
-	while (true)
-	{
-		while (*pEnd != '\n' && pEnd < pRealEnd)
-		{
-			pEnd++;
-		}
-		if (*pStart == 0)
-		{
-			break;
-		}
-		string s(pStart, pEnd++);
-		pStart = pEnd;
-		lines.push_back(s);
-		if (pStart >= pRealEnd)
-		{
-			break;
-		}
-	}
-	for (unsigned int i = 0; i < lines.size(); i++)
-	{
-		string s = lines[i];
-		// Bug fixed: This would not strip carriage returns from DOS
-		// style newlines if they were the only character on the line,
-		// corrupting the resulting shader binary. -DarkStarSword
-		if (!s.empty() && s[s.size() - 1] == '\r')
-			s.erase(--s.end());
-
-		// Strip whitespace from the end of each line. This isn't
-		// strictly necessary, but the MS disassembler inserts an extra
-		// space after "ret ", "else " and "endif ", which has been a
-		// gotcha for trying to match it with ShaderRegex since it's
-		// easy to miss the fact that there is a space there and not
-		// understand why the pattern isn't matching. By removing
-		// excess spaces from the end of each line now we can make this
-		// gotcha go away.
-		while (!s.empty() && s[s.size() - 1] == ' ')
-			s.erase(--s.end());
-
-		while (!s.empty() && s[0] == ' ')
-			s.erase(s.begin());
 
 		lines[i] = s;
 	}
@@ -3232,52 +3036,6 @@ static inline void replace_cb_offsets_with_indices(string *line)
 
 	*line += suffix;
 }
-
-#if MIGOTO_DX == 9
-HRESULT disassemblerDX9(vector<byte> *buffer, vector<byte> *ret, const char *comment)
-{
-	char *asmBuffer;
-	size_t asmSize;
-	vector<byte> asmBuf;
-	ID3DBlob *pDissassembly = nullptr;
-	LPD3DXBUFFER pD3DXDissassembly = nullptr;
-	HRESULT ok =
-	    D3DDisassemble(buffer->data(), buffer->size(), D3D_DISASM_ENABLE_DEFAULT_VALUE_PRINTS, comment, &pDissassembly);
-	if (FAILED(ok))
-		ok = D3DDisassemble(buffer->data(), buffer->size(), nullptr, comment, &pDissassembly);
-	if (FAILED(ok))
-		ok = D3DDisassemble(buffer->data(), buffer->size(), D3D_DISASM_DISABLE_DEBUG_INFO, comment, &pDissassembly);
-	if (FAILED(ok))
-	{
-		//below sometimes give an access violation for some reason
-		//ok = D3DXDisassembleShader((DWORD*)buffer->data(), false, nullptr, &pD3DXDissassembly);
-		//if (FAILED(ok))
-		return ok;
-		//asmBuffer = (char*)pD3DXDissassembly->GetBufferPointer();
-		//asmSize = pD3DXDissassembly->GetBufferSize();
-	}
-	else
-	{
-		asmBuffer = (char *)pDissassembly->GetBufferPointer();
-		asmSize = pDissassembly->GetBufferSize();
-	}
-	vector<string> lines = stringToLinesDX9(asmBuffer, asmSize);
-	ret->clear();
-	for (size_t i = 0; i < lines.size(); i++)
-	{
-		for (size_t j = 0; j < lines[i].size(); j++)
-		{
-			ret->insert(ret->end(), lines[i][j]);
-		}
-		ret->insert(ret->end(), '\n');
-	}
-	if (pDissassembly)
-		pDissassembly->Release();
-	if (pD3DXDissassembly)
-		pD3DXDissassembly->Release();
-	return S_OK;
-}
-#endif
 
 // Minimal validated DXBC container reader, used by both the disassembler
 // and assembler below. Local shader binaries (cached shaders, regex cache
@@ -3806,26 +3564,3 @@ vector<byte> assembler(vector<char> *asmFile, vector<byte> origBytecode, vector<
 	dwordBuffer[4] = hash[3];
 	return origBytecode;
 }
-#if MIGOTO_DX == 9
-vector<byte> assemblerDX9(vector<char> *asmFile)
-{
-	vector<byte> ret;
-	LPD3DXBUFFER pAssembly;
-	HRESULT hr = D3DXAssembleShader(asmFile->data(), (UINT)asmFile->size(), nullptr, nullptr, 0, &pAssembly, nullptr);
-	if (!FAILED(hr))
-	{
-		size_t size = pAssembly->GetBufferSize();
-		LPVOID buffer = pAssembly->GetBufferPointer();
-		ret.resize(size);
-		std::memcpy(ret.data(), buffer, size);
-		pAssembly->Release();
-		// Known limitation: Pass warnings back to the caller
-	}
-	else
-	{
-		// Known limitation: Pass error messages back to the caller
-		throw std::invalid_argument("assembler: Bad shader assembly (Known limitation: RETURN ERROR MESSAGES)");
-	}
-	return ret;
-}
-#endif

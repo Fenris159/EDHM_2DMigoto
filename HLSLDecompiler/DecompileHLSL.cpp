@@ -216,18 +216,12 @@ class Decompiler
 	set<string> mStructuredBufferUsedNames;
 
 	//dx9
-	map<int, string> mUniformNames;
-	map<int, string> mBoolUniformNames;
 	map<int, ConstantValue> mConstantValues;
-	map<int, string> mInputNames;
 	//dx9
 
 	// Output register tracking.
-	map<string, string> mOutputRegisterValues;
 	map<string, DataType> mOutputRegisterType;
 	string mShaderType;
-	string mSV_Position;
-	bool mUsesProjection{};
 	Instruction *mLastStatement{nullptr};
 	string mMulOperand, mMulOperand2, mMulTarget;
 	StringStringMap mCorrectedIndexRegisters;
@@ -238,10 +232,7 @@ class Decompiler
 	DecompilerSettings *G{};
 
 	vector<char> mOutput;
-	size_t mCodeStartPos{}; // Used as index into buffer, name misleadingly suggests pointer usage.
 	bool mErrorOccurred{};
-	bool mPatched{};
-	int uuidVar{0};
 
 	// Auto-indent of generated code
 	const char *indent = "  ";
@@ -666,7 +657,6 @@ class Decompiler
 	{
 		mOutputRegisterType.clear();
 		mRemappedOutputRegisters.clear();
-		mSV_Position.clear();
 		// Read until header.
 		const char *headerid = "// Output signature:";
 		size_t pos = 0;
@@ -741,8 +731,6 @@ class Decompiler
 				char buffer[256];
 				sprintf_s(buffer, sizeof(buffer), "  out %s %s : %s%d,\n", format2, regNameStr.c_str(), name, index);
 				mOutput.insert(mOutput.end(), buffer, buffer + strlen(buffer));
-				if (!strcmp(name, "SV_Position"))
-					mSV_Position = regNameStr;
 				mOutputRegisterType[regNameStr] = TranslateType(format2);
 			}
 			else if (numRead == 3)
@@ -851,142 +839,6 @@ class Decompiler
 				break;
 		}
 	}
-
-	//dx9
-	size_t getLineEnd(const char *c, size_t size, size_t &pos, bool &foundLineEnd)
-	{
-		size_t lineStart = pos;
-		while (pos < size)
-		{
-			if (pos < size - 1)
-			{
-				if (c[pos] == 0x0d && c[pos + 1] == 0x0a)
-				{
-					// This code path doesn't trigger for me (DarkStarSword).
-					// Does this mean that the newline style output from the
-					// disassembler can vary? If so, dependent on what?
-					foundLineEnd = true;
-					pos += 2;
-					return pos - lineStart - 2;
-				}
-				else if (c[pos] == 0x0a)
-				{
-					foundLineEnd = true;
-					pos += 1;
-					return pos - lineStart - 1;
-				}
-			}
-			pos++;
-		}
-
-		return pos;
-	}
-
-	void SplitString(const std::string &s, std::vector<std::string> &v, const std::string &c)
-	{
-		std::string::size_type pos1, pos2;
-		pos2 = s.find(c);
-		pos1 = 0;
-		while (std::string::npos != pos2)
-		{
-			if (pos2 > pos1) //remove c
-			{
-				v.push_back(s.substr(pos1, pos2 - pos1));
-			}
-
-			pos1 = pos2 + c.size();
-			pos2 = s.find(c, pos1);
-		}
-		if (pos1 != s.length())
-			v.push_back(s.substr(pos1));
-	}
-
-	void ReadResourceBindingsDX9(const char *c, size_t size)
-	{
-		mCBufferNames.clear();
-		mSamplerNames.clear();
-		mSamplerNamesArraySize.clear();
-		mSamplerComparisonNames.clear();
-		mSamplerComparisonNamesArraySize.clear();
-		mTextureNames.clear();
-		mTextureNamesArraySize.clear();
-
-		size_t pos = 0;
-		bool parseRegisters = false;
-
-		while (pos < size)
-		{
-
-			const char *lineStart = c + pos;
-			bool foundLineEnd = false;
-			size_t lineSize = getLineEnd(c, size, pos, foundLineEnd);
-
-			if (lineSize < 2)
-			{
-				break;
-			}
-
-			//code start
-			if (lineStart[0] != '/' || lineStart[1] != '/')
-			{
-				break;
-			}
-
-			const char *headerid = "// Parameters:";
-			if (!strncmp(lineStart, headerid, strlen(headerid)))
-			{
-				parseRegisters = false;
-			}
-
-			headerid = "// Registers:";
-			if (!strncmp(lineStart, headerid, strlen(headerid)))
-			{
-				parseRegisters = true;
-				continue;
-			}
-
-			if (parseRegisters)
-			{
-				char *lineStr = new char[lineSize + 1];
-				memcpy(lineStr, lineStart, lineSize);
-				lineStr[lineSize] = 0;
-
-				vector<string> result;
-				SplitString(lineStr, result, " ");
-
-				if (result.size() != 4)
-				{
-					delete[] lineStr;
-					continue;
-				}
-
-				if (result[1] == "Name" || result[3] == "----")
-				{
-					delete[] lineStr;
-					continue;
-				}
-
-				if (result[2].c_str()[0] == 's')
-				{
-					int slot = parse_int_or_zero(&result[2].c_str()[1]);
-					mTextureNames[slot] = result[1];
-					mTextureNamesArraySize[slot] = 1;
-					mTextureType[slot] = "Texture2D<float4>";
-				}
-				else if (result[2].c_str()[0] == 'c')
-				{
-					int index = parse_int_or_zero(&result[2].c_str()[1]);
-					mUniformNames[index] = result[1];
-				}
-				if (result[2].c_str()[0] == 'b')
-				{
-					int index = parse_int_or_zero(&result[2].c_str()[1]);
-					mBoolUniformNames[index] = result[2];
-				}
-			}
-		}
-	}
-	//dx9
 
 	void ReadResourceBindings(const char *c, size_t size)
 	{
@@ -1289,7 +1141,6 @@ class Decompiler
 
 	void ParseBufferDefinitions(Shader *shader [[maybe_unused]], const char *c, size_t size)
 	{
-		mUsesProjection = false;
 		mCBufferData.clear();
 		// Immediate buffer.
 		BufferEntry immediateEntry;
@@ -1524,24 +1375,6 @@ class Decompiler
 				}
 				}
 				*/
-
-				// Uses projection matrix?
-				if (e.bt == DT_float4x4 && e.Name.find("Projection") != std::string::npos)
-				{
-					eolPos = strchr(c + pos, '\n');
-					// Used?
-					if (*(eolPos - 1) != ']')
-						mUsesProjection = true;
-				}
-
-				// SR3 variant of projection matrix.
-				if (e.bt == DT_float4x4 && e.Name.find("projTM") != std::string::npos)
-				{
-					eolPos = strchr(c + pos, '\n');
-					// Used?
-					if (*(eolPos - 1) != ']')
-						mUsesProjection = true;
-				}
 
 				// This section previously made a distinction for the floatYxZ formats, assuming that they were not able to
 				// be arrays.  That's untrue, so they were added into the for loop to create the array elements possible.
@@ -2197,14 +2030,6 @@ class Decompiler
 			}
 
 			int index = parse_int_or_zero(&buff[1]);
-
-			auto it = mUniformNames.find(index);
-			if (it != mUniformNames.end())
-			{
-				string temp = right;
-				temp.replace(0, strlen(buff), it->second);
-				strcpy_s(buff, opcodeSize, temp.c_str());
-			}
 
 			auto cit = mConstantValues.find(index);
 			if (cit != mConstantValues.end())
@@ -3362,710 +3187,6 @@ class Decompiler
 		return op;
 	}
 
-	void WritePatches()
-	{
-		bool stereoParamsWritten = false;
-		const char *StereoDecl = "\n\n// Auto-fixed shader\nfloat4 stereo = StereoParams.Load(0);\nfloat separation = "
-		                         "stereo.x;\nfloat convergence = stereo.y;";
-		// float4 stereoScreenRes = StereoParams.Load(int3(2,0,0));\n  float4 stereoTune = StereoParams.Load(int3(1,0,0));";
-
-		// Vertex shader patches
-		if (!mShaderType.substr(0, 3).compare("vs_"))
-		{
-			bool isMono = false;
-			bool screenToWorldMatrix1 = false, screenToWorldMatrix2 = false;
-			string backProjectVector1, backProjectVector2;
-			if (!G->BackProject_Vector1.empty())
-				backProjectVector1 = G->BackProject_Vector1.substr(0, G->BackProject_Vector1.find_first_of(".,"));
-			if (!G->BackProject_Vector2.empty())
-				backProjectVector2 = G->BackProject_Vector2.substr(0, G->BackProject_Vector2.find_first_of(".,"));
-			for (auto i = mCBufferData.begin(); i != mCBufferData.end(); ++i)
-			{
-				if (!screenToWorldMatrix1 && i->second.Name == backProjectVector1)
-					screenToWorldMatrix1 = true;
-				if (!screenToWorldMatrix2 && i->second.Name == backProjectVector2)
-					screenToWorldMatrix2 = true;
-			}
-			if (screenToWorldMatrix1 || screenToWorldMatrix2)
-			{
-				mOutput.push_back(0);
-
-				char *screenToWorldPos;
-				if (screenToWorldMatrix1)
-				{
-					backProjectVector1 += '.';
-					screenToWorldPos = strstr(mOutput.data(), backProjectVector1.c_str());
-				}
-				else
-				{
-					backProjectVector2 += '.';
-					screenToWorldPos = strstr(mOutput.data(), backProjectVector2.c_str());
-				}
-				char *viewProjectMatrix = strstr(mOutput.data(), "ViewProjectionMatrix.");
-				if (screenToWorldPos)
-				{
-					// This is a deferred rendering vertex shader.
-					isMono = true;
-					// Add view direction out parameter.
-					char *lastPos = nullptr;
-					char *pos = mOutput.data();
-					while (pos)
-					{
-						lastPos = pos;
-						pos = strstr(pos + 12, " : TEXCOORD");
-					}
-					if (lastPos && lastPos != mOutput.data())
-					{
-						pos = strchr(lastPos, '\n');
-						const char *viewDirectionDecl = "\nout float3 viewDirection : TEXCOORD31,";
-						mOutput.insert(mOutput.begin() + (pos - mOutput.data()), viewDirectionDecl,
-						               viewDirectionDecl + strlen(viewDirectionDecl));
-					}
-					// Add view direction calculation.
-					char buf[512];
-					if (screenToWorldMatrix1)
-						sprintf_s(buf, sizeof(buf), "  viewDirection = float3(%s);\n", G->BackProject_Vector1.c_str());
-					else
-						sprintf_s(buf, sizeof(buf), "  viewDirection = float3(%s);\n", G->BackProject_Vector2.c_str());
-					mOutput.insert(mOutput.end() - 1, buf, buf + strlen(buf));
-					mPatched = true;
-
-					// If we have a projection, make mono.
-					if (viewProjectMatrix)
-					{
-						auto writePos = mOutput.end() - 1;
-						if (*writePos != '\n')
-							--writePos;
-						mOutput.insert(writePos, StereoDecl, StereoDecl + strlen(StereoDecl));
-						stereoParamsWritten = true;
-						char buffer[256];
-						sprintf_s(buffer, sizeof(buffer), "%s.x -= separation * (%s.w - convergence);\n",
-						          mSV_Position.c_str(), mSV_Position.c_str());
-						mOutput.insert(mOutput.end() - 1, buffer, buffer + strlen(buffer));
-					}
-				}
-				mOutput.pop_back();
-			}
-
-			// Process copies of SV_Position.
-			if (!isMono && G->fixSvPosition && mUsesProjection && !mSV_Position.empty())
-			{
-				auto positionValue = mOutputRegisterValues.find(mSV_Position);
-				if (positionValue != mOutputRegisterValues.end())
-				{
-					size_t dotPos = positionValue->second.rfind('.');
-					string rvalue = positionValue->second;
-					if (dotPos > 0)
-						rvalue = positionValue->second.substr(0, dotPos);
-					// Search for same value on other outputs.
-					for (auto i = mOutputRegisterValues.begin(); i != mOutputRegisterValues.end(); ++i)
-					{
-						// Ignore main output register
-						if (!i->first.compare(mSV_Position))
-							continue;
-						// Check for float 4 type.
-						auto dataType = mOutputRegisterType.find(i->first);
-						if (dataType == mOutputRegisterType.end() || dataType->second != DT_float4)
-							continue;
-						dotPos = i->second.rfind('.');
-						string rvalue2 = i->second;
-						if (dotPos > 0)
-							rvalue2 = i->second.substr(0, dotPos);
-						if (!rvalue2.compare(rvalue))
-						{
-							// Write params before return;.
-							if (!stereoParamsWritten)
-							{
-								auto writePos = mOutput.end() - 1;
-								while (*writePos != '\n')
-									--writePos;
-								--writePos;
-								while (*writePos != '\n')
-									--writePos;
-								mOutput.insert(writePos, StereoDecl, StereoDecl + strlen(StereoDecl));
-								stereoParamsWritten = true;
-							}
-
-							// Back up to before the final return statement to output.
-							auto writePos = mOutput.end() - 1;
-							while (*writePos != '\n')
-								--writePos;
-							--writePos;
-							while (*writePos != '\n')
-								--writePos;
-							char buffer[256];
-							string outputReg = i->first;
-							if (outputReg.find('.') != string::npos)
-								outputReg = outputReg.substr(0, outputReg.find('.'));
-							sprintf_s(buffer, sizeof(buffer), "\n%s.x += separation * (%s.w - convergence);",
-							          outputReg.c_str(), outputReg.c_str());
-							mOutput.insert(writePos, buffer, buffer + strlen(buffer));
-							mPatched = true;
-						}
-					}
-				}
-			}
-			if (G->recompileVs)
-				mPatched = true;
-		}
-
-		// Pixel shader patches.
-		if (!mShaderType.substr(0, 3).compare("ps_"))
-		{
-			// Search for depth texture.
-			bool wposAvailable = false;
-			map<int, string>::iterator depthTexture;
-			for (depthTexture = mTextureNames.begin(); depthTexture != mTextureNames.end(); ++depthTexture)
-			{
-				if (depthTexture->second == G->ZRepair_DepthTexture1)
-					break;
-			}
-			if (depthTexture != mTextureNames.end())
-			{
-				long found = 0;
-				for (auto i = mCBufferData.begin(); i != mCBufferData.end(); ++i)
-					for (unsigned int j = 0; j < G->ZRepair_Dependencies1.size(); ++j)
-						if (i->second.Name == G->ZRepair_Dependencies1[j])
-							found |= 1 << j;
-				if (G->ZRepair_Dependencies1.empty() || found == (1 << G->ZRepair_Dependencies1.size()) - 1)
-				{
-					mOutput.push_back(0);
-					// Search depth texture usage.
-					sprintf_s(op1, sizeof(op1), " = %s.Sample", G->ZRepair_DepthTexture1.c_str());
-					char *pos = strstr(mOutput.data(), op1);
-					ptrdiff_t searchPos = 0; // used as difference between pointers.
-					while (pos)
-					{
-						char *bpos = pos;
-						while (*--bpos != ' ')
-							;
-						// constant expression?
-						char *endPos = strchr(pos, ',') + 2;
-						bool constantDeclaration = endPos[0] == 'v' && endPos[1] >= '0' && endPos[1] <= '9';
-						endPos = strchr(endPos, '\n');
-						while (*--endPos != ')')
-							;
-						++endPos;
-						pos += 3;
-						string depthBufferStatement(pos, endPos);
-						searchPos = endPos - mOutput.data();
-						char buf[512];
-						if (!wposAvailable)
-						{
-							sprintf_s(buf, sizeof(buf),
-							          "float4 zpos4 = %s;\n"
-							          "float zTex = zpos4.%c;\n"
-							          "float zpos = %s;\n"
-							          "float wpos = 1.0 / zpos;\n",
-							          depthBufferStatement.c_str(), G->ZRepair_DepthTextureReg1,
-							          G->ZRepair_ZPosCalc1.c_str());
-						}
-						else
-						{
-							sprintf_s(buf, sizeof(buf),
-							          "zpos4 = %s;\n"
-							          "zTex = zpos4.%c;\n"
-							          "zpos = %s;\n"
-							          "wpos = 1.0 / zpos;\n",
-							          depthBufferStatement.c_str(), G->ZRepair_DepthTextureReg1,
-							          G->ZRepair_ZPosCalc1.c_str());
-						}
-						if (constantDeclaration && !wposAvailable)
-						{
-							// Copy depth texture usage to top.
-							//mCodeStartPos = mOutput.insert(mOutput.begin() + mCodeStartPos, buf, buf + strlen(buf)) - mOutput.begin();
-							auto iter = mOutput.insert(mOutput.begin() +
-							                               static_cast<vector<char>::difference_type>(mCodeStartPos),
-							                           buf, buf + strlen(buf));
-							mCodeStartPos = iter - mOutput.begin();
-							mCodeStartPos += strlen(buf);
-						}
-						else if (!wposAvailable)
-						{
-							// Leave declaration where it is.
-							while (*pos != '\n')
-								--pos;
-							//mCodeStartPos = mOutput.insert(mOutput.begin() + (pos + 1 - mOutput.data()), buf, buf + strlen(buf)) - mOutput.begin();
-							auto iter =
-							    mOutput.insert(mOutput.begin() + (pos + 1 - mOutput.data()), buf, buf + strlen(buf));
-							mCodeStartPos = iter - mOutput.begin();
-							mCodeStartPos += strlen(buf);
-						}
-						else
-						{
-							while (*pos != '\n')
-								--pos;
-							mOutput.insert(mOutput.begin() + (pos + 1 - mOutput.data()), buf, buf + strlen(buf));
-						}
-						searchPos += static_cast<ptrdiff_t>(strlen(buf));
-						wposAvailable = true;
-						pos = strstr(mOutput.data() + searchPos, op1);
-					}
-					mOutput.pop_back();
-				}
-			}
-			if (!wposAvailable)
-			{
-				for (depthTexture = mTextureNames.begin(); depthTexture != mTextureNames.end(); ++depthTexture)
-				{
-					if (depthTexture->second == G->ZRepair_DepthTexture2)
-						break;
-				}
-				if (depthTexture != mTextureNames.end())
-				{
-					long found = 0;
-					for (auto i = mCBufferData.begin(); i != mCBufferData.end(); ++i)
-						for (unsigned int j = 0; j < G->ZRepair_Dependencies2.size(); ++j)
-							if (i->second.Name == G->ZRepair_Dependencies2[j])
-								found |= 1 << j;
-					if (G->ZRepair_Dependencies2.empty() || found == (1 << G->ZRepair_Dependencies2.size()) - 1)
-					{
-						mOutput.push_back(0);
-						// Search depth texture usage.
-						sprintf_s(op1, sizeof(op1), " = %s.Sample", G->ZRepair_DepthTexture2.c_str());
-						char *pos = strstr(mOutput.data(), op1);
-						if (pos)
-						{
-							char *bpos = pos;
-							while (*--bpos != ' ')
-								;
-							// constant expression?
-							char *endPos = strchr(pos, ',') + 2;
-							bool constantDeclaration = endPos[0] == 'v' && endPos[1] >= '0' && endPos[1] <= '9';
-							endPos = strchr(endPos, '\n');
-							while (*--endPos != ')')
-								;
-							++endPos;
-							pos += 3;
-							string depthBufferStatement(pos, endPos);
-							auto wpos = mOutput.begin();
-							wpos = mOutput.erase(wpos + (pos - mOutput.data()), wpos + (endPos - mOutput.data()));
-							const char ZPOS_REG[] = "zpos4";
-							wpos = mOutput.insert(wpos, ZPOS_REG, ZPOS_REG + strlen(ZPOS_REG));
-							char buf[256];
-							sprintf_s(buf, sizeof(buf),
-							          "float4 zpos4 = %s;\n"
-							          "float zTex = zpos4.%c;\n"
-							          "float zpos = %s;\n"
-							          "float wpos = 1.0 / zpos;\n",
-							          depthBufferStatement.c_str(), G->ZRepair_DepthTextureReg2,
-							          G->ZRepair_ZPosCalc2.c_str());
-
-							// There are a whole series of fixes to the statements that are doing mOutput.insert() - mOutput.begin();
-							// We would get a series of Asserts (vector mismatch), but only rarely, usually at starting a new game in AC3.
-							// The problem appers to be that mOutput.begin() was being calculated BEFORE the mOutput.insert(), which seems to
-							// be the compiler optimizing.
-							// The problem seems to be that the Insert could move the mOutput array altogether, and because the funny use of
-							// vector<char> the vector winds up being closeset to a char* pointer.  With the pointer moved, the saved off
-							// mOutput.begin() was invalid and would cause the debug Assert.
-							// By calculating that AFTER the insert has finished, we can avoid this rare buffer movement.
-							// I fixed every instance I could find of this insert-begin, not just the one that crashed.
-							// Previous code left as example of expected behavior, and documentation for where changes happened.
-							// It took two days to figure out, it's worth some comments.
-
-							if (constantDeclaration)
-							{
-								// Copy depth texture usage to top.
-								//mCodeStartPos = mOutput.insert(mOutput.begin() + mCodeStartPos, buf, buf + strlen(buf)) - mOutput.begin();
-								auto iter = mOutput.insert(
-								    mOutput.begin() + static_cast<vector<char>::difference_type>(mCodeStartPos), buf,
-								    buf + strlen(buf));
-								mCodeStartPos = iter - mOutput.begin();
-								mCodeStartPos += strlen(buf);
-							}
-							else
-							{
-								// Leave declaration where it is.
-								while (*wpos != '\n')
-									--wpos;
-								//mCodeStartPos = mOutput.insert(wpos + 1, buf, buf + strlen(buf)) - mOutput.begin();
-								auto iter = mOutput.insert(wpos + 1, buf, buf + strlen(buf));
-								mCodeStartPos = iter - mOutput.begin();
-								mCodeStartPos += strlen(buf);
-							}
-							wposAvailable = true;
-						}
-						mOutput.pop_back();
-					}
-				}
-			}
-
-			// Search for position texture.
-			if (!wposAvailable)
-			{
-				map<int, string>::iterator positionTexture;
-				for (positionTexture = mTextureNames.begin(); positionTexture != mTextureNames.end(); ++positionTexture)
-				{
-					if (positionTexture->second == G->ZRepair_PositionTexture)
-						break;
-				}
-				if (positionTexture != mTextureNames.end())
-				{
-					mOutput.push_back(0);
-					// Search position texture usage.
-					sprintf_s(op1, sizeof(op1), " = %s.Sample", G->ZRepair_PositionTexture.c_str());
-					char *pos = strstr(mOutput.data(), op1);
-					if (pos)
-					{
-						char *bpos = pos;
-						while (bpos > mOutput.data() && bpos[-1] != ' ')
-							--bpos;
-						if (bpos == mOutput.data())
-						{
-							logDecompileError("Malformed position register declaration");
-							mOutput.pop_back();
-							return;
-						}
-						const string registerName(bpos, pos);
-						char buf[512];
-						if (registerName.size() >= sizeof(buf))
-						{
-							logDecompileError("Position register name is too long");
-							mOutput.pop_back();
-							return;
-						}
-						strcpy_s(buf, sizeof(buf), registerName.c_str());
-						applySwizzle(".xyz", buf);
-						char calcStatement[256];
-						sprintf_s(calcStatement, sizeof(calcStatement), G->ZRepair_WorldPosCalc.c_str(), buf);
-						sprintf_s(buf, sizeof(buf),
-						          "\nfloat3 worldPos = %s;"
-						          "\nfloat zpos = worldPos.z;"
-						          "\nfloat wpos = 1.0 / zpos;",
-						          calcStatement);
-						pos = strchr(pos, '\n');
-
-						//mCodeStartPos = mOutput.insert(mOutput.begin() + (pos - mOutput.data()), buf, buf + strlen(buf)) - mOutput.begin();
-						auto iter = mOutput.insert(mOutput.begin() + (pos - mOutput.data()), buf, buf + strlen(buf));
-						mCodeStartPos = iter - mOutput.begin();
-						mCodeStartPos += strlen(buf);
-						wposAvailable = true;
-					}
-					mOutput.pop_back();
-				}
-			}
-
-			// Add depth texture, as a last resort, but only if it's specified in d3dx.ini
-			if (!wposAvailable && G->ZRepair_DepthBuffer)
-			{
-				const char *INJECT_HEADER = "float4 zpos4 = InjectedDepthTexture.Load((int3) injectedScreenPos.xyz);\n"
-				                            "float zpos = zpos4.x - 1;\n"
-				                            "float wpos = 1.0 / zpos;\n";
-				// Copy depth texture usage to top.
-				//mCodeStartPos = mOutput.insert(mOutput.begin() + mCodeStartPos, INJECT_HEADER, INJECT_HEADER + strlen(INJECT_HEADER)) - mOutput.begin();
-				auto iter = mOutput.insert(mOutput.begin() + static_cast<vector<char>::difference_type>(mCodeStartPos),
-				                           INJECT_HEADER, INJECT_HEADER + strlen(INJECT_HEADER));
-				mCodeStartPos = iter - mOutput.begin();
-				mCodeStartPos += strlen(INJECT_HEADER);
-
-				// Add screen position parameter.
-				char *pos = strstr(mOutput.data(), "void main(");
-
-				// This section appeared to back up the pos pointer too far, and write the injection
-				// text into the header instead of the var block.  It looks to me like this was intended
-				// to be a while loop, and accidentally worked.
-
-				// It seems to me that ALL output variables will start with SV_, so there is no point
-				// in doing both 'out' and SV_.
-				// There will always be at least one output parameter of SV_*
-				// This is heavily modified from what it was.
-
-				// This is now inserted as the first parameter, because any later can generate
-				// an error in some shaders complaining that user SV vars must come before system SV vars.
-				// It seems to be fine, if not exactly correct, to have it as first parameter.
-
-				while (*++pos != '\n')
-					;
-				assert(pos != nullptr);
-
-				const char *PARAM_HEADER = "\nfloat4 injectedScreenPos : SV_Position,";
-				mOutput.insert(mOutput.begin() + (pos - mOutput.data()), PARAM_HEADER,
-				               PARAM_HEADER + strlen(PARAM_HEADER));
-				mCodeStartPos += strlen(PARAM_HEADER);
-				wposAvailable = true;
-			}
-
-			if (wposAvailable && !G->InvTransforms.empty())
-			{
-				CBufferData::iterator keyFind;
-				for (keyFind = mCBufferData.begin(); keyFind != mCBufferData.end(); ++keyFind)
-				{
-					bool found = false;
-					for (auto j = G->InvTransforms.begin(); j != G->InvTransforms.end(); ++j)
-						if (keyFind->second.Name == *j)
-							found = true;
-					if (found)
-						break;
-					if (!G->ObjectPos_ID1.empty() && keyFind->second.Name.find(G->ObjectPos_ID1) != string::npos)
-						break;
-					if (!G->ObjectPos_ID2.empty() && keyFind->second.Name.find(G->ObjectPos_ID2) != string::npos)
-						break;
-					if (!G->MatrixPos_ID1.empty() && keyFind->second.Name == G->MatrixPos_ID1)
-						break;
-				}
-				if (keyFind != mCBufferData.end())
-				{
-					mOutput.push_back(0);
-					if (!stereoParamsWritten)
-					{
-						if (mOutput[mCodeStartPos] != '\n')
-							--mCodeStartPos;
-						//mCodeStartPos = mOutput.insert(mOutput.begin() + mCodeStartPos, StereoDecl, StereoDecl + strlen(StereoDecl)) - mOutput.begin();
-						auto iter =
-						    mOutput.insert(mOutput.begin() + static_cast<vector<char>::difference_type>(mCodeStartPos),
-							               StereoDecl, StereoDecl + strlen(StereoDecl));
-						mCodeStartPos = iter - mOutput.begin();
-						mCodeStartPos += strlen(StereoDecl);
-					}
-
-					for (auto invT = G->InvTransforms.begin(); invT != G->InvTransforms.end(); ++invT)
-					{
-						char buf[128];
-						sprintf_s(buf, sizeof(buf), " %s._m00", invT->c_str());
-						char *pos = strstr(mOutput.data(), buf);
-						if (pos)
-						{
-							pos += strlen(buf);
-							char *mpos = pos;
-							while (*mpos != '*' && *mpos != '\n')
-								++mpos;
-							if (*mpos == '*')
-							{
-								char *bpos = mpos + 2;
-								while (*bpos != ' ' && *bpos != ';')
-									++bpos;
-								string regName(mpos + 2, bpos);
-								size_t dotPos = regName.rfind('.');
-								if (dotPos != string::npos)
-									regName = regName.substr(0, dotPos + 2);
-								while (*mpos != '\n')
-									--mpos;
-								sprintf_s(buf, sizeof(buf), "\n%s -= separation * (wpos - convergence);",
-								          regName.c_str());
-								mOutput.insert(mOutput.begin() + (mpos - mOutput.data()), buf, buf + strlen(buf));
-								mPatched = true;
-							}
-							else
-							{
-								mpos = pos;
-								while (*mpos != '(' && *mpos != '\n')
-									--mpos;
-								if (!strncmp(mpos - 3, "dot(", 4))
-								{
-									char *bpos = mpos + 1;
-									while (*bpos != ' ' && *bpos != ',' && *bpos != ';')
-										++bpos;
-									string regName(mpos + 1, bpos);
-									size_t dotPos = regName.rfind('.');
-									if (dotPos != string::npos)
-										regName = regName.substr(0, dotPos + 2);
-									while (*mpos != '\n')
-										--mpos;
-									sprintf_s(buf, sizeof(buf), "\n%s -= separation * (wpos - convergence);",
-									          regName.c_str());
-									mOutput.insert(mOutput.begin() + (mpos - mOutput.data()), buf, buf + strlen(buf));
-									mPatched = true;
-								}
-							}
-						}
-					}
-					bool parameterWritten = false;
-					const char *ParamPos1 = "SV_Position0,";
-					const char *ParamPos2 = "\n  out ";
-					const char *NewParam = "\nfloat3 viewDirection : TEXCOORD31,";
-
-					if (!G->ObjectPos_ID1.empty())
-					{
-						size_t offset = strstr(mOutput.data(), "void main(") -
-						                mOutput.data(); // pointer difference, but only used as offset.
-						while (offset < mOutput.size())
-						{
-							char *pos = strstr(mOutput.data() + offset, G->ObjectPos_ID1.c_str());
-							if (!pos)
-								break;
-							pos += G->ObjectPos_ID1.length();
-							offset = pos - mOutput.data();
-							if (*pos == '[')
-								pos = strchr(pos, ']') + 1;
-							if ((pos[1] == 'x' || pos[1] == 'y' || pos[1] == 'z') &&
-							    (pos[2] == 'x' || pos[2] == 'y' || pos[2] == 'z') &&
-							    (pos[3] == 'x' || pos[3] == 'y' || pos[3] == 'z'))
-							{
-								char *lightPosDecl = pos + 1;
-								while (*--pos != '=')
-									;
-								char *bpos = pos;
-								while (*--bpos != '\n')
-									;
-								size_t size = (pos - 1) - (bpos + 3);
-								if (size >= sizeof(op1))
-								{
-									logDecompileError("Object position expression is too long");
-									return;
-								}
-								memcpy(op1, bpos + 3, size);
-								op1[size] = 0;
-
-								strcpy_s(op2, op1);
-								applySwizzle(".x", op2);
-								strcpy_s(op3, op1);
-								applySwizzle(".y", op3);
-								strcpy_s(op4, op1);
-								applySwizzle(".z", op4);
-								char buf[512];
-								if (G->ObjectPos_MUL1.empty())
-									G->ObjectPos_MUL1 = string("1,1,1");
-								sprintf_s(
-								    buf, sizeof(buf),
-								    "\nfloat3 stereoPos%dMul = float3(%s);"
-								    "\n%s += viewDirection.%c * separation * (wpos - convergence) * stereoPos%dMul.x;"
-								    "\n%s += viewDirection.%c * separation * (wpos - convergence) * stereoPos%dMul.y;"
-								    "\n%s += viewDirection.%c * separation * (wpos - convergence) * stereoPos%dMul.z;",
-								    uuidVar, G->ObjectPos_MUL1.c_str(), op2, lightPosDecl[0], uuidVar, op3,
-								    lightPosDecl[1], uuidVar, op4, lightPosDecl[2], uuidVar);
-								++uuidVar;
-								pos = strchr(pos, '\n');
-								mOutput.insert(mOutput.begin() + (pos - mOutput.data()), buf, buf + strlen(buf));
-								offset += strlen(buf);
-								mPatched = true;
-								if (!parameterWritten)
-								{
-									char *posParam1 = strstr(mOutput.data(), ParamPos1);
-									char *posParam2 = strstr(mOutput.data(), ParamPos2);
-									char *posParam = posParam1 ? posParam1 : posParam2;
-									while (*posParam != '\n')
-										--posParam;
-									mOutput.insert(mOutput.begin() + (posParam - mOutput.data()), NewParam,
-									               NewParam + strlen(NewParam));
-									offset += strlen(NewParam);
-								}
-							}
-						}
-					}
-
-					if (!G->ObjectPos_ID2.empty())
-					{
-						size_t offset = strstr(mOutput.data(), "void main(") -
-						                mOutput.data(); // pointer difference, but only used as offset.
-						while (offset < mOutput.size())
-						{
-							char *pos = strstr(mOutput.data() + offset, G->ObjectPos_ID2.c_str());
-							if (!pos)
-								break;
-							pos += G->ObjectPos_ID2.length();
-							offset = pos - mOutput.data();
-							if (*pos == '[')
-								pos = strchr(pos, ']') + 1;
-							if ((pos[1] == 'x' || pos[1] == 'y' || pos[1] == 'z') &&
-							    (pos[2] == 'x' || pos[2] == 'y' || pos[2] == 'z') &&
-							    (pos[3] == 'x' || pos[3] == 'y' || pos[3] == 'z'))
-							{
-								char *spotPosDecl = pos + 1;
-								while (*--pos != '=')
-									;
-								char *bpos = pos;
-								while (*--bpos != '\n')
-									;
-								size_t size = (pos - 1) - (bpos + 3);
-								if (size >= sizeof(op1))
-								{
-									logDecompileError("Object position expression is too long");
-									return;
-								}
-								memcpy(op1, bpos + 3, size);
-								op1[size] = 0;
-
-								strcpy_s(op2, op1);
-								applySwizzle(".x", op2);
-								strcpy_s(op3, op1);
-								applySwizzle(".y", op3);
-								strcpy_s(op4, op1);
-								applySwizzle(".z", op4);
-								char buf[512];
-								if (G->ObjectPos_MUL2.empty())
-									G->ObjectPos_MUL2 = string("1,1,1");
-								sprintf_s(
-								    buf, sizeof(buf),
-								    "\nfloat3 stereoPos%dMul = float3(%s);"
-								    "\n%s += viewDirection.%c * separation * (wpos - convergence) * stereoPos%dMul.x;"
-								    "\n%s += viewDirection.%c * separation * (wpos - convergence) * stereoPos%dMul.y;"
-								    "\n%s += viewDirection.%c * separation * (wpos - convergence) * stereoPos%dMul.z;",
-								    uuidVar, G->ObjectPos_MUL2.c_str(), op2, spotPosDecl[0], uuidVar, op3,
-								    spotPosDecl[1], uuidVar, op4, spotPosDecl[2], uuidVar);
-								++uuidVar;
-								pos = strchr(pos, '\n');
-								mOutput.insert(mOutput.begin() + (pos - mOutput.data()), buf, buf + strlen(buf));
-								offset += strlen(buf);
-								mPatched = true;
-								if (!parameterWritten)
-								{
-									char *posParam1 = strstr(mOutput.data(), ParamPos1);
-									char *posParam2 = strstr(mOutput.data(), ParamPos2);
-									char *posParam = posParam1 ? posParam1 : posParam2;
-									while (*posParam != '\n')
-										--posParam;
-									mOutput.insert(mOutput.begin() + (posParam - mOutput.data()), NewParam,
-									               NewParam + strlen(NewParam));
-									offset += strlen(NewParam);
-									parameterWritten = true;
-								}
-							}
-						}
-					}
-
-					if (!G->MatrixPos_ID1.empty())
-					{
-						string ShadowPos1 = G->MatrixPos_ID1 + "._m00_m10_m20_m30 * ";
-						string ShadowPos2 = G->MatrixPos_ID1 + "._m01_m11_m21_m31 * ";
-						string ShadowPos3 = G->MatrixPos_ID1 + "._m02_m12_m22_m32 * ";
-						char *pos1 = strstr(mOutput.data(), ShadowPos1.c_str());
-						char *pos2 = strstr(mOutput.data(), ShadowPos2.c_str());
-						char *pos3 = strstr(mOutput.data(), ShadowPos3.c_str());
-						if (pos1 && pos2 && pos3)
-						{
-							string regName1(pos1 + ShadowPos1.length(), strchr(pos1 + ShadowPos1.length(), '.') + 2);
-							string regName2(pos2 + ShadowPos2.length(), strchr(pos2 + ShadowPos2.length(), '.') + 2);
-							string regName3(pos3 + ShadowPos3.length(), strchr(pos3 + ShadowPos3.length(), '.') + 2);
-							char *pos = std::min(std::min(pos1, pos2), pos3);
-							while (*--pos != '\n')
-								;
-							char buf[512];
-							if (G->MatrixPos_MUL1.empty())
-								G->MatrixPos_MUL1 = string("1,1,1");
-							_snprintf_s(
-							    buf, 512, 512,
-							    "\nfloat3 stereoMat%dMul = float3(%s);"
-							    "\n%s -= viewDirection.x * separation * (wpos - convergence) * stereoMat%dMul.x;"
-							    "\n%s -= viewDirection.y * separation * (wpos - convergence) * stereoMat%dMul.y;"
-							    "\n%s -= viewDirection.z * separation * (wpos - convergence) * stereoMat%dMul.z;",
-							    uuidVar, G->MatrixPos_MUL1.c_str(), regName1.c_str(), uuidVar, regName2.c_str(),
-							    uuidVar, regName3.c_str(), uuidVar);
-							++uuidVar;
-							mOutput.insert(mOutput.begin() + (pos - mOutput.data()), buf, buf + strlen(buf));
-							mPatched = true;
-
-							if (!parameterWritten)
-							{
-								char *posParam1 = strstr(mOutput.data(), ParamPos1);
-								char *posParam2 = strstr(mOutput.data(), ParamPos2);
-								char *posParam = posParam1 ? posParam1 : posParam2;
-								if (posParam != nullptr)
-								{
-									while (*posParam != '\n')
-										--posParam;
-									mOutput.insert(mOutput.begin() + (posParam - mOutput.data()), NewParam,
-									               NewParam + strlen(NewParam));
-								}
-							}
-						}
-					}
-
-					mOutput.pop_back();
-				}
-			}
-		}
-	}
-
 	// Common routine for handling the no header info case for declarations.
 	// This is grim, because we add the '4' to the format by default, as we
 	// cannot determine the actual size of a declaration without reflection data.
@@ -4089,7 +3210,6 @@ class Decompiler
 		sprintf_s(buffer, sizeof(buffer), "%s t%d : register(t%d);\n\n", mTextureType[bufIndex].c_str(), bufIndex,
 		          bufIndex);
 		mOutput.insert(mOutput.begin(), buffer, buffer + strlen(buffer));
-		mCodeStartPos += strlen(buffer);
 	}
 
 	// General output routine while decoding shader, to automatically apply indenting to HLSL code.
@@ -4819,120 +3939,9 @@ class Decompiler
 		}
 	}
 
-	//dx9
-	//get component from Instruction
-	string GetComponentStrFromInstruction(Instruction *instr, int opIndex)
-	{
-		assert(instr != nullptr);
-		const char *componentX = "x";
-		const char *componentY = "y";
-		const char *componentZ = "z";
-		const char *componentW = "w";
-		const char *component[] = {componentX, componentY, componentZ, componentW};
-
-		char buff[opcodeSize];
-		buff[0] = 0;
-
-		if (instr->asOperands[opIndex].eSelMode == OPERAND_4_COMPONENT_MASK_MODE)
-		{
-			if (instr->asOperands[opIndex].ui32CompMask & OPERAND_4_COMPONENT_MASK_X)
-			{
-				sprintf_s(buff, opcodeSize, "%s", componentX);
-			}
-
-			if (instr->asOperands[opIndex].ui32CompMask & OPERAND_4_COMPONENT_MASK_Y)
-			{
-				sprintf_s(buff, opcodeSize, "%s%s", buff, componentY);
-			}
-
-			if (instr->asOperands[opIndex].ui32CompMask & OPERAND_4_COMPONENT_MASK_Z)
-			{
-				sprintf_s(buff, opcodeSize, "%s%s", buff, componentZ);
-			}
-
-			if (instr->asOperands[opIndex].ui32CompMask & OPERAND_4_COMPONENT_MASK_W)
-			{
-				sprintf_s(buff, opcodeSize, "%s%s", buff, componentW);
-			}
-		}
-		else if (instr->asOperands[opIndex].eSelMode == OPERAND_4_COMPONENT_SWIZZLE_MODE)
-		{
-			for (int i = 0; i < 4; i++)
-			{
-				sprintf_s(buff, opcodeSize, "%s%s", buff, component[instr->asOperands[opIndex].aui32Swizzle[i]]);
-			}
-		}
-		else if ((instr->asOperands[opIndex].eSelMode == OPERAND_4_COMPONENT_SELECT_1_MODE))
-		{
-			sprintf_s(buff, opcodeSize, "%s", component[instr->asOperands[opIndex].aui32Swizzle[0]]);
-		}
-
-		return string(buff);
-	}
-
-	//0 different, 1 same, 2 same but sign different
-	int IsInstructionOperandSame(Instruction *instr1, int opIndex1, Instruction *instr2, int opIndex2,
-	                             const char *instr1Op1 = nullptr, const char *instr2Op1 = nullptr)
-	{
-		Operand &op1 = instr1->asOperands[opIndex1];
-		Operand &op2 = instr2->asOperands[opIndex2];
-
-		string component1 = GetComponentStrFromInstruction(instr1, opIndex1);
-		string component2 = GetComponentStrFromInstruction(instr2, opIndex2);
-
-		char buff1[opcodeSize];
-		char buff2[opcodeSize];
-		sprintf_s(buff1, opcodeSize, "r%d.%s", op1.ui32RegisterNumber, component1.c_str());
-		sprintf_s(buff2, opcodeSize, "r%d.%s", op2.ui32RegisterNumber, component2.c_str());
-
-		if (instr1Op1 != nullptr)
-		{
-			char buff3[opcodeSize];
-			sprintf_s(buff3, opcodeSize, ".%s", instr1Op1);
-			applySwizzle(buff3, buff1);
-		}
-
-		if (instr2Op1 != nullptr)
-		{
-			if (instr1Op1 == nullptr)
-			{
-				applySwizzle(".xyz", buff1);
-			}
-
-			char buff4[opcodeSize];
-			sprintf_s(buff4, opcodeSize, ".%s", instr2Op1);
-			applySwizzle(buff4, buff2);
-		}
-
-		bool same = false;
-
-		if (strcmp(buff1, buff2) == 0)
-		{
-			same = true;
-		}
-
-		if (same)
-		{
-			if (((op1.eModifier == OPERAND_MODIFIER_NEG || op1.eModifier == OPERAND_MODIFIER_ABSNEG) &&
-			     (op2.eModifier == OPERAND_MODIFIER_NONE || op2.eModifier == OPERAND_MODIFIER_ABS)) ||
-			    ((op2.eModifier == OPERAND_MODIFIER_NEG || op2.eModifier == OPERAND_MODIFIER_ABSNEG) &&
-			     (op1.eModifier == OPERAND_MODIFIER_NONE || op1.eModifier == OPERAND_MODIFIER_ABS)))
-			{
-				return 2;
-			}
-
-			return 1;
-		}
-
-		return 0;
-	}
-	//dx9
-
 	void ParseCode(Shader *shader, const char *c, size_t size)
 	{
-		mOutputRegisterValues.clear();
 		mBooleanRegisters.clear();
-		mCodeStartPos = mOutput.size();
 
 		char buffer[512];
 		size_t pos = 0;
@@ -4980,8 +3989,8 @@ class Decompiler
 			// Some shaders seen in World of Diving contain multiple shader programs.
 			// Ignore any instructions from old shader models that we do not handle to
 			// avoid crashes.
-			if (!shader->dx9Shader && (!strncmp(statement, "vs_1", 4) || !strncmp(statement, "vs_2", 4) ||
-			                           !strncmp(statement, "ps_1", 4) || !strncmp(statement, "ps_2", 4)))
+			if (!strncmp(statement, "vs_1", 4) || !strncmp(statement, "vs_2", 4) || !strncmp(statement, "ps_1", 4) ||
+			    !strncmp(statement, "ps_2", 4))
 			{
 				skip_shader = true;
 				NextLine(c, pos, size);
@@ -5065,7 +4074,6 @@ class Decompiler
 						          "}\n\n",
 						          bufIndex, bufIndex, bufIndex, bufSize);
 						mOutput.insert(mOutput.begin(), buffer, buffer + strlen(buffer));
-						mCodeStartPos += strlen(buffer);
 						for (int j = 0; j < bufSize; ++j)
 						{
 							sprintf_s(buffer, sizeof(buffer), "cb%d[%d]", bufIndex, j);
@@ -5107,7 +4115,6 @@ class Decompiler
 					          prefix, bufIndex, bufStride / 4, uav ? "RW" : "", prefix, bufIndex, prefix, bufIndex,
 					          prefix, bufIndex);
 					mOutput.insert(mOutput.begin(), buffer, buffer + strlen(buffer));
-					mCodeStartPos += strlen(buffer);
 
 					if (bufStride % 4)
 					{
@@ -5119,7 +4126,6 @@ class Decompiler
 						          "Known limitation: StructuredBuffer t%d stride %d is not a multiple of 4\n\n",
 						          bufIndex, bufStride);
 						mOutput.insert(mOutput.begin(), buffer, buffer + strlen(buffer));
-						mCodeStartPos += strlen(buffer);
 					}
 				}
 			}
@@ -5149,7 +4155,6 @@ class Decompiler
 				sprintf_s(buffer, sizeof(buffer), "groupshared struct { float val[%d]; } g%d[%d];\n", bufStride / 4,
 				          bufIndex, bufCount);
 				mOutput.insert(mOutput.begin(), buffer, buffer + strlen(buffer));
-				mCodeStartPos += strlen(buffer);
 			}
 			// Create new map entries if there aren't any for dcl_sampler.  This can happen if
 			// there is no Resource Binding section in the shader.  Future work: probably needs to handle arrays too.
@@ -5173,7 +4178,6 @@ class Decompiler
 							sprintf_s(buffer, sizeof(buffer), "SamplerState %s : register(s%d);\n\n",
 							          mSamplerNames[bufIndex].c_str(), bufIndex);
 							mOutput.insert(mOutput.begin(), buffer, buffer + strlen(buffer));
-							mCodeStartPos += strlen(buffer);
 						}
 					}
 					else if (!strcmp(op2, "mode_comparison"))
@@ -5186,7 +4190,6 @@ class Decompiler
 							sprintf_s(buffer, sizeof(buffer), "SamplerComparisonState %s : register(s%d);\n\n",
 							          mSamplerComparisonNames[bufIndex].c_str(), bufIndex);
 							mOutput.insert(mOutput.begin(), buffer, buffer + strlen(buffer));
-							mCodeStartPos += strlen(buffer);
 						}
 					}
 					else
@@ -5284,7 +4287,6 @@ class Decompiler
 							sprintf_s(buffer, sizeof(buffer), "Texture2DMS<%s,%d> t%d : register(t%d);\n\n",
 							          form4.c_str(), dim, bufIndex, bufIndex);
 						mOutput.insert(mOutput.begin(), buffer, buffer + strlen(buffer));
-						mCodeStartPos += strlen(buffer);
 					}
 				}
 			}
@@ -5501,14 +4503,6 @@ class Decompiler
 					else
 						sprintf_s(buffer, sizeof(buffer), "  %s = saturate(%s);\n", writeTarget(op1), ci(op2).c_str());
 					appendOutput(buffer);
-					if (op1[0] == 'o')
-					{
-						char *dotPos = strchr(op1, '.');
-						if (dotPos)
-							*dotPos = 0;
-						if (!dotPos || dotPos[1] == 'x')
-							mOutputRegisterValues[op1] = op2;
-					}
 					removeBoolean(op1);
 					break;
 
@@ -5932,69 +4926,6 @@ class Decompiler
 
 				case OPCODE_LOG:
 				{
-					const int lookahead = 6;
-					if (shader->dx9Shader &&
-					    (iNr + lookahead <
-					     inst_count)) // Known limitation: This is actually a lookahead code path and may not be DX9 specific
-					{
-						Instruction *nextIns[lookahead];
-						for (int i = 0; i < lookahead; i++)
-						{
-							nextIns[i] = &(*instructions)[iNr + i + 1];
-						}
-
-						if (nextIns[0]->eOpcode == OPCODE_LOG && nextIns[1]->eOpcode == OPCODE_LOG &&
-						    nextIns[2]->eOpcode == OPCODE_MUL && nextIns[3]->eOpcode == OPCODE_EXP &&
-						    nextIns[4]->eOpcode == OPCODE_EXP && nextIns[5]->eOpcode == OPCODE_EXP &&
-						    instr->asOperands[1].ui32RegisterNumber == nextIns[0]->asOperands[1].ui32RegisterNumber &&
-						    nextIns[0]->asOperands[1].ui32RegisterNumber ==
-						        nextIns[1]->asOperands[1].ui32RegisterNumber)
-						{
-							string op1Str;
-							string op3Str;
-
-							//read next instruction
-							for (int i = 0; i < lookahead; i++)
-							{
-								while (c[pos] != 0x0a && pos < size)
-									pos++;
-								pos++;
-
-								if (ReadStatement(c + pos) < 1)
-								{
-									logDecompileError("Error parsing statement: " + string(c + pos, 80));
-									return;
-								}
-
-								if (i == 2)
-								{
-									op1Str = op1;
-									applySwizzle(op1, op3);
-									op3Str = op3;
-								}
-							}
-
-							sprintf_s(buffer, sizeof(buffer), "  r%d.%s%s%s = pow(r%d.%s%s%s, %s);\n",
-							          nextIns[3]->asOperands[0].ui32RegisterNumber,
-							          GetComponentStrFromInstruction(nextIns[3], 0).c_str(),
-							          GetComponentStrFromInstruction(nextIns[4], 0).c_str(),
-							          GetComponentStrFromInstruction(nextIns[5], 0).c_str(),
-							          instr->asOperands[1].ui32RegisterNumber,
-							          GetComponentStrFromInstruction(instr, 1).c_str(),
-							          GetComponentStrFromInstruction(nextIns[0], 1).c_str(),
-							          GetComponentStrFromInstruction(nextIns[1], 1).c_str(), op3Str.c_str());
-
-							appendOutput(buffer);
-
-							while (c[pos] != 0x0a && pos < size)
-								pos++;
-							pos++;
-							mLastStatement = nextIns[5];
-							iNr += lookahead + 1;
-							continue;
-						}
-					}
-
 					remapTarget(op1);
 					applySwizzle(op1, op2);
 					if (!instr->bSaturate)
@@ -6260,54 +5191,6 @@ class Decompiler
 
 				case OPCODE_MAX:
 				{
-					const int lookahead = 1;
-					if (shader->dx9Shader &&
-					    (iNr + lookahead <
-					     inst_count)) // Known limitation: This is actually a lookahead code path and may not be DX9 specific
-					{
-						Instruction *nextIns = &(*instructions)[iNr + 1];
-						if (nextIns->eOpcode == OPCODE_MAD &&
-						    IsInstructionOperandSame(instr, 3, nextIns, 3,
-						                             GetComponentStrFromInstruction(instr, 0).c_str(),
-						                             GetComponentStrFromInstruction(nextIns, 0).c_str()) == 2 &&
-						    IsInstructionOperandSame(instr, 0, nextIns, 2, nullptr,
-						                             GetComponentStrFromInstruction(nextIns, 0).c_str()) == 1)
-						{
-							applySwizzle(op1, op2);
-							applySwizzle(op1, op3);
-
-							char y[opcodeSize];
-							sprintf_s(y, opcodeSize, "%s * %s", op2, op3);
-
-							//read next instruction
-							for (int i = 0; i < lookahead; i++)
-							{
-								while (c[pos] != 0x0a && pos < size)
-									pos++;
-								pos++;
-
-								if (ReadStatement(c + pos) < 1)
-								{
-									logDecompileError("Error parsing statement: " + string(c + pos, 80));
-									return;
-								}
-							}
-
-							remapTarget(op1);
-							applySwizzle(op1, op2);
-							applySwizzle(op1, op4);
-							sprintf_s(buffer, opcodeSize, "  %s = lerp(%s, %s, %s);\n", op1, op4, y, op2);
-							appendOutput(buffer);
-
-							while (c[pos] != 0x0a && pos < size)
-								pos++;
-							pos++;
-							mLastStatement = nextIns;
-							iNr += lookahead + 1;
-							continue;
-						}
-					}
-
 					remapTarget(op1);
 					applySwizzle(op1, fixImm(op2, instr->asOperands[1]));
 					applySwizzle(op1, fixImm(op3, instr->asOperands[2]));
@@ -6410,61 +5293,6 @@ class Decompiler
 
 				case OPCODE_DP3:
 				{
-					const int lookahead = 2;
-					if (shader->dx9Shader &&
-					    (iNr + lookahead <
-					     inst_count)) // Known limitation: This is actually a lookahead code path and may not be DX9 specific
-					{
-						Instruction *nextIns[lookahead];
-						for (int i = 0; i < lookahead; i++)
-						{
-							nextIns[i] = &(*instructions)[iNr + i + 1];
-						}
-
-						string outputOp1 = GetComponentStrFromInstruction(nextIns[1], 0);
-
-						if (nextIns[0]->eOpcode == OPCODE_ADD && nextIns[1]->eOpcode == OPCODE_MAD &&
-						    IsInstructionOperandSame(instr, 0, nextIns[0], 1) == 1 &&
-						    IsInstructionOperandSame(instr, 0, nextIns[0], 2) == 1 &&
-						    IsInstructionOperandSame(nextIns[0], 0, nextIns[1], 2) == 2 &&
-						    IsInstructionOperandSame(instr, 1, nextIns[1], 3, nullptr, outputOp1.c_str()) == 1 &&
-						    IsInstructionOperandSame(instr, 2, nextIns[1], 1, nullptr, outputOp1.c_str()) == 1)
-						{
-							//read next instruction
-							for (int i = 0; i < lookahead; i++)
-							{
-								while (c[pos] != 0x0a && pos < size)
-									pos++;
-								pos++;
-
-								if (ReadStatement(c + pos) < 1)
-								{
-									logDecompileError("Error parsing statement: " + string(c + pos, 80));
-									return;
-								}
-							}
-
-							remapTarget(op1);
-							sprintf_s(op2, opcodeSize, "r%d.%s", nextIns[1]->asOperands[3].ui32RegisterNumber,
-							          GetComponentStrFromInstruction(nextIns[1], 3).c_str());
-							sprintf_s(op3, opcodeSize, "r%d.%s", nextIns[1]->asOperands[1].ui32RegisterNumber,
-							          GetComponentStrFromInstruction(nextIns[1], 1).c_str());
-							applySwizzle(op1, op2);
-							applySwizzle(op1, op3);
-
-							sprintf_s(buffer, sizeof(buffer), "  %s = reflect(%s, %s);\n", writeTarget(op1), op2, op3);
-
-							appendOutput(buffer);
-
-							while (c[pos] != 0x0a && pos < size)
-								pos++;
-							pos++;
-							mLastStatement = nextIns[1];
-							iNr += lookahead + 1;
-							continue;
-						}
-					}
-
 					remapTarget(op1);
 					applySwizzle(".xyz", fixImm(op2, instr->asOperands[1]));
 					applySwizzle(".xyz", fixImm(op3, instr->asOperands[2]));
@@ -6481,96 +5309,19 @@ class Decompiler
 
 				case OPCODE_DP4:
 				{
-					const int lookahead = 1;
-					if (shader->dx9Shader &&
-					    (iNr + lookahead <
-					     inst_count)) // Known limitation: This is actually a lookahead code path and may not be DX9 specific
-					{
-						remapTarget(op1);
-						Instruction *nextInstr = &(*instructions)[iNr + 1];
-						string outputOp0 = GetComponentStrFromInstruction(instr, 0);
-
-						//nrm generate two instructions，dp4 and rsq
-						if (nextInstr->eOpcode == OPCODE_RSQ && outputOp0.size() == 3)
-						{
-							applySwizzle(op1, op2);
-							sprintf_s(buffer, sizeof(buffer), "  %s = normalize(%s);\n", writeTarget(op1),
-							          ci(op2).c_str());
-							appendOutput(buffer);
-
-							//asm just one line，don't need call ReadStatement
-							//have two instructions
-							iNr++;
-
-							// NOTE: NO CONTINUE HERE - NEED ONE BEFORE ELIMINATING DUPLICATE CODE BELOW
-							// AND NEED A REGRESSION TEST BEFORE DOING THAT.
-						}
-						else
-						{
-							// XXX NOTE Duplicated code below!!!
-							applySwizzle(".xyzw", fixImm(op2, instr->asOperands[1]));
-							applySwizzle(".xyzw", fixImm(op3, instr->asOperands[2]));
-							if (!instr->bSaturate)
-								sprintf_s(buffer, sizeof(buffer), "  %s = dot(%s, %s);\n", writeTarget(op1),
-								          ci(op2).c_str(), ci(op3).c_str());
-							else
-								sprintf_s(buffer, sizeof(buffer), "  %s = saturate(dot(%s, %s));\n", writeTarget(op1),
-								          ci(op2).c_str(), ci(op3).c_str());
-							appendOutput(buffer);
-							// XXX NOTE Duplicated code below!!!
-						}
-					}
+					remapTarget(op1);
+					applySwizzle(".xyzw", fixImm(op2, instr->asOperands[1]));
+					applySwizzle(".xyzw", fixImm(op3, instr->asOperands[2]));
+					if (!instr->bSaturate)
+						sprintf_s(buffer, sizeof(buffer), "  %s = dot(%s, %s);\n", writeTarget(op1), ci(op2).c_str(),
+						          ci(op3).c_str());
 					else
-					{
-						// XXX NOTE Duplicated code above!!!
-						remapTarget(op1);
-						applySwizzle(".xyzw", fixImm(op2, instr->asOperands[1]));
-						applySwizzle(".xyzw", fixImm(op3, instr->asOperands[2]));
-						if (!instr->bSaturate)
-							sprintf_s(buffer, sizeof(buffer), "  %s = dot(%s, %s);\n", writeTarget(op1),
-							          ci(op2).c_str(), ci(op3).c_str());
-						else
-							sprintf_s(buffer, sizeof(buffer), "  %s = saturate(dot(%s, %s));\n", writeTarget(op1),
-							          ci(op2).c_str(), ci(op3).c_str());
-						appendOutput(buffer);
-						removeBoolean(op1);
-						// XXX NOTE Duplicated code above!!!
-					}
-					break;
-				}
-				case OPCODE_DP2ADD:
-					remapTarget(op1);
-					applySwizzle(".xy", op2);
-					applySwizzle(".xy", op3);
-					applySwizzle(".xy", op4);
-					sprintf_s(buffer, sizeof(buffer), "  %s = dot2(%s, %s) + %s;\n", writeTarget(op1), ci(op2).c_str(),
-					          ci(op3).c_str(), ci(op4).c_str());
-					appendOutput(buffer);
-
-					//dx9
-					break;
-
-					//dx9
-				case OPCODE_LRP:
-					remapTarget(op1);
-					applySwizzle(op1, op2);
-					applySwizzle(op1, op3);
-					applySwizzle(op1, op4);
-					sprintf_s(buffer, sizeof(buffer), "  %s = lerp(%s, %s, %s);\n", writeTarget(op1), ci(op4).c_str(),
-					          ci(op3).c_str(), ci(op2).c_str());
+						sprintf_s(buffer, sizeof(buffer), "  %s = saturate(dot(%s, %s));\n", writeTarget(op1),
+						          ci(op2).c_str(), ci(op3).c_str());
 					appendOutput(buffer);
 					removeBoolean(op1);
 					break;
-
-				case OPCODE_POW:
-					remapTarget(op1);
-					applySwizzle(op1, op2);
-					applySwizzle(op1, op3);
-					sprintf_s(buffer, sizeof(buffer), "  %s = pow(%s, %s);\n", writeTarget(op1), ci(op2).c_str(),
-					          ci(op3).c_str());
-					appendOutput(buffer);
-					break;
-					//dx9
+				}
 				case OPCODE_RSQ:
 				{
 					remapTarget(op1);
@@ -7007,45 +5758,30 @@ class Decompiler
 				// Was missing the sample_aoffimmi variant. Added as matching sample_b type. Used in FC4.
 				case OPCODE_SAMPLE:
 				{
-					if (shader->dx9Shader)
-					{
-						remapTarget(op1);
-						applySwizzle(".xyzw", op2);
-
-						int textureId = parse_int_or_zero(&op3[1]);
-						sprintf_s(buffer, sizeof(buffer), "  %s = %s.Sample(%s);\n", writeTarget(op1),
-						          mTextureNames[textureId].c_str(), ci(op2).c_str());
-
-						appendOutput(buffer);
-					}
+					//	else if (!strncmp(statement, "sample_indexable", strlen("sample_indexable")))
+					remapTarget(op1);
+					applySwizzle(".xyzw", op2);
+					applySwizzle(op1, op3);
+					int textureId, samplerId;
+					sscanf_s(op3, "t%d.", &textureId);
+					sscanf_s(op4, "s%d", &samplerId);
+					truncateTexturePos(op2, mTextureType[textureId].c_str());
+					truncateTextureSwiz(op1, mTextureType[textureId].c_str());
+					truncateTextureSwiz(op3, mTextureType[textureId].c_str());
+					if (!instr->bAddressOffset)
+						sprintf_s(buffer, sizeof(buffer), "  %s = %s.Sample(%s, %s)%s;\n", writeTarget(op1),
+						          mTextureNames[textureId].c_str(), mSamplerNames[samplerId].c_str(), ci(op2).c_str(),
+						          strrchr(op3, '.'));
 					else
 					{
-						//	else if (!strncmp(statement, "sample_indexable", strlen("sample_indexable")))
-						remapTarget(op1);
-						applySwizzle(".xyzw", op2);
-						applySwizzle(op1, op3);
-						int textureId, samplerId;
-						sscanf_s(op3, "t%d.", &textureId);
-						sscanf_s(op4, "s%d", &samplerId);
-						truncateTexturePos(op2, mTextureType[textureId].c_str());
-						truncateTextureSwiz(op1, mTextureType[textureId].c_str());
-						truncateTextureSwiz(op3, mTextureType[textureId].c_str());
-						if (!instr->bAddressOffset)
-							sprintf_s(buffer, sizeof(buffer), "  %s = %s.Sample(%s, %s)%s;\n", writeTarget(op1),
-							          mTextureNames[textureId].c_str(), mSamplerNames[samplerId].c_str(),
-							          ci(op2).c_str(), strrchr(op3, '.'));
-						else
-						{
-							int offsetx = 0, offsety = 0, offsetz = 0;
-							sscanf_s(statement, "sample_aoffimmi(%d,%d,%d", &offsetx, &offsety, &offsetz);
-							sprintf_s(buffer, sizeof(buffer), "  %s = %s.Sample(%s, %s, int2(%d, %d))%s;\n",
-							          writeTarget(op1), mTextureNames[textureId].c_str(),
-							          mSamplerNames[samplerId].c_str(), ci(op2).c_str(), offsetx, offsety,
-							          strrchr(op3, '.'));
-						}
-						appendOutput(buffer);
-						removeBoolean(op1);
+						int offsetx = 0, offsety = 0, offsetz = 0;
+						sscanf_s(statement, "sample_aoffimmi(%d,%d,%d", &offsetx, &offsety, &offsetz);
+						sprintf_s(buffer, sizeof(buffer), "  %s = %s.Sample(%s, %s, int2(%d, %d))%s;\n",
+						          writeTarget(op1), mTextureNames[textureId].c_str(), mSamplerNames[samplerId].c_str(),
+						          ci(op2).c_str(), offsetx, offsety, strrchr(op3, '.'));
 					}
+					appendOutput(buffer);
+					removeBoolean(op1);
 
 					break;
 				}
@@ -7735,19 +6471,11 @@ class Decompiler
 			NextLine(c, pos, size);
 			mLastStatement = instr;
 		}
-
-		// Moved this out of Opcode_ret, because it's possible to have more than one ret
-		// in a shader.  This is the last of a given shader, which seems more correct.
-		// This fixes the double injection of "injectedScreenPos : SV_Position"
-		if (!shader->dx9Shader)
-			WritePatches();
 	}
 
 	void ParseCodeOnlyShaderType(Shader *shader [[maybe_unused]], const char *c, size_t size)
 	{
-		mOutputRegisterValues.clear();
 		mBooleanRegisters.clear();
-		mCodeStartPos = mOutput.size();
 
 		size_t pos = 0;
 		while (pos < size)
@@ -7804,11 +6532,6 @@ class Decompiler
 			declaration += "Texture2D<float4> StereoParams : register(t" + std::to_string(G->StereoParamsReg) + ");\n";
 		}
 
-		if (G->ZRepair_DepthBuffer)
-		{
-			declaration += "Texture2D<float4> InjectedDepthTexture : register(t126);\n";
-		}
-
 		declaration += '\n';
 
 		mOutput.insert(mOutput.end(), declaration.c_str(), declaration.c_str() + declaration.length());
@@ -7830,13 +6553,12 @@ const string DecompileBinaryHLSL(ParseParameters &params, bool &patched, std::st
 {
 	Decompiler d;
 
-	d.mCodeStartPos = 0;
 	d.mCorrectedIndexRegisters.clear();
 	d.mOutput.reserve(16ULL * 1024);
 	d.mErrorOccurred = false;
 	d.mShaderType = "unknown";
-	d.mPatched = false;
 	d.G = params.G;
+	patched = false;
 
 	// Decompile binary.
 
@@ -7854,15 +6576,8 @@ const string DecompileBinaryHLSL(ParseParameters &params, bool &patched, std::st
 		if (!shader)
 			return string();
 
-		if (shader->dx9Shader)
-		{
-			d.ReadResourceBindingsDX9(params.decompiled, params.decompiledSize);
-		}
-		else
-		{
-			d.ParseStructureDefinitions(shader, params.decompiled, params.decompiledSize);
-			d.ReadResourceBindings(params.decompiled, params.decompiledSize);
-		}
+		d.ParseStructureDefinitions(shader, params.decompiled, params.decompiledSize);
+		d.ReadResourceBindings(params.decompiled, params.decompiledSize);
 
 		d.ParseBufferDefinitions(shader, params.decompiled, params.decompiledSize);
 		d.WriteResourceDefinitions();
@@ -7885,7 +6600,6 @@ const string DecompileBinaryHLSL(ParseParameters &params, bool &patched, std::st
 		errorOccurred = d.mErrorOccurred;
 		FreeShaderInfo(shader->sInfo);
 		delete shader;
-		patched = d.mPatched;
 		return string(d.mOutput.begin(), d.mOutput.end());
 	}
 	catch (...)

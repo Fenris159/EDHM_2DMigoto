@@ -18,7 +18,6 @@ typedef const char *(__cdecl *wine_get_version_fn)(void);
 struct WineDetectionState
 {
 	bool detected = false;
-	std::array<char, 128> version = {};
 	std::array<char, 160> platform_label = {};
 	INIT_ONCE initialization_once = INIT_ONCE_STATIC_INIT;
 };
@@ -67,10 +66,11 @@ BOOL CALLBACK InitializeWineDetection(PINIT_ONCE, PVOID, PVOID *)
 		const bool proton = HasEnvironmentVariable("STEAM_COMPAT_DATA_PATH");
 		if (ver && ver[0])
 		{
-			strncpy_s(state.version.data(), state.version.size(), ver, _TRUNCATE);
-			SanitizeForLog(state.version);
+			std::array<char, 128> version = {};
+			strncpy_s(version.data(), version.size(), ver, _TRUNCATE);
+			SanitizeForLog(version);
 			_snprintf_s(state.platform_label.data(), state.platform_label.size(), _TRUNCATE,
-			            proton ? "Proton (Wine %s)" : "Wine %s", state.version.data());
+			            proton ? "Proton (Wine %s)" : "Wine %s", version.data());
 		}
 		else
 		{
@@ -112,17 +112,10 @@ bool EnvironmentOptionEnabled(const char *name)
 
 void LogDllOverrides()
 {
-	std::array<char, 1024> value = {};
-	DWORD length = GetEnvironmentVariableA("WINEDLLOVERRIDES", value.data(), static_cast<DWORD>(value.size()));
-	if (!length)
+	if (!HasEnvironmentVariable("WINEDLLOVERRIDES"))
 	{
 		LogInfo("  WINEDLLOVERRIDES: not present in process environment "
 		        "(a winecfg override may still be active)\n");
-		return;
-	}
-	if (length >= value.size())
-	{
-		LogInfo("  WINEDLLOVERRIDES: present but too long to print safely\n");
 		return;
 	}
 	LogInfo("  WINEDLLOVERRIDES: present\n");
@@ -130,16 +123,9 @@ void LogDllOverrides()
 
 void LogFlatpakEnvironment()
 {
-	std::array<char, 256> flatpak_id = {};
-	DWORD length = GetEnvironmentVariableA("FLATPAK_ID", flatpak_id.data(), static_cast<DWORD>(flatpak_id.size()));
-	if (!length)
+	if (!HasEnvironmentVariable("FLATPAK_ID"))
 	{
 		LogInfo("  Flatpak sandbox: not detected in process environment\n");
-		return;
-	}
-	if (length >= flatpak_id.size())
-	{
-		LogInfo("  Flatpak sandbox: detected (FLATPAK_ID too long to print safely)\n");
 		return;
 	}
 	LogInfo("  Flatpak sandbox: detected\n");
@@ -151,12 +137,6 @@ bool DetectWineEnvironment()
 {
 	EnsureWineDetection();
 	return GetWineDetectionState().detected;
-}
-
-const char *GetWineVersionString()
-{
-	EnsureWineDetection();
-	return GetWineDetectionState().version.data();
 }
 
 const char *GetHostPlatformLabel()
