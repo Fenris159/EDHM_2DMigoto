@@ -1008,12 +1008,6 @@ void Overlay::DrawOverlay(void)
 
 				DrawShaderInfoLines(&y);
 				DrawAdvancedHuntingInfo(&y);
-
-				// Bottom of screen
-				CreateInfoString(osdString);
-				strSize = mFont->MeasureString(osdString);
-				textPosition = Vector2((mResolution.x - strSize.x) / 2, (mResolution.y - strSize.y - 10));
-				DrawOutlinedString(mFont.get(), osdString, textPosition, DirectX::Colors::LimeGreen);
 			}
 
 			if (has_notice)
@@ -1021,6 +1015,16 @@ void Overlay::DrawOverlay(void)
 
 			if (Profiling::mode != Profiling::Mode::NONE)
 				DrawProfiling(&y);
+
+			if (G->hunting == HUNTING_MODE_ENABLED)
+			{
+				// Bottom of screen (queued after notices/profiling so their
+				// background rectangles never dim the hunting footer).
+				CreateInfoString(osdString);
+				strSize = mFont->MeasureString(osdString);
+				textPosition = Vector2((mResolution.x - strSize.x) / 2, (mResolution.y - strSize.y - 10));
+				DrawOutlinedString(mFont.get(), osdString, textPosition, DirectX::Colors::LimeGreen);
+			}
 		}
 		mSpriteBatch->End();
 	}

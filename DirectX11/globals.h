@@ -40,11 +40,12 @@ enum class MarkingMode
 	ORIGINAL,
 	PINK,
 
-	INVALID, // Must be last - used for next_marking_mode
+	INVALID, // End of active next_marking_mode cycle
+	MONO,    // Legacy compatibility no-op (accepted in INI, not cycled by next_marking_mode)
 };
 static EnumName_t<const wchar_t *, MarkingMode> MarkingModeNames[] = {
     {L"skip", MarkingMode::SKIP},
-    {L"mono", MarkingMode::SKIP},
+    {L"mono", MarkingMode::MONO},
     {L"original", MarkingMode::ORIGINAL},
     {L"pink", MarkingMode::PINK},
     {nullptr, MarkingMode::INVALID} // End of list marker
