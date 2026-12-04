@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <stdexcept>
@@ -4464,8 +4465,7 @@ struct MockComTrampoline
 	MockComIface *hacker_this;
 };
 
-ReentrantSrwLock mock_hook_lock;
-HookedInterfaceMap mock_hook_map(mock_hook_lock);
+HookedInterfaceMap mock_hook_map;
 MockComDerivedVtbl mock_orig_vtable{};
 
 MockComIface *mock_lookup_iface(MockComIface *orig)
@@ -4536,8 +4536,7 @@ void verifies_vtable_hook_helper_thunks_and_map()
 {
 	// Verify HookedInterfaceMap inline storage, overwrite, >16 overflow, and multi-alias erase.
 	{
-		ReentrantSrwLock map_lock;
-		HookedInterfaceMap map(map_lock);
+		HookedInterfaceMap map;
 		int keys[24]{};
 		int wrapper_a = 1;
 		int wrapper_b = 2;
@@ -4559,67 +4558,99 @@ void verifies_vtable_hook_helper_thunks_and_map()
 		        "HookedInterfaceMap did not erase remaining entries");
 	}
 
-	// Verify ReleaseAndRetire serializes final release + alias erasure against a
-	// concurrent Lookup on a reused address, while allowing same-thread re-entry
-	// across sibling device/context maps sharing one ReentrantSrwLock.
+	// Verify per-slot ReleaseAndRetire:
+	//  1. Independent live device B can be looked up while holding an external
+	//     mutex M that device A's native Release callback needs (no lock inversion).
+	//  2. Concurrent Lookup on device A's reused address waits until erasure and
+	//     returns nullptr (never the retiring wrapper), while primary + QI aliases
+	//     retire together and same-thread re-entry does not deadlock.
 	{
-		ReentrantSrwLock shared_lock;
-		HookedInterfaceMap dev_map(shared_lock);
-		HookedInterfaceMap ctx_map(shared_lock);
+		HookedInterfaceMap dev_map;
+		HookedInterfaceMap ctx_map;
 		int reused_orig = 1;
 		int alias_orig = 2;
-		int sibling_orig = 3;
+		int live_orig_b = 3;
+		int sibling_orig = 4;
 		int retiring_wrapper = 10;
+		int live_wrapper_b = 11;
 		int sibling_wrapper = 20;
 
-		dev_map.Insert(&reused_orig, &retiring_wrapper);
-		dev_map.Insert(&alias_orig, &retiring_wrapper);
-		ctx_map.Insert(&sibling_orig, &sibling_wrapper);
+		const auto slot_a = dev_map.Insert(&reused_orig, &retiring_wrapper);
+		require(dev_map.InsertAlias(&alias_orig, &retiring_wrapper), "InsertAlias failed for active wrapper");
+		const auto slot_b = dev_map.Insert(&live_orig_b, &live_wrapper_b);
+		const auto slot_ctx = ctx_map.Insert(&sibling_orig, &sibling_wrapper);
 
 		// Non-zero refcount preserves mappings.
-		const ULONG non_final = dev_map.ReleaseAndRetire(&retiring_wrapper, [] { return 1UL; });
+		const ULONG non_final = dev_map.ReleaseAndRetire(slot_a, [] { return 1UL; });
 		require(non_final == 1 && dev_map.Lookup(&reused_orig) == &retiring_wrapper &&
 		            dev_map.Lookup(&alias_orig) == &retiring_wrapper,
 		        "ReleaseAndRetire erased entries on non-zero refcount");
 
+		std::mutex app_mutex;
+		std::atomic<bool> mutex_locked{false};
 		std::atomic<bool> release_entered{false};
-		std::atomic<bool> lookup_started{false};
-		std::atomic<void *> concurrent_lookup_result{&retiring_wrapper};
-		std::thread concurrent_thread(
+		std::atomic<bool> reused_lookup_started{false};
+		std::atomic<void *> live_b_lookup_result{nullptr};
+		std::atomic<void *> reused_lookup_result{&retiring_wrapper};
+
+		// Thread 2 holds app_mutex while looking up independent live device B.
+		std::thread live_b_thread(
+		    [&]
+		    {
+			    const std::lock_guard<std::mutex> guard(app_mutex);
+			    mutex_locked.store(true, std::memory_order_release);
+			    while (!release_entered.load(std::memory_order_acquire))
+				    std::this_thread::yield();
+			    live_b_lookup_result.store(dev_map.Lookup(&live_orig_b), std::memory_order_release);
+		    });
+
+		// Thread 3 looks up device A's reused address while A is in final Release.
+		std::thread reused_addr_thread(
 		    [&]
 		    {
 			    while (!release_entered.load(std::memory_order_acquire))
 				    std::this_thread::yield();
-			    lookup_started.store(true, std::memory_order_release);
-			    concurrent_lookup_result.store(dev_map.Lookup(&reused_orig), std::memory_order_release);
+			    reused_lookup_started.store(true, std::memory_order_release);
+			    reused_lookup_result.store(dev_map.Lookup(&reused_orig), std::memory_order_release);
 		    });
+
+		while (!mutex_locked.load(std::memory_order_acquire))
+			std::this_thread::yield();
 
 		void *same_thread_lookup = nullptr;
 		ULONG nested_ref = 99;
 		const ULONG final_ref =
-		    dev_map.ReleaseAndRetire(&retiring_wrapper,
+		    dev_map.ReleaseAndRetire(slot_a,
 			                         [&]
 			                         {
 			                             release_entered.store(true, std::memory_order_release);
-			                             while (!lookup_started.load(std::memory_order_acquire))
+			                             // Simulates a SetPrivateDataInterface Release callback acquiring app_mutex
+			                             // while Thread 2 holds app_mutex and looks up live device B.
+			                             const std::lock_guard<std::mutex> callback_guard(app_mutex);
+			                             while (!reused_lookup_started.load(std::memory_order_acquire))
 				                             std::this_thread::yield();
-			                             // Allow the concurrent thread to enter Lookup() and block on the lock.
+			                             // Allow Thread 3 to enter Lookup(&reused_orig) and block on slot_a.
 			                             Sleep(15);
-			                             // Same-thread shared lookup and sibling-map ReleaseAndRetire must not deadlock.
+			                             // Same-thread re-entrant Lookup on slot_a and nested sibling release succeed.
 			                             same_thread_lookup = dev_map.Lookup(&reused_orig);
-			                             nested_ref = ctx_map.ReleaseAndRetire(&sibling_wrapper, [] { return 0UL; });
+			                             nested_ref = ctx_map.ReleaseAndRetire(slot_ctx, [] { return 0UL; });
 			                             return 0UL;
 		                             });
-		concurrent_thread.join();
+		live_b_thread.join();
+		reused_addr_thread.join();
 
 		require(final_ref == 0 && nested_ref == 0, "ReleaseAndRetire returned unexpected refcount");
+		require(live_b_lookup_result.load(std::memory_order_acquire) == &live_wrapper_b,
+		        "Independent live device Lookup failed during sibling ReleaseAndRetire");
 		require(same_thread_lookup == &retiring_wrapper,
 		        "Same-thread re-entrant Lookup failed during ReleaseAndRetire");
-		require(concurrent_lookup_result.load(std::memory_order_acquire) == nullptr,
+		require(reused_lookup_result.load(std::memory_order_acquire) == nullptr,
 		        "Concurrent Lookup observed retiring wrapper on reused address");
 		require(dev_map.Lookup(&reused_orig) == nullptr && dev_map.Lookup(&alias_orig) == nullptr &&
 		            ctx_map.Lookup(&sibling_orig) == nullptr,
-		        "ReleaseAndRetire did not erase all wrapper entries");
+		        "ReleaseAndRetire did not erase all wrapper and alias entries");
+		require(dev_map.Lookup(&live_orig_b) == &live_wrapper_b, "ReleaseAndRetire disturbed unrelated device mapping");
+		dev_map.EraseBySlot(slot_b);
 	}
 
 	// Verify ComVtblMemberTraits STDMETHODCALLTYPE detour and trampoline dispatch.
@@ -4656,7 +4687,7 @@ void verifies_vtable_hook_helper_thunks_and_map()
 	        "ComVtblMemberTraits void detour miss did not forward to orig_vtable");
 
 	// Mapped object dispatches through wrapper->lpVtbl.
-	mock_hook_map.Insert(&orig_obj, &wrapper_obj);
+	const auto mock_slot = mock_hook_map.Insert(&orig_obj, &wrapper_obj);
 	require(detour_vtable.Add(&orig_obj, 2, 3, &sum) == S_OK && sum == 90,
 	        "ComVtblMemberTraits detour hit did not dispatch to wrapper");
 	detour_vtable.Touch(&orig_obj, 4);
@@ -4672,7 +4703,7 @@ void verifies_vtable_hook_helper_thunks_and_map()
 	tramp_as_iface->lpVtbl->Touch(tramp_as_iface, 3);
 	require(orig_obj.touched == 8 && wrapper_obj.touched == 400,
 	        "ComVtblMemberTraits void trampoline did not invoke orig_vtable with orig_this");
-	mock_hook_map.EraseByWrapper(&wrapper_obj);
+	mock_hook_map.EraseBySlot(mock_slot);
 
 	// Verify VtableHookInstaller::HookVtable base boundary, ICF deduplication, and rollback.
 	{
@@ -4723,7 +4754,9 @@ void verifies_vtable_hook_helper_thunks_and_map()
 		} hooks_guard;
 		G->enable_hooks = EnableHooks::DEVICE;
 
-		D3DFixture d3d;
+		D3DFixture d3d(false);
+		d3d.messages.Reset();
+		d3d.hacker_context.reset();
 		ID3D11Device1 *raw_device = d3d.device.Detach();
 		auto *wrapper = new HackerDevice(raw_device, d3d.context.Get());
 		require(!wrapper->IsHooked(), "Unhooked HackerDevice unexpectedly reported IsHooked()");
