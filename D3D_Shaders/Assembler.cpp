@@ -2491,6 +2491,50 @@ static vector<DWORD> assembleIns(string s)
 	return v;
 }
 
+static void replaceLiteralToken(string &sNew, size_t &lastLiteral, size_t lastEnd, size_t prefixLen,
+                                const string &sLiteral, bool advancePastLiteral = false)
+{
+	if (lastLiteral == string::npos || lastEnd == string::npos || lastLiteral + prefixLen > lastEnd ||
+	    lastEnd > sNew.size())
+		return;
+	string sBegin = sNew.substr(0, lastLiteral + prefixLen);
+	if (!advancePastLiteral)
+		lastLiteral = sBegin.size();
+	sBegin.append(sLiteral);
+	if (advancePastLiteral)
+		lastLiteral = sBegin.size();
+	sBegin.append(sNew.substr(lastEnd));
+	sNew = std::move(sBegin);
+}
+
+static size_t commaPrefixLen(const string &sNew, size_t commaPos)
+{
+	// "," is length 1; preserve an optional following space if present.
+	return (commaPos != string::npos && commaPos + 1 < sNew.size() && sNew[commaPos + 1] == ' ') ? 2 : 1;
+}
+
+static void replaceRemainingFloatComponents(string &sNew, size_t &lastLiteral, const vector<DWORD> &v,
+                                            const vector<DWORD> &v2, DWORD &i, char closeChar, bool advancePastFinal)
+{
+	for (int comp = 1; comp <= 3; ++comp)
+	{
+		if (i + 1 >= v.size() || lastLiteral == string::npos)
+			break;
+		++i;
+		lastLiteral = sNew.find(',', lastLiteral + 1);
+		if (lastLiteral == string::npos)
+			break;
+		const size_t lastEnd = sNew.find(comp < 3 ? ',' : closeChar, lastLiteral + 1);
+		if (lastEnd == string::npos)
+			break;
+		if (v[i] != v2[i])
+		{
+			replaceLiteralToken(sNew, lastLiteral, lastEnd, commaPrefixLen(sNew, lastLiteral), convertF(v[i]),
+			                    advancePastFinal && comp == 3);
+		}
+	}
+}
+
 static string assembleAndCompare(string s, vector<DWORD> v)
 {
 	int numSpaces = 0;
@@ -2503,7 +2547,6 @@ static string assembleAndCompare(string s, vector<DWORD> v)
 	size_t lastEnd = 0;
 	vector<DWORD> v2;
 	string sNew = s;
-	string s3;
 
 	try
 	{
@@ -2527,183 +2570,73 @@ static string assembleAndCompare(string s, vector<DWORD> v)
 		{
 			if (v[i] == 0x1835)
 			{
+				if (i + 1 >= v.size())
+					break;
 				int size = static_cast<int>(v[++i]);
 				int loopSize = (size - 2) / 4;
 				lastLiteral = sNew.find("{ { ");
 				for (int j = 0; j < loopSize; j++)
 				{
+					if (i + 1 >= v.size() || lastLiteral == string::npos)
+						break;
 					i++;
 					lastLiteral = sNew.find("{ ", lastLiteral + 1);
+					if (lastLiteral == string::npos)
+						break;
 					lastEnd = sNew.find(',', lastLiteral + 1);
-					s3 = sNew.substr(lastLiteral + 2, lastEnd - 2 - lastLiteral);
 					if (v[i] != v2[i])
-					{
-						string sLiteral = convertF(v[i]);
-						string sBegin = sNew.substr(0, lastLiteral + 2); // +2 matches length of "{ "
-						lastLiteral = sBegin.size();
-						sBegin.append(sLiteral);
-						sBegin.append(sNew.substr(lastEnd));
-						sNew = sBegin;
-					}
-					i++;
-					lastLiteral = sNew.find(',', lastLiteral + 1);
-					lastEnd = sNew.find(',', lastLiteral + 1);
-					s3 = sNew.substr(lastLiteral + 2, lastEnd - 2 - lastLiteral);
-					if (v[i] != v2[i])
-					{
-						string sLiteral = convertF(v[i]);
-						string sBegin =
-						    sNew.substr(0, lastLiteral + 1); // BUG FIXED: Was using +2, but "," is only length 1 -DSS
-						if (sNew[lastLiteral + 1] == ' ')
-							sBegin = sNew.substr(0, lastLiteral + 2); // Keep the space
-						lastLiteral = sBegin.size();
-						sBegin.append(sLiteral);
-						sBegin.append(sNew.substr(lastEnd));
-						sNew = sBegin;
-					}
-					i++;
-					lastLiteral = sNew.find(',', lastLiteral + 1);
-					lastEnd = sNew.find(',', lastLiteral + 1);
-					s3 = sNew.substr(lastLiteral + 2, lastEnd - 2 - lastLiteral);
-					if (v[i] != v2[i])
-					{
-						string sLiteral = convertF(v[i]);
-						string sBegin =
-						    sNew.substr(0, lastLiteral + 1); // BUG FIXED: Was using +2, but "," is only length 1 -DSS
-						if (sNew[lastLiteral + 1] == ' ')
-							sBegin = sNew.substr(0, lastLiteral + 2); // Keep the space
-						lastLiteral = sBegin.size();
-						sBegin.append(sLiteral);
-						sBegin.append(sNew.substr(lastEnd));
-						sNew = sBegin;
-					}
-					i++;
-					lastLiteral = sNew.find(',', lastLiteral + 1);
-					lastEnd = sNew.find('}', lastLiteral + 1);
-					s3 = sNew.substr(lastLiteral + 2, lastEnd - 2 - lastLiteral);
-					if (v[i] != v2[i])
-					{
-						string sLiteral = convertF(v[i]);
-						string sBegin =
-						    sNew.substr(0, lastLiteral + 1); // BUG FIXED: Was using +2, but "," is only length 1 -DSS
-						if (sNew[lastLiteral + 1] == ' ')
-							sBegin = sNew.substr(0, lastLiteral + 2); // Keep the space
-						lastLiteral = sBegin.size();
-						sBegin.append(sLiteral);
-						sBegin.append(sNew.substr(lastEnd));
-						sNew = sBegin;
-					}
+						replaceLiteralToken(sNew, lastLiteral, lastEnd, 2, convertF(v[i]));
+					replaceRemainingFloatComponents(sNew, lastLiteral, v, v2, i, '}', false);
 				}
 				i++;
 			}
 			else if (v[i] == 0x4001)
 			{ // One component float literal
+				if (i + 1 >= v.size() || lastLiteral == string::npos)
+					break;
 				i++;
 				lastLiteral = sNew.find("l(", lastLiteral + 1);
-				lastEnd = sNew.find(')', lastLiteral);
+				lastEnd = (lastLiteral != string::npos) ? sNew.find(')', lastLiteral) : string::npos;
 				if (v[i] != v2[i])
-				{
-					string sLiteral = convertF(v[i]);
-					string sBegin = sNew.substr(0, lastLiteral + 2); // +2 matches length of "l("
-					lastLiteral = sBegin.size();
-					sBegin.append(sLiteral);
-					sBegin.append(sNew.substr(lastEnd));
-					sNew = sBegin;
-				}
+					replaceLiteralToken(sNew, lastLiteral, lastEnd, 2, convertF(v[i]));
 			}
 			else if (v[i] == 0x4002)
 			{ // Four component float literal
+				if (i + 1 >= v.size() || lastLiteral == string::npos)
+					break;
 				i++;
 				lastLiteral = sNew.find("l(", lastLiteral);
-				lastEnd = sNew.find(',', lastLiteral);
+				lastEnd = (lastLiteral != string::npos) ? sNew.find(',', lastLiteral) : string::npos;
 				if (v[i] != v2[i])
-				{
-					string sLiteral = convertF(v[i]);
-					string sBegin = sNew.substr(0, lastLiteral + 2); // +2 matches length of "l("
-					lastLiteral = sBegin.size();
-					sBegin.append(sLiteral);
-					sBegin.append(sNew.substr(lastEnd));
-					sNew = sBegin;
-				}
-				i++;
-				lastLiteral = sNew.find(',', lastLiteral + 1);
-				lastEnd = sNew.find(',', lastLiteral + 1);
-				if (v[i] != v2[i])
-				{
-					string sLiteral = convertF(v[i]);
-					string sBegin =
-					    sNew.substr(0, lastLiteral + 1); // BUG FIXED: Was using +2, but "," is only length 1 -DSS
-					if (sNew[lastLiteral + 1] == ' ')
-						sBegin = sNew.substr(0, lastLiteral + 2); // Keep the space
-					lastLiteral = sBegin.size();
-					sBegin.append(sLiteral);
-					sBegin.append(sNew.substr(lastEnd));
-					sNew = sBegin;
-				}
-				i++;
-				lastLiteral = sNew.find(',', lastLiteral + 1);
-				lastEnd = sNew.find(',', lastLiteral + 1);
-				if (v[i] != v2[i])
-				{
-					string sLiteral = convertF(v[i]);
-					string sBegin =
-					    sNew.substr(0, lastLiteral + 1); // BUG FIXED: Was using +2, but "," is only length 1 -DSS
-					if (sNew[lastLiteral + 1] == ' ')
-						sBegin = sNew.substr(0, lastLiteral + 2); // Keep the space
-					lastLiteral = sBegin.size();
-					sBegin.append(sLiteral);
-					sBegin.append(sNew.substr(lastEnd));
-					sNew = sBegin;
-				}
-				i++;
-				lastLiteral = sNew.find(',', lastLiteral + 1);
-				lastEnd = sNew.find(')', lastLiteral + 1);
-				if (v[i] != v2[i])
-				{
-					string sLiteral = convertF(v[i]);
-					string sBegin =
-					    sNew.substr(0, lastLiteral + 1); // BUG FIXED: Was using +2, but "," is only length 1 -DSS
-					if (sNew[lastLiteral + 1] == ' ')
-						sBegin = sNew.substr(0, lastLiteral + 2); // Keep the space
-					sBegin.append(sLiteral);
-					lastLiteral = sBegin.size();
-					sBegin.append(sNew.substr(lastEnd));
-					sNew = sBegin;
-				}
+					replaceLiteralToken(sNew, lastLiteral, lastEnd, 2, convertF(v[i]));
+				replaceRemainingFloatComponents(sNew, lastLiteral, v, v2, i, ')', true);
 			}
 			else if (v[i] == 0x5002)
 			{ // Double literal (two doubles x two components/double)
+				if (i + 4 >= v.size())
+					break;
 				i += 2;
 				lastLiteral = sNew.find("d(", lastLiteral);
-				lastEnd = sNew.find(',', lastLiteral);
+				lastEnd = (lastLiteral != string::npos) ? sNew.find(',', lastLiteral) : string::npos;
 				// If it's a hex literal it is split over four components instead of two:
-				if (!sNew.compare(lastLiteral + 2, 2, "0x"))
+				if (lastLiteral != string::npos && lastLiteral + 2 <= sNew.size() &&
+				    !sNew.compare(lastLiteral + 2, 2, "0x"))
 					lastEnd = sNew.find(',', lastLiteral + 1);
 				if (v[i - 1] != v2[i - 1] || v[i] != v2[i])
-				{
-					string sLiteral = convertD(v[i - 1], v[i]);
-					string sBegin = sNew.substr(0, lastLiteral + 2);
-					lastLiteral = sBegin.size();
-					sBegin.append(sLiteral);
-					sBegin.append(sNew.substr(lastEnd));
-					sNew = sBegin;
-				}
+					replaceLiteralToken(sNew, lastLiteral, lastEnd, 2, convertD(v[i - 1], v[i]));
 				i += 2;
+				if (lastLiteral == string::npos)
+					break;
 				lastLiteral = sNew.find(',', lastLiteral + 1);
 				// If it's a hex literal it is split over four components instead of two:
-				if (!sNew.compare(lastLiteral + 2, 2, "0x"))
+				if (lastLiteral != string::npos && lastLiteral + 2 <= sNew.size() &&
+				    !sNew.compare(lastLiteral + 2, 2, "0x"))
 					lastLiteral = sNew.find(',', lastLiteral + 1);
-				lastEnd = sNew.find(')', lastLiteral + 1);
+				lastEnd = (lastLiteral != string::npos) ? sNew.find(')', lastLiteral + 1) : string::npos;
 				if (v[i - 1] != v2[i - 1] || v[i] != v2[i])
 				{
-					string sLiteral = convertD(v[i - 1], v[i]);
-					string sBegin = sNew.substr(0, lastLiteral + 1);
-					if (sNew[lastLiteral + 1] == ' ')
-						sBegin = sNew.substr(0, lastLiteral + 2);
-					sBegin.append(sLiteral);
-					lastLiteral = sBegin.size();
-					sBegin.append(sNew.substr(lastEnd));
-					sNew = sBegin;
+					replaceLiteralToken(sNew, lastLiteral, lastEnd, commaPrefixLen(sNew, lastLiteral),
+					                    convertD(v[i - 1], v[i]), true);
 				}
 			}
 		}
