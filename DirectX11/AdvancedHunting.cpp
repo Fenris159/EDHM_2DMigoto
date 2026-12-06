@@ -111,10 +111,13 @@ void NoteAdvancedHuntingDeferredContext()
 
 void AdvanceAdvancedHuntingFrame()
 {
-	const unsigned next_frame = G->frame_no.fetch_add(1, std::memory_order_acq_rel) + 1;
 	if (!g_advanced_hunting_active.load(std::memory_order_acquire))
+	{
+		G->frame_no.fetch_add(1, std::memory_order_acq_rel);
 		return;
+	}
 	EnterCriticalSectionPretty(&G->mCriticalSection);
+	const unsigned next_frame = G->frame_no.fetch_add(1, std::memory_order_acq_rel) + 1;
 	advanced_hunting.AdvanceFrame(next_frame);
 	LeaveCriticalSection(&G->mCriticalSection);
 }

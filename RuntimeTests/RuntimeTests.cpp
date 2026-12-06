@@ -5314,17 +5314,29 @@ void verifies_wave3_hotpaths_and_realign()
 		G->frame_analysis_registered = false;
 		gLogDebug = false;
 
+		struct HackerContextDeleter
+		{
+			void operator()(HackerContext *ctx) const noexcept
+			{
+				if (auto *fa = dynamic_cast<FrameAnalysisContext *>(ctx))
+					delete fa;
+				else
+					delete ctx;
+			}
+		};
+		using UniqueHackerContext = std::unique_ptr<HackerContext, HackerContextDeleter>;
+
 		// hunting=0 (release mode) -> plain HackerContext
 		G->hunting = HUNTING_MODE_DISABLED;
 		G->hunting_configured.store(false, std::memory_order_release);
-		std::unique_ptr<HackerContext> release_ctx(HackerContextFactory(fixture.device.Get(), fixture.context.Get()));
+		UniqueHackerContext release_ctx(HackerContextFactory(fixture.device.Get(), fixture.context.Get()));
 		require(dynamic_cast<FrameAnalysisContext *>(release_ctx.get()) == nullptr,
 		        "HackerContextFactory created FrameAnalysisContext under release hunting=0");
 
 		// Explicit hunting=2 (soft-disabled) -> FrameAnalysisContext so live reload can enable frame analysis
 		G->hunting = HUNTING_MODE_SOFT_DISABLED;
 		G->hunting_configured.store(true, std::memory_order_release);
-		std::unique_ptr<HackerContext> soft_ctx(HackerContextFactory(fixture.device.Get(), fixture.context.Get()));
+		UniqueHackerContext soft_ctx(HackerContextFactory(fixture.device.Get(), fixture.context.Get()));
 		require(dynamic_cast<FrameAnalysisContext *>(soft_ctx.get()) != nullptr,
 		        "HackerContextFactory failed to create FrameAnalysisContext under explicit hunting=2");
 
