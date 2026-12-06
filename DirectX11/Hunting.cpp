@@ -4,6 +4,7 @@
 #include <sstream>
 #include <D3Dcompiler.h>
 #include <algorithm>
+#include <atomic>
 #include <codecvt>
 #include <strsafe.h>
 
@@ -22,6 +23,7 @@
 #include "FrameAnalysis.h"
 #include "ShaderRegex.h"
 #include "AdvancedHunting.h"
+#include "ConfigurationLifetime.h"
 
 // bo3b: For this routine, we have a lot of warnings in x64, from converting a size_t result into the needed
 //  DWORD type for the Write calls.  These are writing 256 byte strings, so there is never a chance that it
@@ -1084,6 +1086,50 @@ static bool shader_already_dumped(UINT64 hash, const char *type)
 // the replacement and build code to match.  This handles all the variants of preload, cache, hlsl
 // or not, and allows creating new files on a first run.  Should be handy.
 
+static std::atomic<bool> g_has_pending_shader_regex_unlinks{false};
+static std::vector<UINT64> g_pending_shader_regex_unlinks;
+
+void ClearPendingShaderRegexUnlinks()
+{
+	if (!g_has_pending_shader_regex_unlinks.load(std::memory_order_acquire))
+		return;
+	EnterCriticalSectionPretty(&G->mCriticalSection);
+	g_pending_shader_regex_unlinks.clear();
+	g_has_pending_shader_regex_unlinks.store(false, std::memory_order_release);
+	LeaveCriticalSection(&G->mCriticalSection);
+}
+
+void ProcessPendingShaderRegexUnlinks()
+{
+	if (!g_has_pending_shader_regex_unlinks.load(std::memory_order_acquire))
+		return;
+
+	// Mutating ShaderOverride command vectors requires exclusive configuration
+	// ownership so concurrent or reentrant _RunCommandList() readers have finished.
+	// Acquire ConfigurationWriteLock before draining the queue so a reentrant call
+	// under a ConfigurationReadLock leaves pending hashes intact for the next frame.
+	const ConfigurationWriteLock configuration;
+	if (!configuration.owns_lock())
+		return;
+
+	std::vector<UINT64> hashes;
+	EnterCriticalSectionPretty(&G->mCriticalSection);
+	hashes.swap(g_pending_shader_regex_unlinks);
+	g_has_pending_shader_regex_unlinks.store(false, std::memory_order_release);
+	LeaveCriticalSection(&G->mCriticalSection);
+
+	for (UINT64 hash : hashes)
+	{
+		if (unlink_shader_regex_command_lists_and_filter_index(hash))
+		{
+			// ShaderRegex may have also altered the ShaderOverride, but now we've dumped it
+			// out this would not be processed on the next config reload, so revert the
+			// changes to the ShaderOverride to ensure things are consistent:
+			LogOverlay(LOG_WARNING, "NOTICE: ShaderRegex command lists were dropped from the ShaderOverride\n");
+		}
+	}
+}
+
 static void CopyToFixes(UINT64 hash, HackerDevice *device)
 {
 	bool success = false;
@@ -1165,13 +1211,11 @@ static void CopyToFixes(UINT64 hash, HackerDevice *device)
 
 	if (success)
 	{
-		if (unlink_shader_regex_command_lists_and_filter_index(hash))
-		{
-			// ShaderRegex may have also altered the ShaderOverride, but now we've dumped it
-			// out this would not be processed on the next config reload, so revert the
-			// changes to the ShaderOverride to ensure things are consistent:
-			LogOverlay(LOG_WARNING, "NOTICE: ShaderRegex command lists were dropped from the ShaderOverride\n");
-		}
+		// Queue unlinking for ProcessPendingShaderRegexUnlinks() under exclusive
+		// ConfigurationWriteLock rather than mutating command vectors while input
+		// handling holds a shared configuration read lock (or runs reentrantly).
+		g_pending_shader_regex_unlinks.push_back(hash);
+		g_has_pending_shader_regex_unlinks.store(true, std::memory_order_release);
 		LogOverlay(LOG_INFO, "> successfully copied Marked shader to ShaderFixes\n");
 	}
 	else
@@ -1189,6 +1233,7 @@ static void RevertMissingShaders()
 {
 	ID3D11DeviceChild *replacement = nullptr;
 	ShaderReloadMap::iterator i;
+	bool reverted = false;
 
 	for (i = G->mReloadedShaders.begin(); i != G->mReloadedShaders.end(); i++)
 	{
@@ -1220,7 +1265,11 @@ static void RevertMissingShaders()
 		// the processed flag so that any updated patterns in the ini
 		// will be [re]applied:
 		i->second.deferred_replacement_candidate = true;
+		reverted = true;
 	}
+
+	if (reverted)
+		G->shader_regex_epoch.fetch_add(1, std::memory_order_release);
 }
 
 // Now that we are adding ASM files to the mix, we need to decide who gets precedence.
@@ -2102,7 +2151,10 @@ static void ToggleHunting(HackerDevice *device [[maybe_unused]], void *private_d
 		G->hunting = HUNTING_MODE_SOFT_DISABLED;
 	}
 	else
+	{
 		G->hunting = HUNTING_MODE_ENABLED;
+		BackfillResourceInfoFromLiveResources();
+	}
 	LogInfo("> Hunting toggled to %d\n", G->hunting);
 }
 
@@ -2118,7 +2170,10 @@ void ParseHuntingSection()
 	ResetAdvancedHunting();
 	SetAdvancedHuntingConfigured(false);
 	G->hunting = GetIniInt(L"Hunting", L"hunting", 0, nullptr);
-	G->hunting_configured = (G->hunting != HUNTING_MODE_DISABLED);
+	const bool hunting_configured = (G->hunting != HUNTING_MODE_DISABLED);
+	G->hunting_configured.store(hunting_configured, std::memory_order_release);
+	if (hunting_configured)
+		BackfillResourceInfoFromLiveResources();
 
 	// Number of frames a IB/VB buffer hash can remain in the overlay tracking
 	// cache without being encountered again before it is purged.

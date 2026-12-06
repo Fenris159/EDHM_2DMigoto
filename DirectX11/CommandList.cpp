@@ -5750,7 +5750,7 @@ static ResourceType *GetResourceFromPool(wstring *ini_line, ResourceType *src_re
 	ResourceType *resource = nullptr;
 	DescType old_desc{};
 	uint32_t hash;
-	size_t size;
+	size_t size = 0;
 	HRESULT hr;
 	ResourcePoolCache::iterator pool_i;
 	ID3D11Device *old_device = nullptr;
@@ -5761,29 +5761,43 @@ static ResourceType *GetResourceFromPool(wstring *ini_line, ResourceType *src_re
 	// doesn't matter what we use - just has to be fast.
 	hash = crc32c_hw(0, desc, sizeof(DescType));
 
+	ID3D11Resource *stale_resource = nullptr;
+	AcquireSRWLockExclusive(&resource_pool->lock);
 	pool_i = Profiling::lookup_map(resource_pool->cache, hash, &Profiling::resource_pool_lookup_overhead);
 	if (pool_i != resource_pool->cache.end())
 	{
 		resource = (ResourceType *)pool_i->second.first;
 		old_device = pool_i->second.second;
 		if (!resource)
+		{
+			ReleaseSRWLockExclusive(&resource_pool->lock);
 			return nullptr;
+		}
 
 		if (old_device == state->mOrigDevice1)
 		{
 			if (resource == dst_resource)
+			{
+				ReleaseSRWLockExclusive(&resource_pool->lock);
 				return nullptr;
+			}
 
 			LogDebug("Switching cached resource %S\n", ini_line->c_str());
 			Profiling::resource_pool_swaps++;
 			resource->AddRef();
+			ReleaseSRWLockExclusive(&resource_pool->lock);
 			return resource;
 		}
 
 		LogInfo("Device mismatch, discarding %S from resource pool\n", ini_line->c_str());
 		resource_pool->cache.erase(pool_i);
-		resource->Release();
+		stale_resource = resource;
+		resource = nullptr;
 	}
+	ReleaseSRWLockExclusive(&resource_pool->lock);
+
+	if (stale_resource)
+		stale_resource->Release();
 
 	LogInfo("Creating cached resource %S\n", ini_line->c_str());
 	Profiling::resources_created++;
@@ -5798,17 +5812,57 @@ static ResourceType *GetResourceFromPool(wstring *ini_line, ResourceType *src_re
 		LogResourceDesc(&old_desc);
 
 		// Prevent further attempts:
-		resource_pool->emplace(hash, nullptr, nullptr);
+		AcquireSRWLockExclusive(&resource_pool->lock);
+		if (resource_pool->cache.find(hash) == resource_pool->cache.end())
+			resource_pool->emplace(hash, nullptr, nullptr);
+		ReleaseSRWLockExclusive(&resource_pool->lock);
 
 		return nullptr;
 	}
-	resource_pool->emplace(hash, resource, state->mOrigDevice1);
-	size = resource_pool->cache.size();
+
+	ID3D11Resource *discard_duplicate = nullptr;
+	ResourceType *result = resource;
+	AcquireSRWLockExclusive(&resource_pool->lock);
+	pool_i = resource_pool->cache.find(hash);
+	if (pool_i != resource_pool->cache.end())
+	{
+		auto *existing = static_cast<ResourceType *>(pool_i->second.first);
+		if (existing && pool_i->second.second == state->mOrigDevice1)
+		{
+			discard_duplicate = resource;
+			if (existing == dst_resource)
+			{
+				result = nullptr;
+			}
+			else
+			{
+				existing->AddRef();
+				result = existing;
+			}
+		}
+		else
+		{
+			discard_duplicate = existing;
+			resource_pool->cache.erase(pool_i);
+			resource_pool->emplace(hash, resource, state->mOrigDevice1);
+			size = resource_pool->cache.size();
+		}
+	}
+	else
+	{
+		resource_pool->emplace(hash, resource, state->mOrigDevice1);
+		size = resource_pool->cache.size();
+	}
+	ReleaseSRWLockExclusive(&resource_pool->lock);
+
+	if (discard_duplicate)
+		discard_duplicate->Release();
+
 	if (size > 1)
 		LogInfo("  NOTICE: cache now contains %Ii resources\n", size);
 
 	LogDebugResourceDesc(desc);
-	return resource;
+	return result;
 }
 
 #pragma endregion ResourcePool

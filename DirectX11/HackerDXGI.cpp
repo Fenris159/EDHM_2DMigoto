@@ -294,6 +294,10 @@ void HackerSwapChain::RunFrameActions()
 		CurrentTransition.UpdateTransitions(mHackerDevice);
 	}
 
+	// Drain any ShaderRegex unlinks queued by CopyToFixes under exclusive
+	// configuration ownership now that this frame's shared read lease is released.
+	ProcessPendingShaderRegexUnlinks();
+
 	// The config file is not safe to reload from within the input handler
 	// since it needs to change the key bindings, so it sets this flag
 	// instead and we handle it now.

@@ -434,7 +434,7 @@ struct Globals
 	MarkingAction marking_actions;
 
 	UINT hunting;
-	bool hunting_configured;
+	std::atomic<bool> hunting_configured{false};
 	int overlay_buffer_hash_lifetime;
 	bool fix_enabled;
 	bool config_reloadable;
@@ -499,7 +499,10 @@ struct Globals
 	std::atomic<bool> has_expand_region_copy{false};
 	std::atomic<bool> has_deny_cpu_read{false};
 	bool constants_run;
-	unsigned frame_no;
+	// Atomic so Present can advance frame_no without taking mCriticalSection
+	// when context hunting is inactive while deferred-context hunting and
+	// command-list readers stay race-free.
+	std::atomic<unsigned> frame_no{0};
 	HWND hWnd; // To translate mouse coordinates to the window
 	bool hide_cursor;
 	bool cursor_upscaling_bypass;
@@ -670,10 +673,9 @@ struct Globals
 	      mSelectedGeometryShaderPos(-1), mSelectedDomainShader(UINT64_MAX), mSelectedDomainShaderPos(-1),
 	      mSelectedHullShader(UINT64_MAX), mSelectedHullShaderPos(-1), mPinkingShader(nullptr),
 
-	      hunting(HUNTING_MODE_DISABLED), hunting_configured(false), overlay_buffer_hash_lifetime(-1),
-	      fix_enabled(true), config_reloadable(false), show_original_enabled(false), huntTime(0),
-	      verbose_overlay(false), suppress_overlay(false), advanced_hunting_enabled(false),
-	      gSelectedVertexBufferSlotId(-1), gResetSelectedVertexBufferSlotId(false),
+	      hunting(HUNTING_MODE_DISABLED), overlay_buffer_hash_lifetime(-1), fix_enabled(true), config_reloadable(false),
+	      show_original_enabled(false), huntTime(0), verbose_overlay(false), suppress_overlay(false),
+	      advanced_hunting_enabled(false), gSelectedVertexBufferSlotId(-1), gResetSelectedVertexBufferSlotId(false),
 
 	      deferred_contexts_enabled(true),
 
@@ -686,7 +688,7 @@ struct Globals
 
 	      iniParamsReserved(0),
 
-	      constants_run(false), frame_no(0), hWnd(nullptr), hide_cursor(false), cursor_upscaling_bypass(true),
+	      constants_run(false), hWnd(nullptr), hide_cursor(false), cursor_upscaling_bypass(true),
 	      check_foreground_window(false), wine_compat(-1), wine_compat_profile_applied(false),
 
 	      GAME_INTERNAL_WIDTH(

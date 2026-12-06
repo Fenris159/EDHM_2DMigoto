@@ -6,6 +6,7 @@
 
 #include "CommandList.h"
 #include "ConfigurationLifetime.h"
+#include "Hunting.h"
 #include "Override.h"
 #include "PersistentSettingsStore.h"
 #include "ShaderRegex.h"
@@ -56,6 +57,7 @@ void ResetLoadedConfiguration(HackerDevice *device)
 	// Clear override saves, active transitions, and pending post command lists
 	// before destroying key bindings, presets, or global variables.
 	OverrideSave.Reset(device);
+	ClearPendingShaderRegexUnlinks();
 
 	// Clear key bindings (whose KeyOverride listeners own command lists and
 	// hold raw CommandListVariable / CustomResource pointers).

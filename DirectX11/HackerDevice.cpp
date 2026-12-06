@@ -2254,19 +2254,22 @@ static void RegisterCreatedResource(ID3D11Resource *resource, D3D11_RESOURCE_DIM
 	handle_info->hash = hash;
 	handle_info->orig_hash = hash;
 	handle_info->data_hash = data_hash;
-	if constexpr (std::is_same_v<DescT, D3D11_TEXTURE2D_DESC>)
+	handle_info->has_desc = (pDesc != nullptr);
+	handle_info->initial_data_used_in_hash = (data_hash != 0);
+	if (pDesc)
 	{
-		if (pDesc)
+		if constexpr (std::is_same_v<DescT, D3D11_BUFFER_DESC>)
+			memcpy(&handle_info->descBuf, pDesc, sizeof(D3D11_BUFFER_DESC));
+		else if constexpr (std::is_same_v<DescT, D3D11_TEXTURE1D_DESC>)
+			memcpy(&handle_info->desc1D, pDesc, sizeof(D3D11_TEXTURE1D_DESC));
+		else if constexpr (std::is_same_v<DescT, D3D11_TEXTURE2D_DESC>)
 			memcpy(&handle_info->desc2D, pDesc, sizeof(D3D11_TEXTURE2D_DESC));
-	}
-	else if constexpr (std::is_same_v<DescT, D3D11_TEXTURE3D_DESC>)
-	{
-		if (pDesc)
+		else if constexpr (std::is_same_v<DescT, D3D11_TEXTURE3D_DESC>)
 			memcpy(&handle_info->desc3D, pDesc, sizeof(D3D11_TEXTURE3D_DESC));
 	}
 	ReleaseSRWLockExclusive(&G->mResourcesLock);
 
-	if ((G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured) && pDesc)
+	if ((G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured.load(std::memory_order_acquire)) && pDesc)
 	{
 		EnterCriticalSectionPretty(&G->mCriticalSection);
 		G->mResourceInfo[hash] = *pDesc;

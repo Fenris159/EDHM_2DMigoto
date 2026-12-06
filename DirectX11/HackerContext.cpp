@@ -57,7 +57,8 @@ HackerContext *HackerContextFactory(ID3D11Device1 *pDevice1, ID3D11DeviceContext
 	// because frame analysis resource dumping still has some dependencies
 	// on stat collection), so G->hunting is already a pre-requisite for
 	// frame analysis:
-	if (G->hunting == HUNTING_MODE_ENABLED || G->frame_analysis_registered || gLogDebug)
+	if (G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured.load(std::memory_order_acquire) ||
+	    G->frame_analysis_registered || gLogDebug)
 	{
 		LogInfo("  Creating FrameAnalysisContext\n");
 		return new FrameAnalysisContext(pDevice1, pContext1);
@@ -1608,7 +1609,7 @@ void HackerContext::TrackAndDivertMap(HRESULT map_hr, ID3D11Resource *pResource,
 
 	if (!G->track_region_hashes && G->track_texture_updates != 1 &&
 	    !G->has_deny_cpu_read.load(std::memory_order_acquire) &&
-	    !(G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured))
+	    !(G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured.load(std::memory_order_acquire)))
 		goto out_profile;
 
 	switch (MapType)
@@ -2299,7 +2300,8 @@ HackerContext::CopySubresourceRegion(THIS_
 	D3D11_BOX replaceSrcBox;
 	UINT replaceDstX = DstX;
 
-	if ((G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured) && G->track_texture_updates != 2)
+	if ((G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured.load(std::memory_order_acquire)) &&
+	    G->track_texture_updates != 2)
 	{ // Track contamination whenever hunting is active or toggleable
 		MarkResourceHashContaminated(pDstResource, DstSubresource, pSrcResource, SrcSubresource, 'S', DstX, DstY, DstZ,
 		                             pSrcBox);
@@ -2332,7 +2334,8 @@ HackerContext::CopyResource(THIS_
                             /* [annotation] */
                             __in ID3D11Resource *pSrcResource)
 {
-	if ((G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured) && G->track_texture_updates != 2)
+	if ((G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured.load(std::memory_order_acquire)) &&
+	    G->track_texture_updates != 2)
 	{ // Track contamination whenever hunting is active or toggleable
 		MarkResourceHashContaminated(pDstResource, 0, pSrcResource, 0, 'C', 0, 0, 0, nullptr);
 	}
@@ -2404,7 +2407,8 @@ HackerContext::UpdateSubresource(THIS_
                                  /* [annotation] */
                                  __in UINT SrcDepthPitch)
 {
-	if ((G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured) && G->track_texture_updates != 2)
+	if ((G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured.load(std::memory_order_acquire)) &&
+	    G->track_texture_updates != 2)
 	{ // Track contamination whenever hunting is active or toggleable
 		MarkResourceHashContaminated(pDstResource, DstSubresource, nullptr, 0, 'U', 0, 0, 0, nullptr);
 	}

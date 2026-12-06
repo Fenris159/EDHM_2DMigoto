@@ -1252,7 +1252,8 @@ out_unlock:
 
 bool MapTrackResourceHashUpdate(ID3D11Resource *pResource, UINT Subresource)
 {
-	if ((G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured) && G->track_texture_updates != 2)
+	if ((G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured.load(std::memory_order_acquire)) &&
+	    G->track_texture_updates != 2)
 	{ // Track contamination whenever hunting is active or toggleable
 		MarkResourceHashContaminated(pResource, Subresource, nullptr, 0, 'M', 0, 0, 0, nullptr);
 	}
@@ -1281,6 +1282,45 @@ static_assert(std::is_trivially_destructible_v<decltype(resource_registry_active
 void RetireResourceRegistry() noexcept
 {
 	resource_registry_active.store(false);
+}
+
+void BackfillResourceInfoFromLiveResources()
+{
+	if (!G)
+		return;
+
+	// Follow the documented lock order (mCriticalSection before mResourcesLock).
+	EnterCriticalSectionPretty(&G->mCriticalSection);
+	AcquireSRWLockShared(&G->mResourcesLock);
+	for (const auto &entry : G->mResources)
+	{
+		const ResourceHandleInfo &info = entry.second;
+		if (!info.has_desc || G->mResourceInfo.find(info.orig_hash) != G->mResourceInfo.end())
+			continue;
+
+		ResourceHashInfo &hash_info = G->mResourceInfo[info.orig_hash];
+		switch (info.type)
+		{
+		case D3D11_RESOURCE_DIMENSION_BUFFER:
+			hash_info = info.descBuf;
+			break;
+		case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
+			hash_info = info.desc1D;
+			break;
+		case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
+			hash_info = info.desc2D;
+			break;
+		case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
+			hash_info = info.desc3D;
+			break;
+		default:
+			G->mResourceInfo.erase(info.orig_hash);
+			continue;
+		}
+		hash_info.initial_data_used_in_hash = info.initial_data_used_in_hash;
+	}
+	ReleaseSRWLockShared(&G->mResourcesLock);
+	LeaveCriticalSection(&G->mCriticalSection);
 }
 
 // {4A40BF2F-6358-470F-BA0A-662E3E2D8CD3}
@@ -2749,10 +2789,13 @@ uint32_t GetSpatialHash(HackerContext *context, ID3D11Buffer *buffer, UINT offse
 
 	uint32_t hash = 0;
 
-	// Lookup spatial key in L2 cache (validated against the exact pages covering
-	// offset_x, offset_y, and offset_z).
+	// CustomResource views share cached_data with another resource whose
+	// SetDataCacheRegion() updates do not bump this alias's page_versions;
+	// bypass the spatial L2 cache for aliases so shared-buffer updates are
+	// observed immediately.
+	const bool use_spatial_l2_cache = (custom_resource == nullptr);
 	const SpatialHashKeyL2 level_2_cache_key{offset_x, offset_y, offset_z, BitCastToUint(cell_size)};
-	if (handle_info->GetCachedSpatialHash(level_2_cache_key, &hash))
+	if (use_spatial_l2_cache && handle_info->GetCachedSpatialHash(level_2_cache_key, &hash))
 	{
 		//region_hashes_global_cache.insert(level_3_cache_key, hash);
 		LeaveCriticalSection(&G->mCriticalSection);
@@ -2804,7 +2847,8 @@ uint32_t GetSpatialHash(HackerContext *context, ID3D11Buffer *buffer, UINT offse
 	hash = PackCellCoords(data[offset_x], data[offset_y], data[offset_z], cell_size);
 
 	// Store computed spatial hash in the L2 cache (local per ResourceHandleInfo).
-	handle_info->CacheSpatialHash(level_2_cache_key, hash);
+	if (use_spatial_l2_cache)
+		handle_info->CacheSpatialHash(level_2_cache_key, hash);
 	// Store computed region hash in the L3 cache (global per-frame).
 	//region_hashes_global_cache.insert(level_3_cache_key, hash);
 

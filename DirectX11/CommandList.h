@@ -557,9 +557,15 @@ typedef unordered_map<uint32_t, pair<ID3D11Resource *, ID3D11Device *>> Resource
 class ResourcePool
 {
   public:
+	SRWLOCK lock = SRWLOCK_INIT;
 	ResourcePoolCache cache;
 
+	ResourcePool() = default;
 	~ResourcePool();
+	ResourcePool(const ResourcePool &) = delete;
+	ResourcePool &operator=(const ResourcePool &) = delete;
+	ResourcePool(ResourcePool &&) = delete;
+	ResourcePool &operator=(ResourcePool &&) = delete;
 
 	void emplace(uint32_t hash, ID3D11Resource *resource, ID3D11Device *device);
 };

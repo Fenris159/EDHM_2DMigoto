@@ -4921,6 +4921,22 @@ void verifies_wave3_spatial_l2_cache_and_readback()
 	        "SetDataCacheRegion did not invalidate spatial L2 entry on page 0");
 	require(GetSpatialHash(fixture.hacker_context.get(), buffer.Get(), 70, 71, 72, 1.0f, nullptr) == h_page1,
 	        "page 0 invalidation broke page 1 spatial hash");
+
+	// CustomResource alias sharing cached_data via SetHandleInfo() must immediately observe
+	// subsequent SetDataCacheRegion() updates to the backing buffer rather than returning stale L2 keys.
+	{
+		CustomResource alias;
+		alias.SetHandleInfo(buffer.Get(), 0, sizeof(initial_coords));
+		const uint32_t alias_before = GetSpatialHash(fixture.hacker_context.get(), buffer.Get(), 4, 5, 6, 2.0f, &alias);
+		require(alias_before == h_page0_updated, "alias initial spatial hash mismatch");
+
+		const float updated_again[3] = {100.5f, 120.5f, 140.5f};
+		info->SetDataCacheRegion(updated_again, sizeof(updated_again), 4 * sizeof(float));
+		const uint32_t alias_after = GetSpatialHash(fixture.hacker_context.get(), buffer.Get(), 4, 5, 6, 2.0f, &alias);
+		const GridPos pos_after = UnpackCellCoords(alias_after);
+		require(pos_after.x == 50u && pos_after.y == 60u && pos_after.z == 70u,
+		        "CustomResource alias returned stale spatial key after backing SetDataCacheRegion");
+	}
 	fixture.require_no_errors();
 }
 
@@ -5270,6 +5286,74 @@ void verifies_wave3_hotpaths_and_realign()
 		ReloadConfig(&device);
 		const uint64_t after_epoch = G->shader_regex_epoch.load(std::memory_order_acquire);
 		require(after_epoch > before_epoch, "ReloadConfig did not advance shader_regex_epoch");
+	}
+
+	// 5. Verify HackerContextFactory preserves FrameAnalysisContext for explicit hunting=2
+	// while using plain HackerContext for release hunting=0, and BackfillResourceInfoFromLiveResources
+	// restores mResourceInfo entries for resources created while hunting=0.
+	{
+		const UINT saved_hunting = G->hunting;
+		const bool saved_configured = G->hunting_configured.load(std::memory_order_acquire);
+		const bool saved_fa_reg = G->frame_analysis_registered;
+		const bool saved_log_debug = gLogDebug;
+		struct RestoreFactoryFlags
+		{
+			UINT hunting;
+			bool configured;
+			bool fa_reg;
+			bool log_debug;
+			~RestoreFactoryFlags()
+			{
+				G->hunting = hunting;
+				G->hunting_configured.store(configured, std::memory_order_release);
+				G->frame_analysis_registered = fa_reg;
+				gLogDebug = log_debug;
+			}
+		} restore_flags{saved_hunting, saved_configured, saved_fa_reg, saved_log_debug};
+
+		G->frame_analysis_registered = false;
+		gLogDebug = false;
+
+		// hunting=0 (release mode) -> plain HackerContext
+		G->hunting = HUNTING_MODE_DISABLED;
+		G->hunting_configured.store(false, std::memory_order_release);
+		std::unique_ptr<HackerContext> release_ctx(HackerContextFactory(fixture.device.Get(), fixture.context.Get()));
+		require(dynamic_cast<FrameAnalysisContext *>(release_ctx.get()) == nullptr,
+		        "HackerContextFactory created FrameAnalysisContext under release hunting=0");
+
+		// Explicit hunting=2 (soft-disabled) -> FrameAnalysisContext so live reload can enable frame analysis
+		G->hunting = HUNTING_MODE_SOFT_DISABLED;
+		G->hunting_configured.store(true, std::memory_order_release);
+		std::unique_ptr<HackerContext> soft_ctx(HackerContextFactory(fixture.device.Get(), fixture.context.Get()));
+		require(dynamic_cast<FrameAnalysisContext *>(soft_ctx.get()) != nullptr,
+		        "HackerContextFactory failed to create FrameAnalysisContext under explicit hunting=2");
+
+		// Resource created while hunting=0 receives mResourceInfo upon live reload to hunting=1.
+		G->hunting = HUNTING_MODE_DISABLED;
+		G->hunting_configured.store(false, std::memory_order_release);
+		D3D11_BUFFER_DESC bdesc{};
+		bdesc.ByteWidth = 64;
+		bdesc.Usage = D3D11_USAGE_DEFAULT;
+		bdesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+		Microsoft::WRL::ComPtr<ID3D11Buffer> created_buf;
+		require(SUCCEEDED(device.CreateBuffer(&bdesc, nullptr, &created_buf)),
+		        "HackerDevice::CreateBuffer failed for hunting backfill test");
+		const uint32_t created_hash = GetOrigResourceHash(created_buf.Get());
+		require(created_hash != 0u, "created buffer did not receive a resource hash");
+		{
+			EnterCriticalSectionPretty(&G->mCriticalSection);
+			G->mResourceInfo.erase(created_hash);
+			LeaveCriticalSection(&G->mCriticalSection);
+		}
+		BackfillResourceInfoFromLiveResources();
+		{
+			EnterCriticalSectionPretty(&G->mCriticalSection);
+			const auto it = G->mResourceInfo.find(created_hash);
+			const bool found = (it != G->mResourceInfo.end() && it->second.type == D3D11_RESOURCE_DIMENSION_BUFFER &&
+			                    it->second.buf_desc.ByteWidth == 64u);
+			LeaveCriticalSection(&G->mCriticalSection);
+			require(found, "BackfillResourceInfoFromLiveResources did not restore original buffer descriptor");
+		}
 	}
 	ClearKeyBindings();
 	fixture.require_no_errors();

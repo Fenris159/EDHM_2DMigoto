@@ -459,6 +459,8 @@ struct ResourceHandleInfo
 	uint32_t hash = 0;
 	uint32_t orig_hash = 0; // Original hash at the time of creation
 	uint32_t data_hash = 0; // Just the data hash for track_texture_updates
+	bool has_desc = false;
+	bool initial_data_used_in_hash = false;
 
 	// CPU-side copy of the resource data captured via hooks or staging buffer.
 	// Used to compute hashes for arbitrary regions without re-mapping
@@ -480,6 +482,8 @@ struct ResourceHandleInfo
 	// copy is safer but wasteful.
 	union
 	{
+		D3D11_BUFFER_DESC descBuf;
+		D3D11_TEXTURE1D_DESC desc1D;
 		D3D11_TEXTURE2D_DESC desc2D;
 		D3D11_TEXTURE3D_DESC desc3D;
 	};
@@ -614,6 +618,7 @@ class CustomResource;
 // Irreversible retirement after runtime work has stopped, before global teardown.
 // Late COM callbacks must not touch Globals or its locks after this point.
 void RetireResourceRegistry() noexcept;
+void BackfillResourceInfoFromLiveResources();
 
 class ResourceReleaseTracker : public IUnknown
 {
