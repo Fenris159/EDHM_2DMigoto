@@ -29,6 +29,7 @@ void BeginParseResetCallback(void *context)
 void FinalizeParseCallback(void *)
 {
 	PropagateDeferredBindFlags();
+	RefreshRuntimeFeatureFlags();
 }
 
 void AbortParseCleanupCallback(void *)
@@ -119,6 +120,7 @@ void ResetLoadedConfiguration(HackerDevice *device)
 	{
 		G->iniParamsReserved = 0;
 		G->implicit_post_checktextureoverride_used = false;
+		RefreshRuntimeFeatureFlags();
 	}
 }
 

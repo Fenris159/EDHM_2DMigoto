@@ -390,12 +390,8 @@ void HackerDevice::Create3DMigotoResources()
 
 	// XXX: Ignoring the return values for now because so do our callers.
 
-	LockResourceCreationMode();
-
 	CreateIniParamResources();
 	CreatePinkHuntingResources();
-
-	UnlockResourceCreationMode();
 
 	optimise_command_lists(this);
 }
@@ -1719,7 +1715,8 @@ STDMETHODIMP HackerDevice::CreateUnorderedAccessView(THIS_
 	// Reading or writing it for a texture UAV would silently reinterpret and
 	// corrupt unrelated descriptor fields (e.g. Texture2D.MipSlice), so the
 	// element-count override must only ever run for genuine buffer UAVs.
-	if (pDesc && pResource && pDesc->ViewDimension == D3D11_UAV_DIMENSION_BUFFER)
+	if (G->has_override_num_elements.load(std::memory_order_acquire) && pDesc && pResource &&
+	    pDesc->ViewDimension == D3D11_UAV_DIMENSION_BUFFER)
 	{
 		D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
 		pResource->GetType(&dimension);
@@ -1870,7 +1867,7 @@ STDMETHODIMP HackerDevice::CreateSamplerState(THIS_
 
 static void RegisterAsyncQuery(HRESULT hr, ID3D11Asynchronous *async, AsyncQueryType type)
 {
-	if (G->hunting && SUCCEEDED(hr) && async)
+	if ((G->hunting == HUNTING_MODE_ENABLED || G->frame_analysis_registered || gLogDebug) && SUCCEEDED(hr) && async)
 	{
 		EnterCriticalSectionPretty(&G->mCriticalSection);
 		G->mQueryTypes[async] = type;
@@ -2251,7 +2248,7 @@ static void RegisterCreatedResource(ID3D11Resource *resource, D3D11_RESOURCE_DIM
                                     uint32_t data_hash, const DescT *pDesc)
 {
 	ResourceReleaseTracker::Attach(resource);
-	EnterCriticalSectionPretty(&G->mResourcesLock);
+	AcquireSRWLockExclusive(&G->mResourcesLock);
 	ResourceHandleInfo *handle_info = &G->mResources[resource];
 	handle_info->type = dim;
 	handle_info->hash = hash;
@@ -2267,15 +2264,15 @@ static void RegisterCreatedResource(ID3D11Resource *resource, D3D11_RESOURCE_DIM
 		if (pDesc)
 			memcpy(&handle_info->desc3D, pDesc, sizeof(D3D11_TEXTURE3D_DESC));
 	}
-	LeaveCriticalSection(&G->mResourcesLock);
+	ReleaseSRWLockExclusive(&G->mResourcesLock);
 
-	EnterCriticalSectionPretty(&G->mCriticalSection);
-	if (G->hunting && pDesc)
+	if ((G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured) && pDesc)
 	{
+		EnterCriticalSectionPretty(&G->mCriticalSection);
 		G->mResourceInfo[hash] = *pDesc;
 		G->mResourceInfo[hash].initial_data_used_in_hash = !!data_hash;
+		LeaveCriticalSection(&G->mCriticalSection);
 	}
-	LeaveCriticalSection(&G->mCriticalSection);
 }
 
 STDMETHODIMP HackerDevice::CreateBuffer(THIS_
@@ -2302,9 +2299,7 @@ STDMETHODIMP HackerDevice::CreateBuffer(THIS_
 
 	const D3D11_BUFFER_DESC *pNewDesc = process_texture_override(hash, pDesc, &newDesc);
 
-	LockResourceCreationMode();
 	HRESULT hr = mOrigDevice1->CreateBuffer(pNewDesc, pInitialData, ppBuffer);
-	UnlockResourceCreationMode();
 
 	if (hr == S_OK && ppBuffer && *ppBuffer)
 		RegisterCreatedResource(*ppBuffer, D3D11_RESOURCE_DIMENSION_BUFFER, hash, data_hash, pDesc);
@@ -2334,9 +2329,7 @@ STDMETHODIMP HackerDevice::CreateTexture1D(THIS_
 
 	const D3D11_TEXTURE1D_DESC *pNewDesc = process_texture_override(hash, pDesc, &newDesc);
 
-	LockResourceCreationMode();
 	HRESULT hr = mOrigDevice1->CreateTexture1D(pNewDesc, pInitialData, ppTexture1D);
-	UnlockResourceCreationMode();
 
 	if (hr == S_OK && ppTexture1D && *ppTexture1D)
 		RegisterCreatedResource(*ppTexture1D, D3D11_RESOURCE_DIMENSION_TEXTURE1D, hash, data_hash, pDesc);
@@ -2385,9 +2378,7 @@ STDMETHODIMP HackerDevice::CreateTexture2D(THIS_
 
 	const D3D11_TEXTURE2D_DESC *pNewDesc = process_texture_override(hash, pDesc, &newDesc);
 
-	LockResourceCreationMode();
 	HRESULT hr = mOrigDevice1->CreateTexture2D(pNewDesc, pInitialData, ppTexture2D);
-	UnlockResourceCreationMode();
 
 	if (ppTexture2D)
 		LogDebug("  returns result = %x, handle = %p\n", hr, *ppTexture2D);
@@ -2425,9 +2416,7 @@ STDMETHODIMP HackerDevice::CreateTexture3D(THIS_
 
 	const D3D11_TEXTURE3D_DESC *pNewDesc = process_texture_override(hash, pDesc, &newDesc);
 
-	LockResourceCreationMode();
 	HRESULT hr = mOrigDevice1->CreateTexture3D(pNewDesc, pInitialData, ppTexture3D);
-	UnlockResourceCreationMode();
 
 	if (hr == S_OK && ppTexture3D && *ppTexture3D)
 		RegisterCreatedResource(*ppTexture3D, D3D11_RESOURCE_DIMENSION_TEXTURE3D, hash, data_hash, pDesc);

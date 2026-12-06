@@ -88,8 +88,9 @@ void ResetCommandListParseRegistries()
 #define COMMAND_LIST_LOG(state, fmt, ...)                                                                              \
 	do                                                                                                                 \
 	{                                                                                                                  \
-		(state)->mHackerContext->FrameAnalysisLog("3DMigoto%*s " fmt, state->recursion + state->extra_indent, "",      \
-		                                          __VA_ARGS__);                                                        \
+		if (G->analyse_frame || gLogDebug)                                                                             \
+			(state)->mHackerContext->FrameAnalysisLog("3DMigoto%*s " fmt, (state)->recursion + (state)->extra_indent,  \
+			                                          "", __VA_ARGS__);                                                \
 	} while (0)
 
 #pragma region CommandListProfiling
@@ -235,10 +236,10 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 #pragma region InputLayoutOverride
 
 static void RealignInputLayoutOffsets(std::vector<D3D11_INPUT_ELEMENT_DESC> &elements, size_t modified_index,
-                                      UINT original_offset [[maybe_unused]], DXGI_FORMAT original_format,
-                                      INT size_delta)
+                                      UINT original_offset, DXGI_FORMAT original_format, INT size_delta)
 {
 	const UINT inputSlot = elements[modified_index].InputSlot;
+	const UINT boundary = original_offset + dxgi_format_size(original_format);
 
 	//LogInfo("RealignInputLayoutOffsets: index=%zu slot=%u originalOffset=%u sizeDelta=%d\n", modifiedIndex, inputSlot, originalOffset, sizeDelta);
 
@@ -254,8 +255,6 @@ static void RealignInputLayoutOffsets(std::vector<D3D11_INPUT_ELEMENT_DESC> &ele
 
 		if (element.AlignedByteOffset == D3D11_APPEND_ALIGNED_ELEMENT)
 			continue;
-
-		UINT boundary = original_format + dxgi_format_size(original_format);
 
 		if (element.AlignedByteOffset >= boundary)
 		{
@@ -485,6 +484,12 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice, HackerContext *m
                                    ID3D11View *view, bool post)
 {
 	const ConfigurationReadLock configuration;
+	if (!command_list)
+		return;
+	command_list = command_list->ResolveCommandList();
+	if (command_list->commands.empty())
+		return;
+
 	CommandListState state;
 	state.mHackerDevice = mHackerDevice;
 	state.mHackerContext = mHackerContext;
@@ -496,10 +501,9 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice, HackerContext *m
 	state.view = view;
 	state.post = post;
 
+	_RunCommandList(command_list, &state);
 	if (!post && !state.input_layout_overrides.empty())
 		UpdateInputLayout(command_list->ini_section.c_str(), &state);
-
-	_RunCommandList(command_list, &state);
 	CommandListFlushState(&state);
 }
 
@@ -516,6 +520,10 @@ void RunCommandList(HackerDevice *mHackerDevice, HackerContext *mHackerContext, 
 void RunViewCommandList(HackerDevice *mHackerDevice, HackerContext *mHackerContext, CommandList *command_list,
                         ID3D11View *view, bool post)
 {
+	const ConfigurationReadLock configuration;
+	if (!command_list || command_list->ResolveCommandList()->commands.empty())
+		return;
+
 	ID3D11Resource *res = nullptr;
 
 	if (view)
@@ -525,6 +533,55 @@ void RunViewCommandList(HackerDevice *mHackerDevice, HackerContext *mHackerConte
 
 	if (res)
 		res->Release();
+}
+
+void RefreshRuntimeFeatureFlags()
+{
+	if (!G)
+		return;
+
+	auto has_commands = [](CommandList &list) { return !list.ResolveCommandList()->commands.empty(); };
+	uint32_t clear_hooks = 0;
+	if (has_commands(G->clear_rtv_command_list) || has_commands(G->post_clear_rtv_command_list))
+		clear_hooks |= Globals::CLEAR_HOOK_RTV;
+	if (has_commands(G->clear_dsv_command_list) || has_commands(G->post_clear_dsv_command_list))
+		clear_hooks |= Globals::CLEAR_HOOK_DSV;
+	if (has_commands(G->clear_uav_uint_command_list) || has_commands(G->post_clear_uav_uint_command_list))
+		clear_hooks |= Globals::CLEAR_HOOK_UAV_UINT;
+	if (has_commands(G->clear_uav_float_command_list) || has_commands(G->post_clear_uav_float_command_list))
+		clear_hooks |= Globals::CLEAR_HOOK_UAV_FLOAT;
+	G->active_clear_hooks.store(clear_hooks, std::memory_order_release);
+
+	bool has_byte_width = false;
+	bool has_num_elements = false;
+	bool has_expand_region = false;
+	bool has_deny_cpu = false;
+	auto inspect = [&](const TextureOverride &to)
+	{
+		if (to.override_byte_width != -1)
+			has_byte_width = true;
+		if (to.override_num_elements > 0)
+			has_num_elements = true;
+		if (to.expand_region_copy)
+			has_expand_region = true;
+		if (to.deny_cpu_read)
+			has_deny_cpu = true;
+	};
+	for (const auto &entry : G->mTextureOverrideMap)
+	{
+		for (const TextureOverride &to : entry.second)
+			inspect(to);
+	}
+	for (const auto &fuzzy : G->mFuzzyTextureOverrides)
+	{
+		if (fuzzy && fuzzy->texture_override)
+			inspect(*fuzzy->texture_override);
+	}
+	G->has_override_byte_width.store(has_byte_width, std::memory_order_release);
+	G->has_override_num_elements.store(has_num_elements, std::memory_order_release);
+	G->has_expand_region_copy.store(has_expand_region, std::memory_order_release);
+	G->has_deny_cpu_read.store(has_deny_cpu, std::memory_order_release);
+	G->shader_regex_epoch.fetch_add(1, std::memory_order_release);
 }
 
 void optimise_command_lists(HackerDevice *device)
@@ -603,6 +660,7 @@ void optimise_command_lists(HackerDevice *device)
 	} while (making_progress);
 
 	Profiling::update_cto_warning(!ignore_cto_post);
+	RefreshRuntimeFeatureFlags();
 
 	LogInfo("Command List Optimiser finished after %ums\n", GetTickCount() - start);
 	registered_command_lists.clear();
@@ -3182,9 +3240,7 @@ static void _CreateTextureFromBitmap(HDC dc, BITMAP *bitmap_obj, HBITMAP hbitmap
 	desc.CPUAccessFlags = 0;
 	desc.MiscFlags = 0;
 
-	LockResourceCreationMode();
 	hr = state->mOrigDevice1->CreateTexture2D(&desc, &data, tex);
-	UnlockResourceCreationMode();
 	if (FAILED(hr))
 	{
 		LogInfo("Software Mouse: CreateTexture2D Failed: 0x%x\n", hr);
@@ -5895,8 +5951,6 @@ void CustomResource::Substantiate(ID3D11Device *mOrigDevice1, D3D11_BIND_FLAG bi
 	// parameters while probing the hardware before it settles on the one
 	// it will actually use.
 
-	LockResourceCreationMode();
-
 	if (!filename.empty())
 	{
 		LoadFromFile(mOrigDevice1);
@@ -5922,8 +5976,6 @@ void CustomResource::Substantiate(ID3D11Device *mOrigDevice1, D3D11_BIND_FLAG bi
 			break;
 		}
 	}
-
-	UnlockResourceCreationMode();
 }
 
 void CustomResource::LoadBufferFromFile(ID3D11Device *mOrigDevice1)
@@ -6287,7 +6339,7 @@ void CustomResource::OverrideTexDesc(D3D11_TEXTURE3D_DESC *desc)
 	if (override_height != -1)
 		desc->Height = override_height;
 	if (override_depth != -1)
-		desc->Height = override_depth;
+		desc->Depth = override_depth;
 	if (override_mips != -1)
 		desc->MipLevels = override_mips;
 	if (override_format != (DXGI_FORMAT)-1)
@@ -6435,8 +6487,6 @@ static ID3D11Resource *inter_device_resource_transfer(ID3D11Device *dst_dev, ID3
 	// better off just trying to avoid getting down this code path - maybe
 	// just discarding resources for re-substantiation and re-running
 	// Contants will be sufficient in most cases
-	LockResourceCreationMode();
-
 	src_res->GetDevice(&src_dev);
 	reason = "Source device unavailable\n";
 	if (!src_dev)
@@ -6687,7 +6737,6 @@ out:
 		src_ctx->Release();
 	if (src_dev)
 		src_dev->Release();
-	UnlockResourceCreationMode();
 	return dst_res;
 
 err:
@@ -10459,8 +10508,6 @@ static void RecreateCompatibleResource(wstring *ini_line,
 		    resolved_dst ? dst->BindFlags(state, *resolved_dst, &misc_flags) : dst->BindFlags(state, &misc_flags);
 	}
 
-	LockResourceCreationMode();
-
 	src_resource->GetType(&src_dimension);
 	switch (src_dimension)
 	{
@@ -10485,8 +10532,6 @@ static void RecreateCompatibleResource(wstring *ini_line,
 		    resource_pool, bind_flags, state, options);
 		break;
 	}
-
-	UnlockResourceCreationMode();
 
 	if (res)
 	{

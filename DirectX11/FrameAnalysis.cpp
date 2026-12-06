@@ -189,13 +189,14 @@ void FrameAnalysisContext::FrameAnalysisLogResourceHashInline(ID3D11Resource *re
 		return;
 
 	EnterCriticalSectionPretty(&G->mCriticalSection);
-	EnterCriticalSectionPretty(&G->mResourcesLock);
+	AcquireSRWLockShared(&G->mResourcesLock);
 
 	const auto res_it = G->mResources.find(resource);
 	if (res_it != G->mResources.end())
 	{
 		const uint32_t hash = res_it->second.hash;
 		const uint32_t orig_hash = res_it->second.orig_hash;
+		ReleaseSRWLockShared(&G->mResourcesLock);
 		if (hash)
 			fprintf(frame_analysis_log, " hash=%08x", hash);
 		if (orig_hash != hash)
@@ -222,10 +223,10 @@ void FrameAnalysisContext::FrameAnalysisLogResourceHashInline(ID3D11Resource *re
 	}
 	else
 	{
+		ReleaseSRWLockShared(&G->mResourcesLock);
 		LogDebug("Frame analysis resource metadata was unavailable\n");
 	}
 
-	LeaveCriticalSection(&G->mResourcesLock);
 	LeaveCriticalSection(&G->mCriticalSection);
 }
 
@@ -596,11 +597,7 @@ HRESULT FrameAnalysisContext::CreateStagingResource(ID3D11Texture2D **resource, 
 	if (format != DXGI_FORMAT_UNKNOWN)
 		desc.Format = format;
 
-	LockResourceCreationMode();
-
 	hr = GetHackerDevice()->GetPassThroughOrigDevice1()->CreateTexture2D(&desc, nullptr, resource);
-
-	UnlockResourceCreationMode();
 
 	return hr;
 }
@@ -1932,9 +1929,7 @@ void FrameAnalysisContext::DumpBuffer(ID3D11Buffer *buffer, wchar_t *filename, F
 	desc.MiscFlags = 0;
 	desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
 
-	LockResourceCreationMode();
 	hr = GetHackerDevice()->GetPassThroughOrigDevice1()->CreateBuffer(&desc, nullptr, &staging);
-	UnlockResourceCreationMode();
 	if (FAILED(hr))
 	{
 		FALogErr(L"DumpBuffer failed to create staging buffer: 0x%x\n", hr);
@@ -2045,7 +2040,7 @@ void FrameAnalysisContext::AppendResourceHashToFilename(wchar_t *&pos, size_t &r
 	uint32_t hash = 0;
 	uint32_t orig_hash = 0;
 
-	EnterCriticalSectionPretty(&G->mResourcesLock);
+	AcquireSRWLockShared(&G->mResourcesLock);
 	if (const auto res_it = G->mResources.find(handle); res_it != G->mResources.end())
 	{
 		// If override_hash is provided (e.g. region hash for VB/IB), use it as
@@ -2053,7 +2048,7 @@ void FrameAnalysisContext::AppendResourceHashToFilename(wchar_t *&pos, size_t &r
 		hash = override_hash ? override_hash : res_it->second.hash;
 		orig_hash = res_it->second.orig_hash;
 	}
-	LeaveCriticalSection(&G->mResourcesLock);
+	ReleaseSRWLockShared(&G->mResourcesLock);
 
 	if (!hash)
 		return;

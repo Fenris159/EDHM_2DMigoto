@@ -1,7 +1,10 @@
+#include "../DirectX11/AdvancedHunting.h"
 #include "../DirectX11/CommandList.h"
 #include "../DirectX11/HackerContext.h"
 #include "../DirectX11/FrameAnalysis.h"
 #include "../DirectX11/IniHandler.h"
+#include "../DirectX11/Override.h"
+#include "../DirectX11/ShaderRegex.h"
 #include "../DirectX11/globals.h"
 #include "D3DDeviceBoundary.h"
 #include "ImportBoundary.h"
@@ -1021,7 +1024,6 @@ void resource_release_survives_registry_destruction()
 		{
 			require(storage != nullptr, "registry allocation failed");
 			owner = new (storage) Globals();
-			InitializeCriticalSection(&owner->mResourcesLock);
 			G = owner;
 		}
 		RegistryOwner(const RegistryOwner &) = delete;
@@ -1031,7 +1033,6 @@ void resource_release_survives_registry_destruction()
 		void retire()
 		{
 			owner->~Globals();
-			DeleteCriticalSection(&owner->mResourcesLock);
 			owner = nullptr;
 			DWORD previous_protection;
 			// Make every post-destruction read, including a lock or G flag,
@@ -1044,7 +1045,6 @@ void resource_release_survives_registry_destruction()
 			if (owner)
 			{
 				owner->~Globals();
-				DeleteCriticalSection(&owner->mResourcesLock);
 			}
 			G = previous;
 			VirtualFree(storage, 0, MEM_RELEASE);
@@ -4824,6 +4824,457 @@ void clears_compute_shader_hash_on_clear_state()
 	        "ClearState did not reset mCurrentComputeShader and mCurrentComputeShaderHandle");
 }
 
+void verifies_wave3_spatial_l2_cache_and_readback()
+{
+	D3DFixture fixture;
+	HackerDevice device(fixture.device.Get(), fixture.context.Get());
+	device.SetHackerContext(fixture.hacker_context.get());
+	fixture.hacker_context->SetHackerDevice(&device, false);
+
+	// 128 floats (512 bytes = 2 cache pages of 256 bytes each).
+	float initial_coords[128] = {};
+	initial_coords[0] = 0.0f; // Origin cell (0,0,0) -> packed hash == 0
+	initial_coords[1] = 0.0f;
+	initial_coords[2] = 0.0f;
+	initial_coords[4] = 10.5f; // Page 0 non-zero cell
+	initial_coords[5] = 20.5f;
+	initial_coords[6] = 30.5f;
+	initial_coords[70] = 5.25f; // Page 1 (byte offset 280 >= 256)
+	initial_coords[71] = 15.25f;
+	initial_coords[72] = 25.25f;
+
+	D3D11_BUFFER_DESC desc{};
+	desc.ByteWidth = sizeof(initial_coords);
+	desc.Usage = D3D11_USAGE_DEFAULT;
+	desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+	D3D11_SUBRESOURCE_DATA init{};
+	init.pSysMem = initial_coords;
+
+	Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
+	require(SUCCEEDED(fixture.device->CreateBuffer(&desc, &init, &buffer)), "spatial cache buffer creation failed");
+
+	struct CleanupResource
+	{
+		ID3D11Resource *res;
+		~CleanupResource()
+		{
+			AcquireSRWLockExclusive(&G->mResourcesLock);
+			G->mResources.erase(res);
+			ReleaseSRWLockExclusive(&G->mResourcesLock);
+		}
+	} cleanup{buffer.Get()};
+
+	{
+		AcquireSRWLockExclusive(&G->mResourcesLock);
+		ResourceHandleInfo info{};
+		info.type = D3D11_RESOURCE_DIMENSION_BUFFER;
+		info.hash = 0x12345678u;
+		info.orig_hash = 0x12345678u;
+		G->mResources[buffer.Get()] = std::move(info);
+		ReleaseSRWLockExclusive(&G->mResourcesLock);
+	}
+
+	// First call triggers CacheBufferData single-allocation GPU readback + caches in L2.
+	const uint32_t origin_hash = GetSpatialHash(fixture.hacker_context.get(), buffer.Get(), 0, 1, 2, 1.0f, nullptr);
+	require(origin_hash == 0u, "origin spatial hash was not 0");
+
+	const uint32_t h_page0 = GetSpatialHash(fixture.hacker_context.get(), buffer.Get(), 4, 5, 6, 2.0f, nullptr);
+	const GridPos pos_page0 = UnpackCellCoords(h_page0);
+	require(pos_page0.x == 5u && pos_page0.y == 10u && pos_page0.z == 15u && h_page0 != 0u,
+	        "page 0 spatial hash mismatch");
+
+	const uint32_t h_page1 = GetSpatialHash(fixture.hacker_context.get(), buffer.Get(), 70, 71, 72, 1.0f, nullptr);
+	const GridPos pos_page1 = UnpackCellCoords(h_page1);
+	require(pos_page1.x == 5u && pos_page1.y == 15u && pos_page1.z == 25u && h_page1 != 0u,
+	        "page 1 spatial hash mismatch");
+
+	// Distinct cell size must not collide in L2 cache.
+	const uint32_t h_page0_cell4 = GetSpatialHash(fixture.hacker_context.get(), buffer.Get(), 4, 5, 6, 4.0f, nullptr);
+	const GridPos pos_page0_cell4 = UnpackCellCoords(h_page0_cell4);
+	require(pos_page0_cell4.x == 2u && pos_page0_cell4.y == 5u && pos_page0_cell4.z == 7u && h_page0_cell4 != h_page0,
+	        "distinct spatial cell sizes collided in L2 cache");
+
+	ResourceHandleInfo *info = GetResourceHandleInfo(buffer.Get());
+	require(info != nullptr && info->region_hashes_cache != nullptr, "handle info missing region cache");
+	require(info->region_hashes_cache->GetSize() == 4, "GetSpatialHash did not populate L2 cache entries");
+
+	// Verify L2 cache hit actually returns cached value even for origin hash == 0
+	// (mutate raw cached bytes behind the cache without invalidating version to prove cache hit).
+	{
+		auto *raw_floats = reinterpret_cast<float *>(info->GetCachedData());
+		raw_floats[0] = 999.0f;
+		raw_floats[4] = 999.0f;
+		require(GetSpatialHash(fixture.hacker_context.get(), buffer.Get(), 0, 1, 2, 1.0f, nullptr) == 0u,
+		        "GetSpatialHash did not serve cached zero origin hash from L2");
+		require(GetSpatialHash(fixture.hacker_context.get(), buffer.Get(), 4, 5, 6, 2.0f, nullptr) == h_page0,
+		        "GetSpatialHash did not serve cached non-zero hash from L2");
+		raw_floats[0] = 0.0f;
+		raw_floats[4] = 10.5f;
+	}
+
+	// Updating only page 0 via SetDataCacheRegion must invalidate page 0 entries while keeping page 1 valid.
+	const float updated_page0[3] = {50.5f, 60.5f, 70.5f};
+	info->SetDataCacheRegion(updated_page0, sizeof(updated_page0), 4 * sizeof(float));
+	const uint32_t h_page0_updated = GetSpatialHash(fixture.hacker_context.get(), buffer.Get(), 4, 5, 6, 2.0f, nullptr);
+	const GridPos pos_page0_updated = UnpackCellCoords(h_page0_updated);
+	require(pos_page0_updated.x == 25u && pos_page0_updated.y == 30u && pos_page0_updated.z == 35u,
+	        "SetDataCacheRegion did not invalidate spatial L2 entry on page 0");
+	require(GetSpatialHash(fixture.hacker_context.get(), buffer.Get(), 70, 71, 72, 1.0f, nullptr) == h_page1,
+	        "page 0 invalidation broke page 1 spatial hash");
+	fixture.require_no_errors();
+}
+
+bool fake_cycle_f12_down = false;
+unsigned fake_cycle_key_queries = 0;
+
+SHORT WINAPI fake_cycle_get_async_key_state(int vkey)
+{
+	++fake_cycle_key_queries;
+	return (vkey == VK_F12 && fake_cycle_f12_down) ? static_cast<SHORT>(0x8000) : static_cast<SHORT>(0);
+}
+
+void verifies_wave3_override_cycle_and_tex3d_depth()
+{
+	D3DFixture fixture;
+	ConfigFixture resources;
+	SettingsConfigFixture files;
+
+	// UTF-8 BOM + CRLF exercises bulk MultiByteToWideChar INI parsing too.
+	{
+		std::ofstream out(files.config, std::ios::binary);
+		const unsigned char bom[3] = {0xEF, 0xBB, 0xBF};
+		out.write(reinterpret_cast<const char *>(bom), 3);
+		out << "[Constants]\r\n"
+		    << "global $a = 0\r\n"
+		    << "global $b = 0\r\n"
+		    << "global $c = 0\r\n"
+		    << "[CommandListA]\r\n"
+		    << "$a = $a + 1\r\n"
+		    << "[CommandListB]\r\n"
+		    << "$b = $b + 1\r\n"
+		    << "[CommandListC]\r\n"
+		    << "$c = $c + 1\r\n"
+		    << "[KeyCycleRunTest]\r\n"
+		    << "key = no_modifiers F12\r\n"
+		    << "type = cycle\r\n"
+		    << "smart = false\r\n"
+		    << "run = CommandListA, CommandListB, CommandListC\r\n";
+	}
+	LoadConfigFile();
+	optimise_command_lists(nullptr);
+
+	HackerDevice device(fixture.device.Get(), fixture.context.Get());
+	device.SetHackerContext(fixture.hacker_context.get());
+	fixture.hacker_context->SetHackerDevice(&device, false);
+
+	// Exercise the full end-to-end LoadConfigFile -> ParseKeySections -> KeyOverrideCycle ->
+	// DispatchInputEvents -> UpdateTransitions path via a controlled GetAsyncKeyState boundary.
+	const bool saved_fg = G->check_foreground_window;
+	G->check_foreground_window = false;
+	struct RestoreInputTestState
+	{
+		bool fg;
+		~RestoreInputTestState()
+		{
+			G->check_foreground_window = fg;
+			ClearKeyBindings();
+		}
+	} restore_input{saved_fg};
+
+	{
+		ImportBoundary key_state(GetModuleHandleW(nullptr), "GetAsyncKeyState", &fake_cycle_get_async_key_state);
+
+		// Idle poll: trigger-first ordering must check F12 first and short-circuit (1 query, not 6).
+		fake_cycle_f12_down = false;
+		fake_cycle_key_queries = 0;
+		require(!DispatchInputEvents(&device), "idle DispatchInputEvents reported input");
+		require(fake_cycle_key_queries == 1, "InputButtonList did not short-circuit on unpressed trigger key first");
+
+		auto press_and_release = [&]
+		{
+			fake_cycle_f12_down = true;
+			require(DispatchInputEvents(&device), "KeyCycleRunTest down event did not fire");
+			CurrentTransition.UpdateTransitions(&device);
+			fake_cycle_f12_down = false;
+			DispatchInputEvents(&device);
+		};
+
+		// Cycle 1 -> only CommandListA runs.
+		press_and_release();
+		require(command_list_globals.at(L"$a").fval == 1.0f && command_list_globals.at(L"$b").fval == 0.0f &&
+		            command_list_globals.at(L"$c").fval == 0.0f,
+		        "KeyOverrideCycle cycle 1 did not run only CommandListA");
+
+		// Cycle 2 -> only CommandListB runs (must NOT leak CommandListA from cycle 1).
+		press_and_release();
+		require(command_list_globals.at(L"$a").fval == 1.0f && command_list_globals.at(L"$b").fval == 1.0f &&
+		            command_list_globals.at(L"$c").fval == 0.0f,
+		        "KeyOverrideCycle cycle 2 leaked CommandListA from cycle 1");
+
+		// Cycle 3 -> only CommandListC runs.
+		press_and_release();
+		require(command_list_globals.at(L"$a").fval == 1.0f && command_list_globals.at(L"$b").fval == 1.0f &&
+		            command_list_globals.at(L"$c").fval == 1.0f,
+		        "KeyOverrideCycle cycle 3 leaked prior cycle commands");
+	}
+
+	// Verify 3D texture CustomResource::OverrideTexDesc writes Depth instead of clobbering Height.
+	CustomResource tex3d;
+	tex3d.override_width = 32;
+	tex3d.override_height = 64;
+	tex3d.override_depth = 16;
+	D3D11_TEXTURE3D_DESC desc3d{};
+	desc3d.Width = 4;
+	desc3d.Height = 8;
+	desc3d.Depth = 2;
+	tex3d.OverrideTexDesc(&desc3d);
+	require(desc3d.Width == 32 && desc3d.Height == 64 && desc3d.Depth == 16,
+	        "CustomResource::OverrideTexDesc(D3D11_TEXTURE3D_DESC*) clobbered Height instead of setting Depth");
+}
+
+void verifies_wave3_regex_stencil_and_input()
+{
+	// 1. find_dcl_end npos+1 wraparound + reusable thread-local PCRE2 match_data.
+	{
+		ShaderRegexGroup group;
+		group.declarations.push_back("dcl_resource_texture2d (float,float,float,float) t120");
+		group.temp_regs.insert("tmp0");
+
+		std::string no_dcl_asm = "ps_5_0\nmov o0, v0\nret\n";
+		const std::string original = no_dcl_asm;
+		bool matched = false;
+		bool patched = false;
+		group.apply_regex_patterns(&no_dcl_asm, &matched, &patched);
+		require(matched && !patched && no_dcl_asm == original,
+		        "ShaderRegex corrupted assembly lacking dcl_ declarations");
+
+		ShaderRegexPattern pat;
+		std::string expr = "(mov)\\s+(o0),\\s+(v0)";
+		require(pat.compile(&expr), "ShaderRegexPattern failed to compile");
+		pat.replace = "mov $tmp0, $3\\n$1 $2, $tmp0";
+		pat.do_replace = true;
+		group.patterns.emplace(L"p1", std::move(pat));
+
+		std::string valid_asm = "ps_5_0\ndcl_input_ps linear v0.xyzw\ndcl_output o0.xyzw\nmov o0, v0\nret\n";
+		group.apply_regex_patterns(&valid_asm, &matched, &patched);
+		require(matched && patched, "ShaderRegex failed to patch valid assembly");
+		require(valid_asm.find("\ndcl_temps 1\n") != std::string::npos,
+		        "ShaderRegex did not insert dcl_temps after declarations");
+		require(valid_asm.find("\ndcl_resource_texture2d (float,float,float,float) t120\n") != std::string::npos,
+		        "ShaderRegex did not insert declaration after dcl_ block");
+
+		// Repeated match exercises thread-local PCRE2 match_data reuse.
+		ShaderRegexPattern pat_match;
+		std::string expr2 = "(dcl_temps)\\s+(\\d+)";
+		require(pat_match.compile(&expr2), "second ShaderRegexPattern failed to compile");
+		require(pat_match.matches(&valid_asm), "reused PCRE2 match_data failed positive match");
+		std::string non_matching = "ret\n";
+		require(!pat_match.matches(&non_matching), "reused PCRE2 match_data produced false positive");
+	}
+
+	// 2. ParseStencilOp with malformed and valid stencil_front / stencil_back (no uninitialized key buffer).
+	{
+		ConfigFixture resources;
+		SettingsConfigFixture files;
+		const bool saved_warnings = G->gShowWarnings;
+		G->gShowWarnings = true;
+		struct RestoreWarnings
+		{
+			bool saved;
+			~RestoreWarnings()
+			{
+				G->gShowWarnings = saved;
+			}
+		} warn_guard{saved_warnings};
+
+		std::ofstream(files.config) << "[CustomShaderStencilTest]\n"
+		                            << "stencil_enable = true\n"
+		                            << "stencil_front = bad_token\n"
+		                            << "stencil_back = ALWAYS REPLACE KEEP INCR\n";
+		LoadConfigFile();
+		optimise_command_lists(nullptr);
+
+		const auto it = customShaders.find(L"customshaderstenciltest");
+		require(it != customShaders.end(), "CustomShaderStencilTest was not parsed");
+		require(it->second.depth_stencil_desc.BackFace.StencilFunc == D3D11_COMPARISON_ALWAYS &&
+		            it->second.depth_stencil_desc.BackFace.StencilPassOp == D3D11_STENCIL_OP_REPLACE &&
+		            it->second.depth_stencil_desc.BackFace.StencilDepthFailOp == D3D11_STENCIL_OP_KEEP &&
+		            it->second.depth_stencil_desc.BackFace.StencilFailOp == D3D11_STENCIL_OP_INCR,
+		        "stencil_back did not parse expected D3D11_DEPTH_STENCILOP_DESC values");
+	}
+
+	// 3. XInputButton trigger prefix length bounds + controller masks + InputButtonList ordering.
+	{
+		for (const wchar_t *bad : {L"XB_LEFT_TRIGGE", L"XB_RIGHT_TRIGGE", L"XB_LEFT_TRIGGER_EXTRA"})
+		{
+			bool threw = false;
+			try
+			{
+				XInputButton invalid(bad);
+			}
+			catch (const std::exception &)
+			{
+				threw = true;
+			}
+			require(threw, "XInputButton accepted truncated or malformed trigger name");
+		}
+
+		XInputButton lt(L"XB_LEFT_TRIGGER");
+		XInputButton lt_thresh(L"XB2_LEFT_TRIGGER > 128");
+		XInputButton rt_thresh(L"XB3_RIGHT_TRIGGER>64");
+		VKInputButton vk(L"F1");
+		require(lt.XInputControllerMask() == 0x0Fu, "unqualified XInputButton mask was not 0x0F");
+		require(lt_thresh.XInputControllerMask() == 0x02u, "XB2 trigger mask was not controller 1");
+		require(rt_thresh.XInputControllerMask() == 0x04u, "XB3 trigger mask was not controller 2");
+		require(vk.XInputControllerMask() == 0u, "VKInputButton unexpectedly reported XInput mask");
+
+		InputButtonList list(L"no_modifiers F1");
+		require(list.XInputControllerMask() == 0u, "VK-only InputButtonList reported XInput mask");
+		InputButtonList mixed(L"no_modifiers XB1_A");
+		require(mixed.XInputControllerMask() == 0x01u, "mixed InputButtonList missed XInput controller mask");
+	}
+}
+
+void verifies_wave3_hotpaths_and_realign()
+{
+	D3DFixture fixture;
+	ConfigFixture resources;
+	SettingsConfigFixture files;
+
+	// 1. Verify active_clear_hooks bitmask, ClearRenderTargetView hook, and InputLayout offset realignment.
+	std::ofstream(files.config) << "[Constants]\n"
+	                            << "global $cleared = 0\n"
+	                            << "[ClearRenderTargetView]\n"
+	                            << "$cleared = $cleared + 1\n"
+	                            << "[CommandListRealign]\n"
+	                            << "vb0->ElementFormat(POSITION, 0) = R16G16B16A16_FLOAT\n";
+	LoadConfigFile();
+	optimise_command_lists(nullptr);
+
+	require((G->active_clear_hooks.load(std::memory_order_acquire) & Globals::CLEAR_HOOK_RTV) != 0,
+	        "active_clear_hooks did not set CLEAR_HOOK_RTV");
+	require((G->active_clear_hooks.load(std::memory_order_acquire) & Globals::CLEAR_HOOK_DSV) == 0,
+	        "active_clear_hooks unexpectedly set CLEAR_HOOK_DSV");
+
+	HackerDevice device(fixture.device.Get(), fixture.context.Get());
+	device.SetHackerContext(fixture.hacker_context.get());
+	fixture.hacker_context->SetHackerDevice(&device, false);
+
+	D3D11_TEXTURE2D_DESC rt_desc{};
+	rt_desc.Width = 4;
+	rt_desc.Height = 4;
+	rt_desc.MipLevels = 1;
+	rt_desc.ArraySize = 1;
+	rt_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	rt_desc.SampleDesc.Count = 1;
+	rt_desc.Usage = D3D11_USAGE_DEFAULT;
+	rt_desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+	Microsoft::WRL::ComPtr<ID3D11Texture2D> rt_tex;
+	Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
+	require(SUCCEEDED(fixture.device->CreateTexture2D(&rt_desc, nullptr, &rt_tex)), "RTV texture creation failed");
+	require(SUCCEEDED(fixture.device->CreateRenderTargetView(rt_tex.Get(), nullptr, &rtv)), "RTV creation failed");
+	const float clear_color[4] = {0, 0, 0, 1};
+	fixture.hacker_context->ClearRenderTargetView(rtv.Get(), clear_color);
+	require(command_list_globals.at(L"$cleared").fval == 1.0f,
+	        "ClearRenderTargetView fast path skipped populated ClearRenderTargetView command list");
+
+	// 2. Verify RealignInputLayoutOffsets shifts TEXCOORD0 from 12->8 and COLOR0 from 20->16
+	// when POSITION0 (DXGI_FORMAT_R32G32B32_FLOAT = enum 6, size 12, offset 0) shrinks to 8 bytes.
+	const char vs_src[] = "struct VSIn { float3 p : POSITION0; float2 uv : TEXCOORD0; float4 c : COLOR0; };\n"
+	                      "float4 main(VSIn i) : SV_Position { return float4(i.p + float3(i.uv, 0), 1) + i.c; }\n";
+	Microsoft::WRL::ComPtr<ID3DBlob> vs_blob;
+	Microsoft::WRL::ComPtr<ID3DBlob> vs_err;
+	require(SUCCEEDED(D3DCompile(vs_src, sizeof(vs_src) - 1, "realign-vs", nullptr, nullptr, "main", "vs_5_0", 0, 0,
+	                             &vs_blob, &vs_err)),
+	        "realign vertex shader compile failed");
+	const D3D11_INPUT_ELEMENT_DESC orig_elements[3] = {
+	    {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+	    {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
+	    {"COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 20, D3D11_INPUT_PER_VERTEX_DATA, 0},
+	};
+	Microsoft::WRL::ComPtr<ID3D11InputLayout> orig_layout;
+	require(SUCCEEDED(device.CreateInputLayout(orig_elements, 3, vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(),
+	                                           &orig_layout)),
+	        "HackerDevice::CreateInputLayout failed");
+	fixture.hacker_context->IASetInputLayout(orig_layout.Get());
+
+	auto cmd_it = explicitCommandListSections.find(L"commandlistrealign");
+	require(cmd_it != explicitCommandListSections.end(), "CommandListRealign was not parsed");
+	RunCommandList(&device, fixture.hacker_context.get(), &cmd_it->second.command_list, nullptr, false);
+	fixture.hacker_context->OverrideInputLayout();
+
+	Microsoft::WRL::ComPtr<ID3D11InputLayout> overridden_layout;
+	fixture.context->IAGetInputLayout(&overridden_layout);
+	require(overridden_layout != nullptr && overridden_layout.Get() != orig_layout.Get(),
+	        "OverrideInputLayout did not bind modified input layout");
+	HackerInputLayout *overridden_sc = HackerInputLayout::FromLayout(overridden_layout.Get());
+	require(overridden_sc != nullptr && overridden_sc->GetElementCount() == 3,
+	        "Modified input layout side-car missing");
+	const D3D11_INPUT_ELEMENT_DESC *realigned = overridden_sc->GetElements();
+	require(realigned[0].Format == DXGI_FORMAT_R16G16B16A16_FLOAT && realigned[0].AlignedByteOffset == 0 &&
+	            realigned[1].AlignedByteOffset == 8 && realigned[2].AlignedByteOffset == 16,
+	        "RealignInputLayoutOffsets computed wrong byte offsets");
+	overridden_sc->Release();
+
+	fixture.hacker_context->RestoreInputLayout();
+	Microsoft::WRL::ComPtr<ID3D11InputLayout> restored_layout;
+	fixture.context->IAGetInputLayout(&restored_layout);
+	require(restored_layout.Get() == orig_layout.Get(), "RestoreInputLayout did not restore original input layout");
+
+	// 3. Verify mResourcesLock SRWLOCK concurrent readers + writer stability.
+	{
+		D3D11_BUFFER_DESC bdesc{};
+		bdesc.ByteWidth = 16;
+		bdesc.Usage = D3D11_USAGE_DEFAULT;
+		bdesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+		Microsoft::WRL::ComPtr<ID3D11Buffer> probe_buf;
+		require(SUCCEEDED(fixture.device->CreateBuffer(&bdesc, nullptr, &probe_buf)), "SRW probe buffer failed");
+
+		std::atomic<bool> stop{false};
+		std::thread writer(
+		    [&]
+		    {
+			    for (uint32_t iter = 1; iter <= 200; ++iter)
+			    {
+				    AcquireSRWLockExclusive(&G->mResourcesLock);
+				    ResourceHandleInfo info{};
+				    info.hash = iter;
+				    info.orig_hash = iter ^ 0x55AAu;
+				    G->mResources[probe_buf.Get()] = std::move(info);
+				    ReleaseSRWLockExclusive(&G->mResourcesLock);
+
+				    AcquireSRWLockExclusive(&G->mResourcesLock);
+				    G->mResources.erase(probe_buf.Get());
+				    ReleaseSRWLockExclusive(&G->mResourcesLock);
+			    }
+			    stop.store(true, std::memory_order_release);
+		    });
+		std::thread reader(
+		    [&]
+		    {
+			    while (!stop.load(std::memory_order_acquire))
+			    {
+				    const uint32_t h = GetResourceHash(probe_buf.Get());
+				    const uint32_t oh = GetOrigResourceHash(probe_buf.Get());
+				    (void)h;
+				    (void)oh;
+			    }
+		    });
+		writer.join();
+		reader.join();
+	}
+
+	// 4. Verify shader_regex_epoch bumps across ReloadConfig (MarkAllShadersDeferredUnprocessed).
+	{
+		const uint64_t before_epoch = G->shader_regex_epoch.load(std::memory_order_acquire);
+		ReloadConfig(&device);
+		const uint64_t after_epoch = G->shader_regex_epoch.load(std::memory_order_acquire);
+		require(after_epoch > before_epoch, "ReloadConfig did not advance shader_regex_epoch");
+	}
+	ClearKeyBindings();
+	fixture.require_no_errors();
+}
+
 }
 
 int main(int argc, char **argv)
@@ -4832,8 +5283,6 @@ int main(int argc, char **argv)
 	std::cerr << std::unitbuf;
 	G->gShowWarnings = false;
 	InitializeCriticalSection(&G->mCriticalSection);
-	InitializeCriticalSection(&G->mResourcesLock);
-	InitializeCriticalSection(&resource_creation_mode_lock);
 	if (argc > 1 && (std::string(argv[1]) == "benchmark-lists" || std::string(argv[1]) == "benchmark-views"))
 	{
 		const int samples = argc > 2 ? std::stoi(argv[2]) : 11;
@@ -4957,6 +5406,10 @@ int main(int argc, char **argv)
 	             {"proxy-frame-coordinator", verifies_swap_chain_frame_coordinator_invariants},
 	             {"vtable-hook-helper", verifies_vtable_hook_helper_thunks_and_map},
 	             {"clear-state-compute-hash", clears_compute_shader_hash_on_clear_state},
+	             {"wave3-spatial-l2-cache", verifies_wave3_spatial_l2_cache_and_readback},
+	             {"wave3-override-cycle-and-tex3d-depth", verifies_wave3_override_cycle_and_tex3d_depth},
+	             {"wave3-regex-stencil-and-input", verifies_wave3_regex_stencil_and_input},
+	             {"wave3-hotpaths-and-realign", verifies_wave3_hotpaths_and_realign},
 	             // Keep resource-retirement last: retiring the global registry is irreversible in-process.
 	             {"resource-retirement", resource_release_survives_registry_destruction}};
 	if (argc == 2 && std::string(argv[1]) == "--list")

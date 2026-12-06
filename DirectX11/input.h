@@ -62,6 +62,14 @@ class InputButton
   public:
 	virtual ~InputButton() = default;
 	virtual bool CheckState() = 0;
+	virtual bool IsInverted() const
+	{
+		return false;
+	}
+	virtual uint8_t XInputControllerMask() const
+	{
+		return 0;
+	}
 };
 
 // -----------------------------------------------------------------------------
@@ -79,6 +87,10 @@ class VKInputButton : public InputButton
 
 	explicit VKInputButton(const wchar_t *keyName);
 	bool CheckState() override;
+	bool IsInverted() const override
+	{
+		return invert;
+	}
 };
 
 // -----------------------------------------------------------------------------
@@ -98,6 +110,11 @@ class XInputButton : public InputButton
   public:
 	explicit XInputButton(const wchar_t *keyName);
 	bool CheckState() override;
+	bool IsInverted() const override
+	{
+		return invert;
+	}
+	uint8_t XInputControllerMask() const override;
 };
 
 // -----------------------------------------------------------------------------
@@ -115,6 +132,7 @@ class InputButtonList : public InputButton
 	InputButtonList(InputButtonList &&) = delete;
 	InputButtonList &operator=(InputButtonList &&) = delete;
 	bool CheckState() override;
+	uint8_t XInputControllerMask() const override;
 };
 
 // -----------------------------------------------------------------------------

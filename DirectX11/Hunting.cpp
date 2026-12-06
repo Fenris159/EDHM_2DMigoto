@@ -1157,12 +1157,6 @@ static void CopyToFixes(UINT64 hash, HackerDevice *device)
 				break;
 			}
 
-			if ((success) && (unlink_shader_regex_command_lists_and_filter_index(hash)))
-				// ShaderRegex may have also altered the ShaderOverride, but now we've dumped it
-				// out this would not be processed on the next config reload, so revert the
-				// changes to the ShaderOverride to ensure things are consistent:
-				LogOverlay(LOG_WARNING, "NOTICE: ShaderRegex command lists were dropped from the ShaderOverride\n");
-
 			// There can be more than one in the map with the same hash, but we only need a single copy to
 			// make the hlsl file output, so exit with success.
 			break;
@@ -1171,6 +1165,13 @@ static void CopyToFixes(UINT64 hash, HackerDevice *device)
 
 	if (success)
 	{
+		if (unlink_shader_regex_command_lists_and_filter_index(hash))
+		{
+			// ShaderRegex may have also altered the ShaderOverride, but now we've dumped it
+			// out this would not be processed on the next config reload, so revert the
+			// changes to the ShaderOverride to ensure things are consistent:
+			LogOverlay(LOG_WARNING, "NOTICE: ShaderRegex command lists were dropped from the ShaderOverride\n");
+		}
 		LogOverlay(LOG_INFO, "> successfully copied Marked shader to ShaderFixes\n");
 	}
 	else
@@ -1642,23 +1643,32 @@ out:
 
 static void PrevVertexBuffer(HackerDevice *device [[maybe_unused]], void *private_data [[maybe_unused]])
 {
+	if (G->hunting != HUNTING_MODE_ENABLED)
+		return;
+
+	bool reset_selection = false;
+	EnterCriticalSectionPretty(&G->mCriticalSection);
 	if (G->mVisitedVertexBuffers.empty() || G->mSelectedVertexBufferPos <= 0)
 	{
-		EnterCriticalSectionPretty(&G->mCriticalSection);
 		G->mSelectedVertexBuffer = UINT32_MAX;
 		G->mSelectedVertexBufferPos = INT_MAX;
-		LeaveCriticalSection(&G->mCriticalSection);
+		G->mSelectedVertexBuffer_PixelShader.clear();
+		G->mSelectedVertexBuffer_VertexShader.clear();
+		G->gVisitedVertexBufferSlotIds.clear();
+		reset_selection = true;
 	}
-	else
+	LeaveCriticalSection(&G->mCriticalSection);
+
+	if (!reset_selection)
 	{
 		HuntPrev<uint32_t>("vertex buffer", &G->mVisitedVertexBuffers, &G->mSelectedVertexBuffer,
 		                   &G->mSelectedVertexBufferPos);
+		EnterCriticalSectionPretty(&G->mCriticalSection);
+		G->mSelectedVertexBuffer_PixelShader.clear();
+		G->mSelectedVertexBuffer_VertexShader.clear();
+		G->gVisitedVertexBufferSlotIds.clear();
+		LeaveCriticalSection(&G->mCriticalSection);
 	}
-	EnterCriticalSectionPretty(&G->mCriticalSection);
-	G->mSelectedVertexBuffer_PixelShader.clear();
-	G->mSelectedVertexBuffer_VertexShader.clear();
-	G->gVisitedVertexBufferSlotIds.clear();
-	LeaveCriticalSection(&G->mCriticalSection);
 }
 static void PrevVertexBufferSlot(HackerDevice *device [[maybe_unused]], void *private_data [[maybe_unused]])
 {
@@ -1683,22 +1693,30 @@ static void PrevVertexBufferSlot(HackerDevice *device [[maybe_unused]], void *pr
 }
 static void PrevIndexBuffer(HackerDevice *device [[maybe_unused]], void *private_data [[maybe_unused]])
 {
+	if (G->hunting != HUNTING_MODE_ENABLED)
+		return;
+
+	bool reset_selection = false;
+	EnterCriticalSectionPretty(&G->mCriticalSection);
 	if (G->mVisitedIndexBuffers.empty() || G->mSelectedIndexBufferPos <= 0)
 	{
-		EnterCriticalSectionPretty(&G->mCriticalSection);
 		G->mSelectedIndexBuffer = UINT32_MAX;
 		G->mSelectedIndexBufferPos = INT_MAX;
-		LeaveCriticalSection(&G->mCriticalSection);
+		G->mSelectedIndexBuffer_PixelShader.clear();
+		G->mSelectedIndexBuffer_VertexShader.clear();
+		reset_selection = true;
 	}
-	else
+	LeaveCriticalSection(&G->mCriticalSection);
+
+	if (!reset_selection)
 	{
 		HuntPrev<uint32_t>("index buffer", &G->mVisitedIndexBuffers, &G->mSelectedIndexBuffer,
 		                   &G->mSelectedIndexBufferPos);
+		EnterCriticalSectionPretty(&G->mCriticalSection);
+		G->mSelectedIndexBuffer_PixelShader.clear();
+		G->mSelectedIndexBuffer_VertexShader.clear();
+		LeaveCriticalSection(&G->mCriticalSection);
 	}
-	EnterCriticalSectionPretty(&G->mCriticalSection);
-	G->mSelectedIndexBuffer_PixelShader.clear();
-	G->mSelectedIndexBuffer_VertexShader.clear();
-	LeaveCriticalSection(&G->mCriticalSection);
 }
 static void PrevPixelShader(HackerDevice *device [[maybe_unused]], void *private_data [[maybe_unused]])
 {
@@ -1763,8 +1781,13 @@ template <typename HashType> static void HashToClipboard(const char *type, HashT
 	if (!hMem)
 		goto err;
 
-	_snprintf_s((char *)GlobalLock(hMem), nt_len, nt_len, "%0*llx", hash_len, (UINT64)hash);
-	GlobalUnlock(hMem);
+	{
+		void *locked = GlobalLock(hMem);
+		if (!locked)
+			goto err_free;
+		_snprintf_s(static_cast<char *>(locked), nt_len, nt_len, "%0*llx", hash_len, (UINT64)hash);
+		GlobalUnlock(hMem);
+	}
 
 	if (!OpenClipboard(nullptr))
 		goto err_free;
@@ -1772,7 +1795,10 @@ template <typename HashType> static void HashToClipboard(const char *type, HashT
 	EmptyClipboard();
 
 	if (!SetClipboardData(CF_TEXT, hMem))
+	{
+		CloseClipboard();
 		goto err_free;
+	}
 
 	// The system now owns hMem - we must not free it
 	CloseClipboard();
@@ -1966,10 +1992,15 @@ static uint32_t LogRenderTarget(ID3D11Resource *target, const char *log_prefix)
 		return 0;
 	}
 
-	EnterCriticalSectionPretty(&G->mResourcesLock);
-	uint32_t hash = G->mResources[target].hash;
-	uint32_t orig_hash = G->mResources[target].orig_hash;
-	LeaveCriticalSection(&G->mResourcesLock);
+	uint32_t hash = 0;
+	uint32_t orig_hash = 0;
+	AcquireSRWLockShared(&G->mResourcesLock);
+	if (const auto it = G->mResources.find(target); it != G->mResources.end())
+	{
+		hash = it->second.hash;
+		orig_hash = it->second.orig_hash;
+	}
+	ReleaseSRWLockShared(&G->mResourcesLock);
 	struct ResourceHashInfo &info = G->mResourceInfo[orig_hash];
 	StrResourceDesc(buf, 256, info);
 	LogInfo("%srender target handle = %p, hash = %08lx, orig_hash = %08lx, %s\n", log_prefix, target, hash, orig_hash,
@@ -2085,8 +2116,9 @@ void ParseHuntingSection()
 
 	LogInfo("[Hunting]\n");
 	ResetAdvancedHunting();
-	G->advanced_hunting_enabled = false;
+	SetAdvancedHuntingConfigured(false);
 	G->hunting = GetIniInt(L"Hunting", L"hunting", 0, nullptr);
+	G->hunting_configured = (G->hunting != HUNTING_MODE_DISABLED);
 
 	// Number of frames a IB/VB buffer hash can remain in the overlay tracking
 	// cache without being encountered again before it is purged.
@@ -2104,7 +2136,7 @@ void ParseHuntingSection()
 	// find the effect again later.
 	G->config_reloadable =
 	    RegisterIniKeyBinding(L"Hunting", L"reload_config", FlagConfigReload, nullptr, noRepeat, nullptr);
-	G->config_reloadable =
+	G->config_reloadable |=
 	    RegisterIniKeyBinding(L"Hunting", L"wipe_user_config", FlagConfigReload, nullptr, noRepeat, (void *)true);
 
 	// We're interested in performance measurements even in release mode

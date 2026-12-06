@@ -37,7 +37,7 @@ bool gLogDebug = false;
 // surface creation mode and released only after it has been restored. If the
 // creation mode is not being set it should still be taken around the actual
 // CreateXXX call.
-CRITICAL_SECTION resource_creation_mode_lock;
+// Removed dead NVAPI stereo resource_creation_mode_lock.
 
 // This function checks if 3DMigoto is running in the intended executable - it
 // is similar to verify_intended_target() that we use in DllMain to bail out of
@@ -239,8 +239,6 @@ static BOOL CALLBACK InitD311Once(PINIT_ONCE, PVOID, PVOID *)
 	UINT ret;
 
 	InitializeCriticalSectionPretty(&G->mCriticalSection);
-	InitializeCriticalSectionPretty(&G->mResourcesLock);
-	InitializeCriticalSectionPretty(&resource_creation_mode_lock);
 
 	InitializeDLL();
 

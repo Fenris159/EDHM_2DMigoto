@@ -19,12 +19,18 @@
 #include "HackerDevice.h"
 #include "HackerContext.h"
 
+#include <atomic>
 #include <memory>
 #include <stdexcept>
 
+#ifdef NTDDI_WIN10
+#include <d3d11on12.h>
+#include <dxgi1_4.h>
+#endif
+
 #define MAX_SIMULTANEOUS_NOTICES 10
 
-static bool has_notice = false;
+static std::atomic<bool> has_notice{false};
 static unsigned notice_cleared_frame = 0;
 
 static class Notices
@@ -111,89 +117,103 @@ Overlay::Overlay(HackerDevice *pDevice, HackerContext *pContext, IDXGISwapChain 
 	mOrigDevice = mHackerDevice->GetPassThroughOrigDevice1();
 	mOrigContext = pContext->GetPassThroughOrigContext1();
 
-	// We are actively using the Device and Context, so we need to make
-	// sure they do not get Released without us.  This happened in FFXIV.
-	//
-	// We do not hold a reference on the swap chain, as that would prevent
-	// the swap chain from being released until the overlay is deleted, but
-	// the overlay will not be deleted until the swap chain is released,
-	// and since the overlay also holds references to the device and
-	// context this would prevent everything from being released. So long
-	// as the overlay exists we know the swap chain hasn't been released
-	// yet, so this is safe.
-	//
-	// Alternatively, we could forgo holding pointers to these at all,
-	// since we can always get access to the device and immediate context
-	// via SwapChain->GetParent(ID3D11Device) and GetImmediateContext(),
-	// but that would mean extra calls in a fast path.
-	//
-	// Note that the swap chain itself also holds references to these two
-	// now, so this is technically unecessary, but since the overlay code
-	// still accesses these it is more safer to leave this in place (more
-	// resistant to code changes in the swap chain breaking this).
-	// The courierbold.spritefont is now included as binary resource data attached
-	// to the d3d11.dll.  We can fetch that resource and pass it to new SpriteFont
-	// to avoid having to drag around the font file. We get the module
-	// handle by address to ensure we don't get some other d3d11.dll, which
-	// is of particular importance when we are injected into a Windows
-	// Store app and may not even be called that ourselves.
-	HMODULE handle = nullptr;
-	GetModuleHandleEx(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-	                  (LPCWSTR)LogOverlay, &handle);
-	DWORD fontSize;
-	uint8_t const *fontBlob = LoadEmbeddedFont(handle, IDR_COURIERBOLD, &fontSize);
+#ifdef NTDDI_WIN10
+	Microsoft::WRL::ComPtr<ID3D11On12Device> d3d11on12_dev;
+	mIsD3D11On12 = SUCCEEDED(
+	    mOrigDevice->QueryInterface(IID_ID3D11On12Device, reinterpret_cast<void **>(d3d11on12_dev.GetAddressOf())));
+#endif
 
-	// We want to use the original device and original context here, because
-	// these will be used by DirectXTK to generate VertexShaders and PixelShaders
-	// to draw the text, and we don't want to intercept those.
-	mFont = std::make_unique<DirectX::SpriteFont>(mOrigDevice, fontBlob, fontSize);
-	mFont->SetDefaultCharacter(L'?');
-
-	// Courier is a nice choice for hunting status lines, and showing the
-	// shader hashes since it is monospace, but for arbitrary notifications
-	// we want something a little smaller, and variable width. Liberation
-	// Sans has essentially the same metrics as Arial,
-	// but is not encumbered.
-	fontBlob = LoadEmbeddedFont(handle, IDR_ARIAL, &fontSize);
-	mFontNotifications = std::make_unique<DirectX::SpriteFont>(mOrigDevice, fontBlob, fontSize);
-	mFontNotifications->SetDefaultCharacter(L'?');
-
-	// Smaller monospaced font for profiling text
-	fontBlob = LoadEmbeddedFont(handle, IDR_COURIERSMALL, &fontSize);
-	mFontProfiling = std::make_unique<DirectX::SpriteFont>(mOrigDevice, fontBlob, fontSize);
-	mFontProfiling->SetDefaultCharacter(L'?');
-
-	mSpriteBatch = std::make_unique<DirectX::SpriteBatch>(mOrigContext);
-
-	// 1x1 white texture used to draw tinted overlay rectangles through SpriteBatch
-	// without linking DirectXTK BasicEffect / PrimitiveBatch shaders.
-	static constexpr uint32_t kWhitePixel = 0xFFFFFFFFu;
-	D3D11_TEXTURE2D_DESC whiteDesc{};
-	whiteDesc.Width = 1;
-	whiteDesc.Height = 1;
-	whiteDesc.MipLevels = 1;
-	whiteDesc.ArraySize = 1;
-	whiteDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-	whiteDesc.SampleDesc.Count = 1;
-	whiteDesc.Usage = D3D11_USAGE_IMMUTABLE;
-	whiteDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-
-	D3D11_SUBRESOURCE_DATA whiteInit{};
-	whiteInit.pSysMem = &kWhitePixel;
-	whiteInit.SysMemPitch = sizeof(kWhitePixel);
-
-	Microsoft::WRL::ComPtr<ID3D11Texture2D> whiteTexture;
-	HRESULT hr = mOrigDevice->CreateTexture2D(&whiteDesc, &whiteInit, whiteTexture.GetAddressOf());
-	if (FAILED(hr))
-		throw std::runtime_error("CreateTexture2D failed for overlay white texture");
-
-	hr = mOrigDevice->CreateShaderResourceView(whiteTexture.Get(), nullptr, mWhiteTextureSRV.ReleaseAndGetAddressOf());
-	if (FAILED(hr))
-		throw std::runtime_error("CreateShaderResourceView failed for overlay white texture");
-
-	// Take references after setup so a failed resource allocation cannot leak them.
+	// DirectXTK fonts, SpriteBatch, and the 1x1 tint texture are created lazily
+	// on first DrawOverlay() call so release-mode sessions with no active notices
+	// avoid allocating overlay GPU resources at swap-chain creation time.
 	mHackerDevice->AddRef();
 	mHackerContext->AddRef();
+}
+
+bool Overlay::EnsureInitialized()
+{
+	if (mInitialized)
+		return true;
+	if (mInitFailed)
+		return false;
+
+	try
+	{
+		// The courierbold.spritefont is now included as binary resource data attached
+		// to the d3d11.dll.  We can fetch that resource and pass it to new SpriteFont
+		// to avoid having to drag around the font file. We get the module
+		// handle by address to ensure we don't get some other d3d11.dll, which
+		// is of particular importance when we are injected into a Windows
+		// Store app and may not even be called that ourselves.
+		HMODULE handle = nullptr;
+		GetModuleHandleEx(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+		                  (LPCWSTR)LogOverlay, &handle);
+		DWORD fontSize;
+		uint8_t const *fontBlob = LoadEmbeddedFont(handle, IDR_COURIERBOLD, &fontSize);
+
+		// We want to use the original device and original context here, because
+		// these will be used by DirectXTK to generate VertexShaders and PixelShaders
+		// to draw the text, and we don't want to intercept those.
+		mFont = std::make_unique<DirectX::SpriteFont>(mOrigDevice, fontBlob, fontSize);
+		mFont->SetDefaultCharacter(L'?');
+
+		// Courier is a nice choice for hunting status lines, and showing the
+		// shader hashes since it is monospace, but for arbitrary notifications
+		// we want something a little smaller, and variable width. Liberation
+		// Sans has essentially the same metrics as Arial,
+		// but is not encumbered.
+		fontBlob = LoadEmbeddedFont(handle, IDR_ARIAL, &fontSize);
+		mFontNotifications = std::make_unique<DirectX::SpriteFont>(mOrigDevice, fontBlob, fontSize);
+		mFontNotifications->SetDefaultCharacter(L'?');
+
+		// Smaller monospaced font for profiling text
+		fontBlob = LoadEmbeddedFont(handle, IDR_COURIERSMALL, &fontSize);
+		mFontProfiling = std::make_unique<DirectX::SpriteFont>(mOrigDevice, fontBlob, fontSize);
+		mFontProfiling->SetDefaultCharacter(L'?');
+
+		mSpriteBatch = std::make_unique<DirectX::SpriteBatch>(mOrigContext);
+
+		// 1x1 white texture used to draw tinted overlay rectangles through SpriteBatch
+		// without linking DirectXTK BasicEffect / PrimitiveBatch shaders.
+		static constexpr uint32_t kWhitePixel = 0xFFFFFFFFu;
+		D3D11_TEXTURE2D_DESC whiteDesc{};
+		whiteDesc.Width = 1;
+		whiteDesc.Height = 1;
+		whiteDesc.MipLevels = 1;
+		whiteDesc.ArraySize = 1;
+		whiteDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		whiteDesc.SampleDesc.Count = 1;
+		whiteDesc.Usage = D3D11_USAGE_IMMUTABLE;
+		whiteDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+		D3D11_SUBRESOURCE_DATA whiteInit{};
+		whiteInit.pSysMem = &kWhitePixel;
+		whiteInit.SysMemPitch = sizeof(kWhitePixel);
+
+		Microsoft::WRL::ComPtr<ID3D11Texture2D> whiteTexture;
+		HRESULT hr = mOrigDevice->CreateTexture2D(&whiteDesc, &whiteInit, whiteTexture.GetAddressOf());
+		if (FAILED(hr))
+			throw std::runtime_error("CreateTexture2D failed for overlay white texture");
+
+		hr = mOrigDevice->CreateShaderResourceView(whiteTexture.Get(), nullptr,
+		                                           mWhiteTextureSRV.ReleaseAndGetAddressOf());
+		if (FAILED(hr))
+			throw std::runtime_error("CreateShaderResourceView failed for overlay white texture");
+
+		mInitialized = true;
+		return true;
+	}
+	catch (...)
+	{
+		LogInfo("  *** Failed to initialize Overlay resources. Exception caught.\n");
+		mWhiteTextureSRV.Reset();
+		mSpriteBatch.reset();
+		mFontProfiling.reset();
+		mFontNotifications.reset();
+		mFont.reset();
+		mInitFailed = true;
+		return false;
+	}
 }
 
 Overlay::~Overlay()
@@ -244,8 +264,8 @@ void Overlay::SaveState()
 	mOrigContext->PSGetSamplers(0, 1, state.samplers);
 	mOrigContext->IAGetPrimitiveTopology(&state.topology);
 	mOrigContext->IAGetInputLayout(&state.pInputLayout);
-	mOrigContext->VSGetShader(&state.pVertexShader, state.pVSClassInstances, &state.VSNumClassInstances);
-	mOrigContext->PSGetShader(&state.pPixelShader, state.pPSClassInstances, &state.PSNumClassInstances);
+	mOrigContext->VSGetShader(&state.pVertexShader, nullptr, nullptr);
+	mOrigContext->PSGetShader(&state.pPixelShader, nullptr, nullptr);
 	mOrigContext->IAGetVertexBuffers(0, 1, state.pVertexBuffers, state.Strides, state.Offsets);
 	mOrigContext->IAGetIndexBuffer(&state.IndexBuffer, &state.Format, &state.Offset);
 	mOrigContext->VSGetConstantBuffers(0, 1, state.pVSConstantBuffers);
@@ -255,8 +275,6 @@ void Overlay::SaveState()
 
 void Overlay::RestoreState()
 {
-	unsigned i;
-
 	restore_om_state(mOrigContext, &state.om_state);
 
 	mOrigContext->RSSetViewports(state.RSNumViewPorts, state.pViewPorts);
@@ -283,17 +301,13 @@ void Overlay::RestoreState()
 	if (state.pInputLayout)
 		state.pInputLayout->Release();
 
-	mOrigContext->VSSetShader(state.pVertexShader, state.pVSClassInstances, state.VSNumClassInstances);
+	mOrigContext->VSSetShader(state.pVertexShader, nullptr, 0);
 	if (state.pVertexShader)
 		state.pVertexShader->Release();
-	for (i = 0; i < state.VSNumClassInstances; i++)
-		state.pVSClassInstances[i]->Release();
 
-	mOrigContext->PSSetShader(state.pPixelShader, state.pPSClassInstances, state.PSNumClassInstances);
+	mOrigContext->PSSetShader(state.pPixelShader, nullptr, 0);
 	if (state.pPixelShader)
 		state.pPixelShader->Release();
-	for (i = 0; i < state.PSNumClassInstances; i++)
-		state.pPSClassInstances[i]->Release();
 
 	mOrigContext->IASetVertexBuffers(0, 1, state.pVertexBuffers, state.Strides, state.Offsets);
 	if (state.pVertexBuffers[0])
@@ -317,8 +331,6 @@ void Overlay::RestoreState()
 }
 
 #ifdef NTDDI_WIN10
-#include <d3d11on12.h>
-#include <dxgi1_4.h>
 static ID3D11Texture2D *get_11on12_backbuffer(ID3D11Device *mOrigDevice, IDXGISwapChain *mOrigSwapChain)
 {
 	ID3D12Resource *d3d12_bb = nullptr;
@@ -469,6 +481,8 @@ HRESULT Overlay::InitDrawState()
 		// The back buffer doesn't support the D3D11 Texture2D
 		// interface. Maybe this is DX12 - if we have been built with
 		// the Win 10 SDK we can handle that via 11On12:
+		if (!mIsD3D11On12)
+			return hr;
 		pBackBuffer = get_11on12_backbuffer(mOrigDevice, mOrigSwapChain);
 		if (!pBackBuffer)
 			return hr;
@@ -900,7 +914,7 @@ void Overlay::DrawNotices(float *y)
 
 	EnterCriticalSectionPretty(&notices.lock);
 
-	has_notice = false;
+	bool any_notice = false;
 	for (level = 0; level < NUM_LOG_LEVELS; level++)
 	{
 		if (log_levels[level].hide_in_release && G->hunting == HUNTING_MODE_DISABLED)
@@ -935,12 +949,13 @@ void Overlay::DrawNotices(float *y)
 			    ->DrawString(mSpriteBatch.get(), notice->message.c_str(), Vector2(0, *y), log_levels[level].colour);
 			*y += strSize.y + 5;
 
-			has_notice = true;
+			any_notice = true;
 			notice++;
 			displayed++;
 		}
 	}
 
+	has_notice.store(any_notice, std::memory_order_release);
 	LeaveCriticalSection(&notices.lock);
 }
 
@@ -974,8 +989,12 @@ void Overlay::DrawOverlay(void)
 {
 	Profiling::State profiling_state{};
 	HRESULT hr;
+	const bool notice_pending = has_notice.load(std::memory_order_acquire);
 
-	if (G->hunting != HUNTING_MODE_ENABLED && !has_notice && Profiling::mode == Profiling::Mode::NONE)
+	if (G->hunting != HUNTING_MODE_ENABLED && !notice_pending && Profiling::mode == Profiling::Mode::NONE)
+		return;
+
+	if (!EnsureInitialized())
 		return;
 
 	if (Profiling::mode == Profiling::Mode::SUMMARY)
@@ -1010,7 +1029,7 @@ void Overlay::DrawOverlay(void)
 				DrawAdvancedHuntingInfo(&y);
 			}
 
-			if (has_notice)
+			if (notice_pending)
 				DrawNotices(&y);
 
 			if (Profiling::mode != Profiling::Mode::NONE)
@@ -1031,7 +1050,8 @@ void Overlay::DrawOverlay(void)
 fail_restore:
 	RestoreState();
 
-	flush_d3d11on12(mOrigDevice, mOrigContext);
+	if (mIsD3D11On12)
+		flush_d3d11on12(mOrigDevice, mOrigContext);
 
 	if (Profiling::mode == Profiling::Mode::SUMMARY)
 		Profiling::end(&profiling_state, &Profiling::overlay_overhead);
@@ -1052,7 +1072,7 @@ void ClearNotices()
 		notices.notices[level].clear();
 
 	notice_cleared_frame = G->frame_no;
-	has_notice = false;
+	has_notice.store(false, std::memory_order_release);
 
 	LeaveCriticalSection(&notices.lock);
 }
@@ -1079,7 +1099,7 @@ void LogOverlayW(LogLevel level, const wchar_t *fmt, ...)
 	EnterCriticalSectionPretty(&notices.lock);
 
 	notices.notices[level].emplace_back(msg);
-	has_notice = true;
+	has_notice.store(true, std::memory_order_release);
 
 	LeaveCriticalSection(&notices.lock);
 
@@ -1117,7 +1137,7 @@ void LogOverlay(LogLevel level, const char *fmt, ...)
 		EnterCriticalSectionPretty(&notices.lock);
 
 		notices.notices[level].emplace_back(wmsg);
-		has_notice = true;
+		has_notice.store(true, std::memory_order_release);
 
 		LeaveCriticalSection(&notices.lock);
 	}

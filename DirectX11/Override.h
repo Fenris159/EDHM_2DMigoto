@@ -94,7 +94,7 @@ class Override : public virtual OverrideBase
 	CommandList deactivate_command_list;
 
   protected:
-	bool active;
+	bool active = false;
 
   public:
 	OverrideParams mOverrideParams;

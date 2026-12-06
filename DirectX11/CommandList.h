@@ -1736,6 +1736,7 @@ bool ParseCommandListFlowControl(const wchar_t *section, const wstring *line, Co
                                  CommandList *post_command_list, const wstring *ini_namespace);
 std::shared_ptr<RunLinkedCommandList> LinkCommandLists(CommandList *dst, CommandList *link, const wstring *ini_line);
 void optimise_command_lists(HackerDevice *device);
+void RefreshRuntimeFeatureFlags();
 bool parse_command_list_var_name(const wstring &name, const wstring *ini_namespace, CommandListVariable **target);
 bool valid_variable_name(const wstring &name);
 

@@ -45,6 +45,9 @@ class Overlay
 	DirectX::XMUINT2 mResolution{};
 	std::unique_ptr<DirectX::SpriteBatch> mSpriteBatch;
 	Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> mWhiteTextureSRV;
+	bool mInitialized = false;
+	bool mInitFailed = false;
+	bool mIsD3D11On12 = false;
 
 	// These are all state that we save away before drawing the overlay and
 	// restore again afterwards. Basically everything that DirectTK
@@ -72,13 +75,9 @@ class Overlay
 		ID3D11InputLayout *pInputLayout;
 
 		ID3D11VertexShader *pVertexShader;
-		ID3D11ClassInstance *pVSClassInstances[256];
-		UINT VSNumClassInstances;
 		ID3D11Buffer *pVSConstantBuffers[1];
 
 		ID3D11PixelShader *pPixelShader;
-		ID3D11ClassInstance *pPSClassInstances[256];
-		UINT PSNumClassInstances;
 		ID3D11Buffer *pPSConstantBuffers[1];
 
 		ID3D11Buffer *pVertexBuffers[1];
@@ -92,6 +91,7 @@ class Overlay
 		ID3D11ShaderResourceView *pShaderResourceViews[1];
 	} state{};
 
+	bool EnsureInitialized();
 	void SaveState();
 	void RestoreState();
 	HRESULT InitDrawState();

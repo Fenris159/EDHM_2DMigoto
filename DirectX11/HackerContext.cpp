@@ -57,7 +57,7 @@ HackerContext *HackerContextFactory(ID3D11Device1 *pDevice1, ID3D11DeviceContext
 	// because frame analysis resource dumping still has some dependencies
 	// on stat collection), so G->hunting is already a pre-requisite for
 	// frame analysis:
-	if (G->hunting || gLogDebug)
+	if (G->hunting == HUNTING_MODE_ENABLED || G->frame_analysis_registered || gLogDebug)
 	{
 		LogInfo("  Creating FrameAnalysisContext\n");
 		return new FrameAnalysisContext(pDevice1, pContext1);
@@ -74,15 +74,14 @@ HackerContext::HackerContext(ID3D11Device1 *pDevice1, ID3D11DeviceContext1 *pCon
 	mRealOrigContext1 = pContext1;
 	mHackerDevice = nullptr;
 	mOwnsHackerDeviceReference = false;
-	mCurrentInputLayout = nullptr;
 	mOriginalInputLayout = nullptr;
 	mOverrideInputLayout = nullptr;
+	mOverrideInputLayoutOrig = nullptr;
 	ResetTrackedState();
 }
 
 HackerContext::~HackerContext()
 {
-	ClearCurrentInputLayout();
 	if (mOriginalInputLayout)
 	{
 		mOriginalInputLayout->Release();
@@ -92,6 +91,11 @@ HackerContext::~HackerContext()
 	{
 		mOverrideInputLayout->Release();
 		mOverrideInputLayout = nullptr;
+	}
+	if (mOverrideInputLayoutOrig)
+	{
+		mOverrideInputLayoutOrig->Release();
+		mOverrideInputLayoutOrig = nullptr;
 	}
 	mReadbackBuffers.for_each(
 	    [](UINT, ID3D11Buffer *buffer)
@@ -103,7 +107,6 @@ HackerContext::~HackerContext()
 
 void HackerContext::ResetTrackedState()
 {
-	ClearCurrentInputLayout();
 	memset(mCurrentVertexBuffers, 0, sizeof(mCurrentVertexBuffers));
 	mCurrentIndexBuffer = 0;
 	memset(mCurrentPixelShaderResources, 0, sizeof(mCurrentPixelShaderResources));
@@ -129,7 +132,8 @@ void HackerContext::ResetTrackedState()
 	mCurrentPixelShaderHandle = nullptr;
 	mCurrentComputeShader = 0;
 	mCurrentComputeShaderHandle = nullptr;
-	// mOriginalInputLayout holds its own AddRef from OverrideInputLayout.
+	mDeferredShaderCheckMask = 0;
+	// mOriginalInputLayout holds its own AddRef from IAGetInputLayout in OverrideInputLayout.
 	if (mOriginalInputLayout)
 	{
 		mOriginalInputLayout->Release();
@@ -140,14 +144,10 @@ void HackerContext::ResetTrackedState()
 		mOverrideInputLayout->Release();
 		mOverrideInputLayout = nullptr;
 	}
-}
-
-void HackerContext::ClearCurrentInputLayout()
-{
-	if (mCurrentInputLayout)
+	if (mOverrideInputLayoutOrig)
 	{
-		mCurrentInputLayout->Release();
-		mCurrentInputLayout = nullptr;
+		mOverrideInputLayoutOrig->Release();
+		mOverrideInputLayoutOrig = nullptr;
 	}
 }
 
@@ -797,6 +797,17 @@ void HackerContext::DeferredShaderReplacementBeforeDraw()
 	if (shader_regex_groups.empty())
 		return;
 
+	const uint64_t epoch = G->shader_regex_epoch.load(std::memory_order_acquire);
+	if (mDeferredShaderCheckEpoch != epoch)
+	{
+		mDeferredShaderCheckEpoch = epoch;
+		mDeferredShaderCheckMask = 0x3F;
+	}
+
+	const uint8_t dirty = mDeferredShaderCheckMask & 0x1F;
+	if (dirty == 0)
+		return;
+
 	if (Profiling::mode == Profiling::Mode::SUMMARY)
 		Profiling::start(&profiling_state);
 
@@ -816,15 +827,16 @@ void HackerContext::DeferredShaderReplacementBeforeDraw()
 	    MakeDeferredShaderStageOps<ID3D11PixelShader, &ID3D11DeviceContext::PSGetShader,
 		                           &ID3D11DeviceContext::PSSetShader, &ID3D11Device::CreatePixelShader>();
 
-	if (mCurrentVertexShaderHandle)
+	mDeferredShaderCheckMask &= static_cast<uint8_t>(~0x1F);
+	if ((dirty & 0x01) && mCurrentVertexShaderHandle)
 		DeferredShaderReplacement(mCurrentVertexShaderHandle, mCurrentVertexShader, L"vs", kVsOps);
-	if (mCurrentHullShaderHandle)
+	if ((dirty & 0x02) && mCurrentHullShaderHandle)
 		DeferredShaderReplacement(mCurrentHullShaderHandle, mCurrentHullShader, L"hs", kHsOps);
-	if (mCurrentDomainShaderHandle)
+	if ((dirty & 0x04) && mCurrentDomainShaderHandle)
 		DeferredShaderReplacement(mCurrentDomainShaderHandle, mCurrentDomainShader, L"ds", kDsOps);
-	if (mCurrentGeometryShaderHandle)
+	if ((dirty & 0x08) && mCurrentGeometryShaderHandle)
 		DeferredShaderReplacement(mCurrentGeometryShaderHandle, mCurrentGeometryShader, L"gs", kGsOps);
-	if (mCurrentPixelShaderHandle)
+	if ((dirty & 0x10) && mCurrentPixelShaderHandle)
 		DeferredShaderReplacement(mCurrentPixelShaderHandle, mCurrentPixelShader, L"ps", kPsOps);
 
 	if (Profiling::mode == Profiling::Mode::SUMMARY)
@@ -835,6 +847,16 @@ void HackerContext::DeferredShaderReplacementBeforeDispatch()
 {
 	if (shader_regex_groups.empty() || !mCurrentComputeShaderHandle)
 		return;
+
+	const uint64_t epoch = G->shader_regex_epoch.load(std::memory_order_acquire);
+	if (mDeferredShaderCheckEpoch != epoch)
+	{
+		mDeferredShaderCheckEpoch = epoch;
+		mDeferredShaderCheckMask = 0x3F;
+	}
+	if ((mDeferredShaderCheckMask & 0x20) == 0)
+		return;
+	mDeferredShaderCheckMask &= static_cast<uint8_t>(~0x20);
 
 	static constexpr DeferredShaderStageOps kCsOps =
 	    MakeDeferredShaderStageOps<ID3D11ComputeShader, &ID3D11DeviceContext::CSGetShader,
@@ -865,10 +887,7 @@ ID3D11Buffer *HackerContext::GetReadbackBuffer(UINT size)
 
 	ID3D11Buffer *buffer = nullptr;
 
-	// Serialize resource creation with other device operations.
-	LockResourceCreationMode();
 	HRESULT hr = mOrigDevice1->CreateBuffer(&desc, nullptr, &buffer);
-	UnlockResourceCreationMode();
 
 	if (FAILED(hr))
 	{
@@ -890,25 +909,47 @@ void HackerContext::DeferInputLayoutOverride(HackerInputLayout *pInputLayout)
 
 	if (mOverrideInputLayout != nullptr)
 		mOverrideInputLayout->Release();
+	if (mOverrideInputLayoutOrig != nullptr)
+	{
+		mOverrideInputLayoutOrig->Release();
+		mOverrideInputLayoutOrig = nullptr;
+	}
 
 	mOverrideInputLayout = pInputLayout;
+	if (mOverrideInputLayout != nullptr)
+	{
+		// Keep an owning reference on the underlying ID3D11InputLayout so the
+		// side-car's raw mOrigLayout pointer remains valid until RestoreInputLayout().
+		mOverrideInputLayoutOrig = mOverrideInputLayout->GetOrigInputLayout();
+		if (mOverrideInputLayoutOrig != nullptr)
+			mOverrideInputLayoutOrig->AddRef();
+	}
 }
 
 void HackerContext::OverrideInputLayout()
 {
-	if (mOverrideInputLayout == nullptr || mOverrideInputLayout == mCurrentInputLayout)
+	if (mOverrideInputLayout == nullptr || mOverrideInputLayoutOrig == nullptr)
 		return;
 
 	LogDebug("HackerContext::OverrideInputLayout(%s@%p) called mOverrideInputLayout=%p\n", type_name(this), this,
 	         mOverrideInputLayout);
 
-	if (mOriginalInputLayout == nullptr && mCurrentInputLayout)
+	ID3D11InputLayout *const override_orig = mOverrideInputLayoutOrig;
+	ID3D11InputLayout *current_orig = nullptr;
+	mOrigContext1->IAGetInputLayout(&current_orig);
+	if (current_orig == override_orig)
 	{
-		mOriginalInputLayout = mCurrentInputLayout;
-		mOriginalInputLayout->AddRef();
+		if (current_orig)
+			current_orig->Release();
+		return;
 	}
 
-	IASetInputLayout(mOverrideInputLayout->GetOrigInputLayout());
+	if (mOriginalInputLayout == nullptr && current_orig != nullptr)
+		mOriginalInputLayout = current_orig;
+	else if (current_orig != nullptr)
+		current_orig->Release();
+
+	mOrigContext1->IASetInputLayout(override_orig);
 }
 
 void HackerContext::RestoreInputLayout()
@@ -919,15 +960,19 @@ void HackerContext::RestoreInputLayout()
 	if (!mOverrideInputLayout)
 		return;
 
-	mOverrideInputLayout->Release();
-	mOverrideInputLayout = nullptr;
-
 	if (mOriginalInputLayout)
 	{
-		ID3D11InputLayout *orig = mOriginalInputLayout->GetOrigInputLayout();
-		IASetInputLayout(orig);
+		mOrigContext1->IASetInputLayout(mOriginalInputLayout);
 		mOriginalInputLayout->Release();
 		mOriginalInputLayout = nullptr;
+	}
+
+	mOverrideInputLayout->Release();
+	mOverrideInputLayout = nullptr;
+	if (mOverrideInputLayoutOrig)
+	{
+		mOverrideInputLayoutOrig->Release();
+		mOverrideInputLayoutOrig = nullptr;
 	}
 }
 
@@ -1157,7 +1202,7 @@ void HackerContext::BeforeDraw(DrawContext &data)
 					for (i = 0; i < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; i++)
 					{
 						if (mCurrentVertexBuffers[i])
-							G->mSelectedVertexShader_VertexBuffer.insert(mCurrentVertexBuffers[i]);
+							G->mSelectedPixelShader_VertexBuffer.insert(mCurrentVertexBuffers[i]);
 					}
 					if (mCurrentIndexBuffer)
 						G->mSelectedPixelShader_IndexBuffer.insert(mCurrentIndexBuffer);
@@ -1203,54 +1248,31 @@ void HackerContext::BeforeDraw(DrawContext &data)
 	// Override settings?
 	if (!G->mShaderOverrideMap.empty())
 	{
-		ShaderOverrideMap::iterator i;
-
-		i = lookup_shaderoverride(mCurrentVertexShader);
-		if (i != G->mShaderOverrideMap.end())
+		auto apply_override = [&](UINT64 shader_hash, size_t slot, bool is_ps)
 		{
-			data.post_commands[0] = &i->second.post_command_list;
-			ProcessShaderOverride(&i->second, false, &data);
-		}
-
-		if (mCurrentHullShader)
-		{
-			i = lookup_shaderoverride(mCurrentHullShader);
+			if (!shader_hash)
+				return;
+			const auto i = lookup_shaderoverride(shader_hash);
 			if (i != G->mShaderOverrideMap.end())
 			{
-				data.post_commands[1] = &i->second.post_command_list;
-				ProcessShaderOverride(&i->second, false, &data);
+				if (!i->second.post_command_list.ResolveCommandList()->commands.empty())
+				{
+					data.post_commands[slot] = &i->second.post_command_list;
+					data.has_post_commands = true;
+				}
+				ProcessShaderOverride(&i->second, is_ps, &data);
 			}
-		}
+		};
 
-		if (mCurrentDomainShader)
-		{
-			i = lookup_shaderoverride(mCurrentDomainShader);
-			if (i != G->mShaderOverrideMap.end())
-			{
-				data.post_commands[2] = &i->second.post_command_list;
-				ProcessShaderOverride(&i->second, false, &data);
-			}
-		}
-
-		if (mCurrentGeometryShader)
-		{
-			i = lookup_shaderoverride(mCurrentGeometryShader);
-			if (i != G->mShaderOverrideMap.end())
-			{
-				data.post_commands[3] = &i->second.post_command_list;
-				ProcessShaderOverride(&i->second, false, &data);
-			}
-		}
-
-		i = lookup_shaderoverride(mCurrentPixelShader);
-		if (i != G->mShaderOverrideMap.end())
-		{
-			data.post_commands[4] = &i->second.post_command_list;
-			ProcessShaderOverride(&i->second, true, &data);
-		}
+		apply_override(mCurrentVertexShader, 0, false);
+		apply_override(mCurrentHullShader, 1, false);
+		apply_override(mCurrentDomainShader, 2, false);
+		apply_override(mCurrentGeometryShader, 3, false);
+		apply_override(mCurrentPixelShader, 4, true);
 	}
 
-	OverrideInputLayout();
+	if (mOverrideInputLayout != nullptr)
+		OverrideInputLayout();
 
 out_profile:
 	if (!data.call_info.skip && ShouldSkipTypedUavLoad(false))
@@ -1261,7 +1283,6 @@ out_profile:
 
 void HackerContext::AfterDraw(DrawContext &data)
 {
-	int i;
 	Profiling::State profiling_state{};
 
 	if (Profiling::mode == Profiling::Mode::SUMMARY)
@@ -1270,11 +1291,12 @@ void HackerContext::AfterDraw(DrawContext &data)
 	if (data.call_info.skip)
 		Profiling::skipped_draw_calls++;
 
-	for (i = 0; i < 5; i++)
+	if (data.has_post_commands)
 	{
-		if (data.post_commands[i])
+		for (int i = 0; i < 5; i++)
 		{
-			RunCommandList(mHackerDevice, this, data.post_commands[i], &data.call_info, true);
+			if (data.post_commands[i])
+				RunCommandList(mHackerDevice, this, data.post_commands[i], &data.call_info, true);
 		}
 	}
 
@@ -1527,10 +1549,7 @@ bool HackerContext::MapDenyCPURead(ID3D11Resource *pResource, UINT Subresource, 
 
 	// Currently only replacing first subresource to simplify map type, and
 	// only on read access as it is unclear how to handle a read/write access.
-	if (Subresource != 0)
-		return false;
-
-	if (G->mTextureOverrideMap.empty())
+	if (Subresource != 0 || !G->has_deny_cpu_read.load(std::memory_order_acquire) || G->mTextureOverrideMap.empty())
 		return false;
 
 	EnterCriticalSectionPretty(&G->mCriticalSection);
@@ -1587,6 +1606,11 @@ void HackerContext::TrackAndDivertMap(HRESULT map_hr, ID3D11Resource *pResource,
 	if (FAILED(map_hr) || !pResource || !pMappedResource || !pMappedResource->pData)
 		goto out_profile;
 
+	if (!G->track_region_hashes && G->track_texture_updates != 1 &&
+	    !G->has_deny_cpu_read.load(std::memory_order_acquire) &&
+	    !(G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured))
+		goto out_profile;
+
 	switch (MapType)
 	{
 	case D3D11_MAP_READ_WRITE:
@@ -1598,17 +1622,6 @@ void HackerContext::TrackAndDivertMap(HRESULT map_hr, ID3D11Resource *pResource,
 	case D3D11_MAP_WRITE:
 	case D3D11_MAP_WRITE_NO_OVERWRITE:
 		write = true;
-		// We can't divert these last two since we have no way
-		// to know which addresses the application wrote to,
-		// and trying anyway crashes FC4. We still need the
-		// hash tracking code to run on these though (necessary
-		// for FC4), so we still go ahead and track the
-		// mapping. We might actually be able to get rid of
-		// diverting altogether for all these and only use
-		// tracking - seems like it might be safe to read from
-		// all these IO mapped addresses, but not sure about
-		// performance or if there might be any unintended
-		// consequences like uninitialised data:
 		divert = track = MapTrackResourceHashUpdate(pResource, Subresource);
 		break;
 
@@ -1617,6 +1630,9 @@ void HackerContext::TrackAndDivertMap(HRESULT map_hr, ID3D11Resource *pResource,
 		divert = deny = MapDenyCPURead(pResource, Subresource, MapType, MapFlags, pMappedResource);
 		break;
 	}
+
+	if (!track && !divert && !G->track_region_hashes)
+		goto out_profile;
 
 	pResource->GetType(&dim);
 
@@ -1809,21 +1825,10 @@ HackerContext::IASetInputLayout(THIS_
                                     /* [annotation] */
                                     __in_opt ID3D11InputLayout *pInputLayout)
 {
-	// Track side-car cache for hunting / frame analysis only. Always bind the
-	// real D3D layout pointer to the original context — never a HackerInputLayout
-	// COM wrapper (game is given only real layouts from CreateInputLayout).
+	// CreateInputLayout returns the real D3D layout pointer (side-car only).
+	// OverrideInputLayout() lazily queries IAGetInputLayout() when needed.
 	LogDebug("HackerContext::IASetInputLayout(%s@%p) called pInputLayout=%p\n", type_name(this), this, pInputLayout);
-	ClearCurrentInputLayout();
-
-	mCurrentInputLayout = HackerInputLayout::FromLayout(pInputLayout);
-
-	// If a wrapper ever appears (legacy / foreign mod), unwrap it; otherwise
-	// pass the pointer through (real layout or null).
-	ID3D11InputLayout *orig = pInputLayout;
-	if (mCurrentInputLayout)
-		orig = mCurrentInputLayout->GetOrigInputLayout();
-
-	mOrigContext1->IASetInputLayout(orig);
+	mOrigContext1->IASetInputLayout(pInputLayout);
 }
 
 STDMETHODIMP_(void)
@@ -1901,7 +1906,7 @@ HackerContext::GSSetShader(THIS_
                            __in_ecount_opt(NumClassInstances) ID3D11ClassInstance *const *ppClassInstances,
                            UINT NumClassInstances)
 {
-	SetShader<ID3D11GeometryShader, &ID3D11DeviceContext::GSSetShader>(
+	SetShader<ID3D11GeometryShader, &ID3D11DeviceContext::GSSetShader, 0x08>(
 	    pShader, ppClassInstances, NumClassInstances, &G->mVisitedGeometryShaders, G->mSelectedGeometryShader,
 	    &mCurrentGeometryShader, &mCurrentGeometryShaderHandle);
 }
@@ -2056,14 +2061,13 @@ bool HackerContext::BeforeDispatch(DispatchContext *context)
 	DeferredShaderReplacementBeforeDispatch();
 
 	// Override settings?
-	if (!G->mShaderOverrideMap.empty())
+	if (!G->mShaderOverrideMap.empty() && mCurrentComputeShader)
 	{
-		ShaderOverrideMap::iterator i;
-
-		i = lookup_shaderoverride(mCurrentComputeShader);
+		ShaderOverrideMap::iterator i = lookup_shaderoverride(mCurrentComputeShader);
 		if (i != G->mShaderOverrideMap.end())
 		{
-			context->post_commands = &i->second.post_command_list;
+			if (!i->second.post_command_list.ResolveCommandList()->commands.empty())
+				context->post_commands = &i->second.post_command_list;
 			// XXX: Not using ProcessShaderOverride() as a
 			// lot of it's logic doesn't really apply to
 			// compute shaders. The main thing we care
@@ -2167,7 +2171,7 @@ bool HackerContext::ExpandRegionCopy(ID3D11Resource *pDstResource, UINT DstX, UI
 	uint32_t dstHash;
 	TextureOverrideMap::iterator i;
 
-	if (!pSrcResource || !pDstResource || !pSrcBox)
+	if (!G->has_expand_region_copy.load(std::memory_order_acquire) || !pSrcResource || !pDstResource || !pSrcBox)
 		return false;
 
 	pSrcResource->GetType(&srcDim);
@@ -2295,8 +2299,8 @@ HackerContext::CopySubresourceRegion(THIS_
 	D3D11_BOX replaceSrcBox;
 	UINT replaceDstX = DstX;
 
-	if (G->hunting && G->track_texture_updates != 2)
-	{ // Any hunting mode - want to catch hash contamination even while soft disabled
+	if ((G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured) && G->track_texture_updates != 2)
+	{ // Track contamination whenever hunting is active or toggleable
 		MarkResourceHashContaminated(pDstResource, DstSubresource, pSrcResource, SrcSubresource, 'S', DstX, DstY, DstZ,
 		                             pSrcBox);
 	}
@@ -2328,8 +2332,8 @@ HackerContext::CopyResource(THIS_
                             /* [annotation] */
                             __in ID3D11Resource *pSrcResource)
 {
-	if (G->hunting && G->track_texture_updates != 2)
-	{ // Any hunting mode - want to catch hash contamination even while soft disabled
+	if ((G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured) && G->track_texture_updates != 2)
+	{ // Track contamination whenever hunting is active or toggleable
 		MarkResourceHashContaminated(pDstResource, 0, pSrcResource, 0, 'C', 0, 0, 0, nullptr);
 	}
 
@@ -2338,41 +2342,44 @@ HackerContext::CopyResource(THIS_
 		ClearResourceRegionHashCache(pDstResource);
 	}
 
-	TextureOverrideMatches matches;
-	find_texture_overrides_for_resource(pDstResource, &matches, nullptr);
-
-	if (!matches.empty())
+	if (G->has_override_byte_width.load(std::memory_order_acquire))
 	{
-		// Use CopySubresourceRegion when copying to resized buffer
-		// Otherwise CopyResource fails on buffers size mismatch
+		TextureOverrideMatches matches;
+		find_texture_overrides_for_resource(pDstResource, &matches, nullptr);
 
-		TextureOverride *textureOverride = nullptr;
-		int override_byte_width = -1;
-
-		for (unsigned i = 0; i < matches.size(); i++)
+		if (!matches.empty())
 		{
-			textureOverride = matches[i];
-			if (textureOverride->override_byte_width > override_byte_width)
+			// Use CopySubresourceRegion when copying to resized buffer
+			// Otherwise CopyResource fails on buffers size mismatch
+
+			TextureOverride *textureOverride = nullptr;
+			int override_byte_width = -1;
+
+			for (unsigned i = 0; i < matches.size(); i++)
 			{
-				override_byte_width = textureOverride->override_byte_width;
+				textureOverride = matches[i];
+				if (textureOverride->override_byte_width > override_byte_width)
+				{
+					override_byte_width = textureOverride->override_byte_width;
+				}
 			}
-		}
 
-		if (override_byte_width != -1)
-		{
-			mOrigContext1->CopySubresourceRegion(pDstResource, // pDstResource
-			                                     0,            // DstSubresource (0 for buffers)
-			                                     0,            // DstX (byte offset into destination buffer)
-			                                     0, 0,         // DstY, DstZ (must be 0 for buffer)
-			                                     pSrcResource, // pSrcResource
-			                                     0,            // SrcSubresource (0 for buffers)
-			                                     nullptr       // pSrcBox (can be nullptr to copy whole buffer)
-			);
+			if (override_byte_width != -1)
+			{
+				mOrigContext1->CopySubresourceRegion(pDstResource, // pDstResource
+				                                     0,            // DstSubresource (0 for buffers)
+				                                     0,            // DstX (byte offset into destination buffer)
+				                                     0, 0,         // DstY, DstZ (must be 0 for buffer)
+				                                     pSrcResource, // pSrcResource
+				                                     0,            // SrcSubresource (0 for buffers)
+				                                     nullptr       // pSrcBox (can be nullptr to copy whole buffer)
+				);
 
-			if (G->track_texture_updates == 1)
-				PropagateResourceHash(pDstResource, pSrcResource);
+				if (G->track_texture_updates == 1)
+					PropagateResourceHash(pDstResource, pSrcResource);
 
-			return;
+				return;
+			}
 		}
 	}
 
@@ -2397,8 +2404,8 @@ HackerContext::UpdateSubresource(THIS_
                                  /* [annotation] */
                                  __in UINT SrcDepthPitch)
 {
-	if (G->hunting && G->track_texture_updates != 2)
-	{ // Any hunting mode - want to catch hash contamination even while soft disabled
+	if ((G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured) && G->track_texture_updates != 2)
+	{ // Track contamination whenever hunting is active or toggleable
 		MarkResourceHashContaminated(pDstResource, DstSubresource, nullptr, 0, 'U', 0, 0, 0, nullptr);
 	}
 
@@ -2438,6 +2445,11 @@ HackerContext::ClearUnorderedAccessViewUint(THIS_
                                             /* [annotation] */
                                             __in const UINT Values[4])
 {
+	if ((G->active_clear_hooks.load(std::memory_order_acquire) & Globals::CLEAR_HOOK_UAV_UINT) == 0)
+	{
+		mOrigContext1->ClearUnorderedAccessViewUint(pUnorderedAccessView, Values);
+		return;
+	}
 	const ConfigurationReadLock configuration;
 	RunViewCommandList(mHackerDevice, this, &G->clear_uav_uint_command_list, pUnorderedAccessView, false);
 	mOrigContext1->ClearUnorderedAccessViewUint(pUnorderedAccessView, Values);
@@ -2451,6 +2463,11 @@ HackerContext::ClearUnorderedAccessViewFloat(THIS_
                                              /* [annotation] */
                                              __in const FLOAT Values[4])
 {
+	if ((G->active_clear_hooks.load(std::memory_order_acquire) & Globals::CLEAR_HOOK_UAV_FLOAT) == 0)
+	{
+		mOrigContext1->ClearUnorderedAccessViewFloat(pUnorderedAccessView, Values);
+		return;
+	}
 	const ConfigurationReadLock configuration;
 	RunViewCommandList(mHackerDevice, this, &G->clear_uav_float_command_list, pUnorderedAccessView, false);
 	mOrigContext1->ClearUnorderedAccessViewFloat(pUnorderedAccessView, Values);
@@ -2468,6 +2485,11 @@ HackerContext::ClearDepthStencilView(THIS_
                                      /* [annotation] */
                                      __in UINT8 Stencil)
 {
+	if ((G->active_clear_hooks.load(std::memory_order_acquire) & Globals::CLEAR_HOOK_DSV) == 0)
+	{
+		mOrigContext1->ClearDepthStencilView(pDepthStencilView, ClearFlags, Depth, Stencil);
+		return;
+	}
 	const ConfigurationReadLock configuration;
 	RunViewCommandList(mHackerDevice, this, &G->clear_dsv_command_list, pDepthStencilView, false);
 	mOrigContext1->ClearDepthStencilView(pDepthStencilView, ClearFlags, Depth, Stencil);
@@ -2559,9 +2581,9 @@ HackerContext::HSSetShader(THIS_
                            __in_ecount_opt(NumClassInstances) ID3D11ClassInstance *const *ppClassInstances,
                            UINT NumClassInstances)
 {
-	SetShader<ID3D11HullShader, &ID3D11DeviceContext::HSSetShader>(pHullShader, ppClassInstances, NumClassInstances,
-	                                                               &G->mVisitedHullShaders, G->mSelectedHullShader,
-	                                                               &mCurrentHullShader, &mCurrentHullShaderHandle);
+	SetShader<ID3D11HullShader, &ID3D11DeviceContext::HSSetShader, 0x02>(
+	    pHullShader, ppClassInstances, NumClassInstances, &G->mVisitedHullShaders, G->mSelectedHullShader,
+	    &mCurrentHullShader, &mCurrentHullShaderHandle);
 }
 
 STDMETHODIMP_(void)
@@ -2611,7 +2633,7 @@ HackerContext::DSSetShader(THIS_
                            __in_ecount_opt(NumClassInstances) ID3D11ClassInstance *const *ppClassInstances,
                            UINT NumClassInstances)
 {
-	SetShader<ID3D11DomainShader, &ID3D11DeviceContext::DSSetShader>(
+	SetShader<ID3D11DomainShader, &ID3D11DeviceContext::DSSetShader, 0x04>(
 	    pDomainShader, ppClassInstances, NumClassInstances, &G->mVisitedDomainShaders, G->mSelectedDomainShader,
 	    &mCurrentDomainShader, &mCurrentDomainShaderHandle);
 }
@@ -2683,7 +2705,8 @@ HackerContext::CSSetUnorderedAccessViews(THIS_
 // C++ function template of common code shared by all XXSetShader functions:
 template <class ID3D11Shader,
           void (__stdcall ID3D11DeviceContext::*OrigSetShader)(
-              THIS_ ID3D11Shader *pShader, ID3D11ClassInstance *const *ppClassInstances, UINT NumClassInstances)>
+              THIS_ ID3D11Shader *pShader, ID3D11ClassInstance *const *ppClassInstances, UINT NumClassInstances),
+          uint8_t StageBit>
 STDMETHODIMP_(void)
 HackerContext::SetShader(THIS_
                              /* [annotation] */
@@ -2738,20 +2761,32 @@ HackerContext::SetShader(THIS_
 		// If the shader has been live reloaded from ShaderFixes, use the new one
 		// No longer conditional on G->hunting now that hunting may be soft enabled via key binding
 		auto it = lookup_reloaded_shader(pShader);
-		if (it != G->mReloadedShaders.end() && it->second.replacement != nullptr)
+		if (it != G->mReloadedShaders.end())
 		{
-			LogDebug("  shader replaced by: %p\n", it->second.replacement);
+			if (it->second.deferred_replacement_candidate && !it->second.deferred_replacement_processed)
+				mDeferredShaderCheckMask |= StageBit;
+			else
+				mDeferredShaderCheckMask &= static_cast<uint8_t>(~StageBit);
 
-			// It might make sense to Release() the original shader, to recover memory on GPU
-			//   -Bo3b
-			// No - we're already not incrementing the refcount since we don't bind it, and if we
-			// released the original it would mean the game has an invalid pointer and can crash.
-			// I wouldn't worry too much about GPU memory usage beyond leaks - the driver has a
-			// full virtual memory system and can swap rarely used resources out to system memory.
-			// If we did want to do better here we could return a wrapper object when the game
-			// creates the original shader, and manage original/replaced/reverted/etc from there.
-			//   -DSS
-			repl_shader = (ID3D11Shader *)it->second.replacement;
+			if (it->second.replacement != nullptr)
+			{
+				LogDebug("  shader replaced by: %p\n", it->second.replacement);
+
+				// It might make sense to Release() the original shader, to recover memory on GPU
+				//   -Bo3b
+				// No - we're already not incrementing the refcount since we don't bind it, and if we
+				// released the original it would mean the game has an invalid pointer and can crash.
+				// I wouldn't worry too much about GPU memory usage beyond leaks - the driver has a
+				// full virtual memory system and can swap rarely used resources out to system memory.
+				// If we did want to do better here we could return a wrapper object when the game
+				// creates the original shader, and manage original/replaced/reverted/etc from there.
+				//   -DSS
+				repl_shader = (ID3D11Shader *)it->second.replacement;
+			}
+		}
+		else
+		{
+			mDeferredShaderCheckMask &= static_cast<uint8_t>(~StageBit);
 		}
 
 		if (G->hunting == HUNTING_MODE_ENABLED && (G->marking_mode == MarkingMode::ORIGINAL || !G->fix_enabled))
@@ -2769,6 +2804,7 @@ HackerContext::SetShader(THIS_
 	else
 	{
 		*currentShaderHash = 0;
+		mDeferredShaderCheckMask &= static_cast<uint8_t>(~StageBit);
 	}
 
 	// Call through to original XXSetShader, but pShader may have been replaced.
@@ -2783,7 +2819,7 @@ HackerContext::CSSetShader(THIS_
                            __in_ecount_opt(NumClassInstances) ID3D11ClassInstance *const *ppClassInstances,
                            UINT NumClassInstances)
 {
-	SetShader<ID3D11ComputeShader, &ID3D11DeviceContext::CSSetShader>(
+	SetShader<ID3D11ComputeShader, &ID3D11DeviceContext::CSSetShader, 0x20>(
 	    pComputeShader, ppClassInstances, NumClassInstances, &G->mVisitedComputeShaders, G->mSelectedComputeShader,
 	    &mCurrentComputeShader, &mCurrentComputeShaderHandle);
 }
@@ -3458,31 +3494,25 @@ template <void (__stdcall ID3D11DeviceContext::*OrigSetShaderResources)(
 void HackerContext::SetShaderResources(UINT StartSlot, UINT NumViews,
                                        ID3D11ShaderResourceView *const *ppShaderResourceViews)
 {
-	ID3D11ShaderResourceView **override_srvs = nullptr;
-
 	if (!mHackerDevice)
 		return;
 
-	if ((mHackerDevice->mIniResourceView && G->IniParamsReg >= 0) && (NumViews > G->IniParamsReg - StartSlot))
+	if (mHackerDevice->mIniResourceView && G->IniParamsReg >= 0 && ppShaderResourceViews &&
+	    NumViews <= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
 	{
-		LogDebug("  Game attempted to unbind IniParams, pinning in slot %i\n", G->IniParamsReg);
-		if (!override_srvs)
+		const UINT ini_slot = static_cast<UINT>(G->IniParamsReg);
+		if (StartSlot <= ini_slot && ini_slot - StartSlot < NumViews)
 		{
-			override_srvs = new ID3D11ShaderResourceView *[NumViews];
+			LogDebug("  Game attempted to unbind IniParams, pinning in slot %i\n", G->IniParamsReg);
+			ID3D11ShaderResourceView *override_srvs[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
 			std::copy_n(ppShaderResourceViews, NumViews, override_srvs);
+			override_srvs[ini_slot - StartSlot] = mHackerDevice->mIniResourceView;
+			(mOrigContext1->*OrigSetShaderResources)(StartSlot, NumViews, override_srvs);
+			return;
 		}
-		override_srvs[G->IniParamsReg - StartSlot] = mHackerDevice->mIniResourceView;
 	}
 
-	if (override_srvs)
-	{
-		(mOrigContext1->*OrigSetShaderResources)(StartSlot, NumViews, override_srvs);
-		delete[] override_srvs;
-	}
-	else
-	{
-		(mOrigContext1->*OrigSetShaderResources)(StartSlot, NumViews, ppShaderResourceViews);
-	}
+	(mOrigContext1->*OrigSetShaderResources)(StartSlot, NumViews, ppShaderResourceViews);
 }
 
 static uint32_t GetAdvancedHuntingViewHash(ID3D11View *view)
@@ -3577,7 +3607,7 @@ HackerContext::VSSetShader(THIS_
                            __in_ecount_opt(NumClassInstances) ID3D11ClassInstance *const *ppClassInstances,
                            UINT NumClassInstances)
 {
-	SetShader<ID3D11VertexShader, &ID3D11DeviceContext::VSSetShader>(
+	SetShader<ID3D11VertexShader, &ID3D11DeviceContext::VSSetShader, 0x01>(
 	    pVertexShader, ppClassInstances, NumClassInstances, &G->mVisitedVertexShaders, G->mSelectedVertexShader,
 	    &mCurrentVertexShader, &mCurrentVertexShaderHandle);
 }
@@ -3605,9 +3635,9 @@ HackerContext::PSSetShader(THIS_
                            __in_ecount_opt(NumClassInstances) ID3D11ClassInstance *const *ppClassInstances,
                            UINT NumClassInstances)
 {
-	SetShader<ID3D11PixelShader, &ID3D11DeviceContext::PSSetShader>(pPixelShader, ppClassInstances, NumClassInstances,
-	                                                                &G->mVisitedPixelShaders, G->mSelectedPixelShader,
-	                                                                &mCurrentPixelShader, &mCurrentPixelShaderHandle);
+	SetShader<ID3D11PixelShader, &ID3D11DeviceContext::PSSetShader, 0x10>(
+	    pPixelShader, ppClassInstances, NumClassInstances, &G->mVisitedPixelShaders, G->mSelectedPixelShader,
+	    &mCurrentPixelShader, &mCurrentPixelShaderHandle);
 }
 
 STDMETHODIMP_(void)
@@ -3891,6 +3921,11 @@ HackerContext::ClearRenderTargetView(THIS_
                                      /* [annotation] */
                                      __in const FLOAT ColorRGBA[4])
 {
+	if ((G->active_clear_hooks.load(std::memory_order_acquire) & Globals::CLEAR_HOOK_RTV) == 0)
+	{
+		mOrigContext1->ClearRenderTargetView(pRenderTargetView, ColorRGBA);
+		return;
+	}
 	const ConfigurationReadLock configuration;
 	RunViewCommandList(mHackerDevice, this, &G->clear_rtv_command_list, pRenderTargetView, false);
 	mOrigContext1->ClearRenderTargetView(pRenderTargetView, ColorRGBA);
