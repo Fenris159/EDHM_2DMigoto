@@ -349,7 +349,7 @@ static std::atomic<uint64_t> ini_sections_generation{1};
 
 static void InvalidateIniSectionCache() noexcept
 {
-	ini_sections_generation.fetch_add(1, std::memory_order_release);
+	ini_sections_generation.fetch_add(1);
 }
 
 static IniSection *FindIniSection(const wchar_t *section)
@@ -360,7 +360,7 @@ static IniSection *FindIniSection(const wchar_t *section)
 	thread_local uint64_t cached_generation = 0;
 	thread_local IniSections::iterator cached_it;
 
-	const uint64_t gen = ini_sections_generation.load(std::memory_order_acquire);
+	const uint64_t gen = ini_sections_generation.load();
 	const std::wstring_view section_view(section);
 	if (cached_generation == gen && WStringInsensitiveEqualView(cached_it->first, section_view))
 		return &cached_it->second;
@@ -898,8 +898,9 @@ static void ParseNamespacedIniFile(const wchar_t *ini, const wstring *ini_namesp
 		return;
 	}
 
-	LARGE_INTEGER file_size{};
-	if (!GetFileSizeEx(hFile, &file_size) || file_size.QuadPart < 0)
+	LARGE_INTEGER file_size;
+	file_size.QuadPart = 0;
+	if (!GetFileSizeEx(hFile, &file_size))
 	{
 		const DWORD error = GetLastError();
 		CloseHandle(hFile);
@@ -907,20 +908,21 @@ static void ParseNamespacedIniFile(const wchar_t *ini, const wstring *ini_namesp
 		return;
 	}
 
-	if (file_size.QuadPart == 0)
+	const LONGLONG size = file_size.QuadPart;
+	if (size == 0)
 	{
 		CloseHandle(hFile);
 		return;
 	}
 
-	if (file_size.QuadPart > static_cast<LONGLONG>((std::numeric_limits<int>::max)()))
+	if (size < 0 || size > (std::numeric_limits<int>::max)())
 	{
 		CloseHandle(hFile);
 		LogOverlay(LOG_WARNING, "  Error opening %S (file too large)\n", ini);
 		return;
 	}
 
-	const auto total_bytes = static_cast<size_t>(file_size.QuadPart);
+	const auto total_bytes = static_cast<size_t>(size);
 	std::string raw(total_bytes, '\0');
 	size_t bytes_read = 0;
 	while (bytes_read < total_bytes)
@@ -5568,7 +5570,7 @@ static void MarkAllShadersDeferredUnprocessed()
 		// any that are loaded from disk:
 		i->second.deferred_replacement_processed = false;
 	}
-	G->shader_regex_epoch.fetch_add(1, std::memory_order_release);
+	G->shader_regex_epoch.fetch_add(1);
 
 	// Future work: If ShaderRegex hash is unchanged leave these shaders in place
 	// and just update the ShaderOverrides & filter_index

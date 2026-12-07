@@ -131,6 +131,12 @@ struct ReusablePcre2MatchData
 	pcre2_match_data *data = nullptr;
 	uint32_t capacity = 0;
 
+	ReusablePcre2MatchData() = default;
+	ReusablePcre2MatchData(const ReusablePcre2MatchData &) = delete;
+	ReusablePcre2MatchData &operator=(const ReusablePcre2MatchData &) = delete;
+	ReusablePcre2MatchData(ReusablePcre2MatchData &&) = delete;
+	ReusablePcre2MatchData &operator=(ReusablePcre2MatchData &&) = delete;
+
 	~ReusablePcre2MatchData()
 	{
 		if (data)

@@ -69,19 +69,19 @@ const wchar_t *AdvancedHuntingDrawTypeName(DrawCall type)
 
 bool AdvancedHuntingConfigured()
 {
-	return g_advanced_hunting_configured.load(std::memory_order_acquire);
+	return g_advanced_hunting_configured.load();
 }
 
 bool AdvancedHuntingActive()
 {
-	return g_advanced_hunting_active.load(std::memory_order_acquire);
+	return g_advanced_hunting_active.load();
 }
 
 void SetAdvancedHuntingConfigured(bool enabled)
 {
 	EnterCriticalSectionPretty(&G->mCriticalSection);
 	G->advanced_hunting_enabled = enabled;
-	g_advanced_hunting_configured.store(enabled, std::memory_order_release);
+	g_advanced_hunting_configured.store(enabled);
 	LeaveCriticalSection(&G->mCriticalSection);
 }
 
@@ -111,13 +111,13 @@ void NoteAdvancedHuntingDeferredContext()
 
 void AdvanceAdvancedHuntingFrame()
 {
-	if (!g_advanced_hunting_active.load(std::memory_order_acquire))
+	if (!g_advanced_hunting_active.load())
 	{
-		G->frame_no.fetch_add(1, std::memory_order_acq_rel);
+		G->frame_no.fetch_add(1);
 		return;
 	}
 	EnterCriticalSectionPretty(&G->mCriticalSection);
-	const unsigned next_frame = G->frame_no.fetch_add(1, std::memory_order_acq_rel) + 1;
+	const unsigned next_frame = G->frame_no.fetch_add(1) + 1;
 	advanced_hunting.AdvanceFrame(next_frame);
 	LeaveCriticalSection(&G->mCriticalSection);
 }
@@ -126,7 +126,7 @@ void ResetAdvancedHunting()
 {
 	EnterCriticalSectionPretty(&G->mCriticalSection);
 	advanced_hunting.Reset();
-	g_advanced_hunting_active.store(false, std::memory_order_release);
+	g_advanced_hunting_active.store(false);
 	LeaveCriticalSection(&G->mCriticalSection);
 }
 
@@ -153,7 +153,7 @@ static void ToggleAdvancedHunting(HackerDevice *device, void *)
 	if (advanced_hunting.Active())
 	{
 		advanced_hunting.Reset();
-		g_advanced_hunting_active.store(false, std::memory_order_release);
+		g_advanced_hunting_active.store(false);
 		LeaveCriticalSection(&G->mCriticalSection);
 		LogOverlay(LOG_INFO, "> Returned to shader-level hunting\n");
 		return;
@@ -186,7 +186,7 @@ static void ToggleAdvancedHunting(HackerDevice *device, void *)
 
 	EnterCriticalSectionPretty(&G->mCriticalSection);
 	advanced_hunting.Enter(stage, hash, frame_no);
-	g_advanced_hunting_active.store(true, std::memory_order_release);
+	g_advanced_hunting_active.store(true);
 	LeaveCriticalSection(&G->mCriticalSection);
 	LogOverlay(LOG_INFO, "> Context hunting enabled for %S %016I64x\n", AdvancedHuntingStageName(stage), hash);
 }
@@ -327,9 +327,9 @@ void ParseAdvancedHuntingSection(int repeat)
 
 	EnterCriticalSectionPretty(&G->mCriticalSection);
 	G->advanced_hunting_enabled = enabled;
-	g_advanced_hunting_configured.store(enabled, std::memory_order_release);
+	g_advanced_hunting_configured.store(enabled);
 	advanced_hunting.Reset();
-	g_advanced_hunting_active.store(false, std::memory_order_release);
+	g_advanced_hunting_active.store(false);
 	advanced_hunting.Configure(default_scope, verbose, max_contexts, lifetime_frames);
 	LeaveCriticalSection(&G->mCriticalSection);
 	if (!enabled)

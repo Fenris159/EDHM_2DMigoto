@@ -699,7 +699,7 @@ struct Globals
 	      upscaling_command_list_using_explicit_bb_flip(false), bb_is_upscaling_bb(false),
 	      implicit_post_checktextureoverride_used(false),
 
-	      marking_mode(MarkingMode::INVALID), marking_actions(MarkingAction::INVALID), SCISSOR_DISABLE(0),
+	      marking_mode(MarkingMode::INVALID), marking_actions(MarkingAction::INVALID), SCISSOR_DISABLE(false),
 
 	      load_library_redirect(2), enable_hooks(EnableHooks::INVALID), enable_create_device(0),
 	      enable_platform_update(true), gInitialized(false), bIntendedTargetExe(false), gReloadConfigPending(false),

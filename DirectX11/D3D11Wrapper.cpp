@@ -12,6 +12,7 @@
 
 #include <locale>
 #include <chrono>
+#include <memory>
 #include <thread>
 #include <vector>
 #include <windows.graphics.directx.direct3d11.interop.h>
@@ -615,10 +616,11 @@ static HackerDevice *wrap_d3d11_device_and_context(ID3D11Device **ppDevice, ID3D
 	HackerDevice *deviceWrap = nullptr;
 	if (origDevice1 != nullptr)
 	{
-		deviceWrap = new HackerDevice(origDevice1, nullptr);
-
+		auto wrapper = std::make_unique<HackerDevice>(origDevice1, nullptr);
 		if (G->enable_hooks & EnableHooks::DEVICE)
-			deviceWrap->HookDevice();
+			wrapper->HookDevice();
+		// The initial COM reference controls the lifetime after hook installation.
+		deviceWrap = wrapper.release();
 		if (ppDevice && !deviceWrap->IsHooked())
 			*ppDevice = deviceWrap;
 		LogInfo("  HackerDevice %p created to wrap %p\n", deviceWrap, origDevice1);

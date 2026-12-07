@@ -1715,8 +1715,7 @@ STDMETHODIMP HackerDevice::CreateUnorderedAccessView(THIS_
 	// Reading or writing it for a texture UAV would silently reinterpret and
 	// corrupt unrelated descriptor fields (e.g. Texture2D.MipSlice), so the
 	// element-count override must only ever run for genuine buffer UAVs.
-	if (G->has_override_num_elements.load(std::memory_order_acquire) && pDesc && pResource &&
-	    pDesc->ViewDimension == D3D11_UAV_DIMENSION_BUFFER)
+	if (G->has_override_num_elements.load() && pDesc && pResource && pDesc->ViewDimension == D3D11_UAV_DIMENSION_BUFFER)
 	{
 		D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
 		pResource->GetType(&dimension);
@@ -2269,7 +2268,7 @@ static void RegisterCreatedResource(ID3D11Resource *resource, D3D11_RESOURCE_DIM
 	}
 	ReleaseSRWLockExclusive(&G->mResourcesLock);
 
-	if ((G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured.load(std::memory_order_acquire)) && pDesc)
+	if ((G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured.load()) && pDesc)
 	{
 		EnterCriticalSectionPretty(&G->mCriticalSection);
 		G->mResourceInfo[hash] = *pDesc;

@@ -192,28 +192,27 @@ bool Overlay::EnsureInitialized()
 
 		Microsoft::WRL::ComPtr<ID3D11Texture2D> whiteTexture;
 		HRESULT hr = mOrigDevice->CreateTexture2D(&whiteDesc, &whiteInit, whiteTexture.GetAddressOf());
-		if (FAILED(hr))
-			throw std::runtime_error("CreateTexture2D failed for overlay white texture");
-
-		hr = mOrigDevice->CreateShaderResourceView(whiteTexture.Get(), nullptr,
-		                                           mWhiteTextureSRV.ReleaseAndGetAddressOf());
-		if (FAILED(hr))
-			throw std::runtime_error("CreateShaderResourceView failed for overlay white texture");
-
-		mInitialized = true;
-		return true;
+		if (SUCCEEDED(hr))
+			hr = mOrigDevice->CreateShaderResourceView(whiteTexture.Get(), nullptr,
+			                                           mWhiteTextureSRV.ReleaseAndGetAddressOf());
+		if (SUCCEEDED(hr))
+		{
+			mInitialized = true;
+			return true;
+		}
+		LogInfo("  *** Failed to create the overlay white texture or its view (HRESULT 0x%08lx).\n", hr);
 	}
-	catch (...)
+	catch (const std::exception &)
 	{
 		LogInfo("  *** Failed to initialize Overlay resources. Exception caught.\n");
-		mWhiteTextureSRV.Reset();
-		mSpriteBatch.reset();
-		mFontProfiling.reset();
-		mFontNotifications.reset();
-		mFont.reset();
-		mInitFailed = true;
-		return false;
 	}
+	mWhiteTextureSRV.Reset();
+	mSpriteBatch.reset();
+	mFontProfiling.reset();
+	mFontNotifications.reset();
+	mFont.reset();
+	mInitFailed = true;
+	return false;
 }
 
 Overlay::~Overlay()
@@ -955,7 +954,7 @@ void Overlay::DrawNotices(float *y)
 		}
 	}
 
-	has_notice.store(any_notice, std::memory_order_release);
+	has_notice.store(any_notice);
 	LeaveCriticalSection(&notices.lock);
 }
 
@@ -989,7 +988,7 @@ void Overlay::DrawOverlay(void)
 {
 	Profiling::State profiling_state{};
 	HRESULT hr;
-	const bool notice_pending = has_notice.load(std::memory_order_acquire);
+	const bool notice_pending = has_notice.load();
 
 	if (G->hunting != HUNTING_MODE_ENABLED && !notice_pending && Profiling::mode == Profiling::Mode::NONE)
 		return;
@@ -1072,7 +1071,7 @@ void ClearNotices()
 		notices.notices[level].clear();
 
 	notice_cleared_frame = G->frame_no;
-	has_notice.store(false, std::memory_order_release);
+	has_notice.store(false);
 
 	LeaveCriticalSection(&notices.lock);
 }
@@ -1099,7 +1098,7 @@ void LogOverlayW(LogLevel level, const wchar_t *fmt, ...)
 	EnterCriticalSectionPretty(&notices.lock);
 
 	notices.notices[level].emplace_back(msg);
-	has_notice.store(true, std::memory_order_release);
+	has_notice.store(true);
 
 	LeaveCriticalSection(&notices.lock);
 
@@ -1137,7 +1136,7 @@ void LogOverlay(LogLevel level, const char *fmt, ...)
 		EnterCriticalSectionPretty(&notices.lock);
 
 		notices.notices[level].emplace_back(wmsg);
-		has_notice.store(true, std::memory_order_release);
+		has_notice.store(true);
 
 		LeaveCriticalSection(&notices.lock);
 	}

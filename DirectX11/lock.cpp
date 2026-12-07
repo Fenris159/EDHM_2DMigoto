@@ -396,7 +396,7 @@ static void EnterCriticalSectionHook(CRITICAL_SECTION *lock)
 
 void _EnterCriticalSectionPretty(CRITICAL_SECTION *lock, const char *function, int line)
 {
-	if (!g_lock_dependency_checks_enabled.load(std::memory_order_acquire))
+	if (!g_lock_dependency_checks_enabled.load())
 		return EnterCriticalSection(lock);
 
 	// Protect against reentrancy:
@@ -528,7 +528,7 @@ void enable_lock_dependency_checks()
 	HMODULE mod_handle;
 	MODULEINFO mod_info;
 
-	if (g_lock_dependency_checks_enabled.exchange(true, std::memory_order_acq_rel))
+	if (g_lock_dependency_checks_enabled.exchange(true))
 		return;
 
 	InitializeCriticalSectionPretty(&graph_lock);

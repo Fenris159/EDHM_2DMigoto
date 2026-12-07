@@ -742,7 +742,7 @@ class CustomResourcePool
 	void ResetElements();
 	void ResetPool(bool reset_elements = true);
 
-  protected:
+  private:
 	friend class PoolPreviewOverlay;
 
 	virtual CustomResource *AllocateElementResource(size_t pool_index, const wstring &resource_id);
@@ -760,7 +760,6 @@ class CustomResourcePool
 	size_t last_replacement_index = 0; // Ring pointer for FIFO eviction
 	unsigned last_expiration_run = UINT32_MAX;
 
-  private:
 	void InitializeResource(size_t pool_index);
 	void InitializeVariable(size_t pool_index);
 

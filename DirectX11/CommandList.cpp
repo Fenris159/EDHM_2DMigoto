@@ -550,7 +550,7 @@ void RefreshRuntimeFeatureFlags()
 		clear_hooks |= Globals::CLEAR_HOOK_UAV_UINT;
 	if (has_commands(G->clear_uav_float_command_list) || has_commands(G->post_clear_uav_float_command_list))
 		clear_hooks |= Globals::CLEAR_HOOK_UAV_FLOAT;
-	G->active_clear_hooks.store(clear_hooks, std::memory_order_release);
+	G->active_clear_hooks.store(clear_hooks);
 
 	bool has_byte_width = false;
 	bool has_num_elements = false;
@@ -577,11 +577,11 @@ void RefreshRuntimeFeatureFlags()
 		if (fuzzy && fuzzy->texture_override)
 			inspect(*fuzzy->texture_override);
 	}
-	G->has_override_byte_width.store(has_byte_width, std::memory_order_release);
-	G->has_override_num_elements.store(has_num_elements, std::memory_order_release);
-	G->has_expand_region_copy.store(has_expand_region, std::memory_order_release);
-	G->has_deny_cpu_read.store(has_deny_cpu, std::memory_order_release);
-	G->shader_regex_epoch.fetch_add(1, std::memory_order_release);
+	G->has_override_byte_width.store(has_byte_width);
+	G->has_override_num_elements.store(has_num_elements);
+	G->has_expand_region_copy.store(has_expand_region);
+	G->has_deny_cpu_read.store(has_deny_cpu);
+	G->shader_regex_epoch.fetch_add(1);
 }
 
 void optimise_command_lists(HackerDevice *device)
@@ -2210,9 +2210,9 @@ bool CustomShader::compile(char type, wchar_t *filename, const wstring *wname [[
 	found = false;
 	if (!namespace_path->empty() && GetActiveConfigDirectory(wpath, ARRAYSIZE(wpath)))
 	{
-		const size_t base_len = wcslen(wpath);
+		const size_t base_len = wcsnlen_s(wpath, ARRAYSIZE(wpath));
 		const size_t ns_len = namespace_path->size();
-		const size_t file_len = wcslen(filename);
+		const size_t file_len = wcsnlen_s(filename, ARRAYSIZE(wpath));
 		if (ns_len < ARRAYSIZE(wpath) - base_len && file_len < ARRAYSIZE(wpath) - base_len - ns_len)
 		{
 			wmemcpy(wpath + base_len, namespace_path->c_str(), ns_len);
@@ -2228,8 +2228,8 @@ bool CustomShader::compile(char type, wchar_t *filename, const wstring *wname [[
 			LogOverlay(LOG_DIRE, "CustomShader::compile: GetActiveConfigDirectory failed\n");
 			goto err;
 		}
-		const size_t base_len = wcslen(wpath);
-		const size_t file_len = wcslen(filename);
+		const size_t base_len = wcsnlen_s(wpath, ARRAYSIZE(wpath));
+		const size_t file_len = wcsnlen_s(filename, ARRAYSIZE(wpath));
 		if (file_len >= ARRAYSIZE(wpath) - base_len)
 		{
 			LogOverlayW(LOG_WARNING, L"Shader path exceeds MAX_PATH: %ls%ls\n", wpath, filename);
@@ -10255,6 +10255,14 @@ static bool IsConversionToStructuredBufferRequired(ID3D11View *view, UINT stride
 	                        D3D11_BIND_UNORDERED_ACCESS));
 }
 
+static ResourceCopyTargetType CopyDestinationType(const ResourceCopyTarget *dst,
+                                                  const ResolvedCopyDestination *resolved_dst)
+{
+	if (resolved_dst)
+		return resolved_dst->type;
+	return dst ? dst->type : ResourceCopyTargetType::INVALID;
+}
+
 static ID3D11Buffer *RecreateCompatibleBuffer(wstring *ini_line,
                                               ResourceCopyTarget *src,                     // May be nullptr
                                               ResourceCopyTarget *dst,                     // May be nullptr
@@ -10280,9 +10288,7 @@ static ID3D11Buffer *RecreateCompatibleBuffer(wstring *ini_line,
 	if (!(new_desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS)))
 		new_desc.MiscFlags &= ~D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
 
-	const ResourceCopyTargetType dst_type =
-	    resolved_dst ? resolved_dst->type : (dst ? dst->type : ResourceCopyTargetType::INVALID);
-	if (dst_type == ResourceCopyTargetType::CPU)
+	if (CopyDestinationType(dst, resolved_dst) == ResourceCopyTargetType::CPU)
 	{
 		new_desc.Usage = D3D11_USAGE_STAGING;
 		new_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -10493,9 +10499,7 @@ static ResourceType *RecreateCompatibleTexture(wstring *ini_line,
 	src_resource->GetDesc(&new_desc);
 	new_desc.BindFlags = bind_flags;
 
-	const ResourceCopyTargetType dst_type =
-	    resolved_dst ? resolved_dst->type : (dst ? dst->type : ResourceCopyTargetType::INVALID);
-	if (dst_type == ResourceCopyTargetType::CPU)
+	if (CopyDestinationType(dst, resolved_dst) == ResourceCopyTargetType::CPU)
 	{
 		new_desc.Usage = D3D11_USAGE_STAGING;
 		new_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -11001,8 +11005,9 @@ void ResourceCopyOperation::CopyResourceToDestination(CommandListState *state,
 
 		// View builders take an exclusive buffer extent; copy helpers take a
 		// byte count. A copied region starts at zero in its new buffer.
-		const UINT copy_extent =
-		    buf_dst_size ? buf_dst_size : (region_size ? region_offset + region_size : buf_src_size);
+		UINT copy_extent = buf_dst_size;
+		if (copy_extent == 0)
+			copy_extent = region_size ? region_offset + region_size : buf_src_size;
 		const ResourceViewRequest copy_view_request = ResourceViewRequest::FromExclusiveExtent(
 		    effective_target, stride, offset, copy_extent, format, raw_mode, allow_cache, false);
 		if (dst_custom_resource)

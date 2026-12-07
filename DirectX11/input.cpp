@@ -148,6 +148,11 @@ struct DispatchVkCache
 		current = this;
 	}
 
+	DispatchVkCache(const DispatchVkCache &) = delete;
+	DispatchVkCache &operator=(const DispatchVkCache &) = delete;
+	DispatchVkCache(DispatchVkCache &&) = delete;
+	DispatchVkCache &operator=(DispatchVkCache &&) = delete;
+
 	~DispatchVkCache()
 	{
 		current = prev;

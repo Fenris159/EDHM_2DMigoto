@@ -1252,8 +1252,7 @@ out_unlock:
 
 bool MapTrackResourceHashUpdate(ID3D11Resource *pResource, UINT Subresource)
 {
-	if ((G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured.load(std::memory_order_acquire)) &&
-	    G->track_texture_updates != 2)
+	if ((G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured.load()) && G->track_texture_updates != 2)
 	{ // Track contamination whenever hunting is active or toggleable
 		MarkResourceHashContaminated(pResource, Subresource, nullptr, 0, 'M', 0, 0, 0, nullptr);
 	}

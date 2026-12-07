@@ -1091,17 +1091,17 @@ static std::vector<UINT64> g_pending_shader_regex_unlinks;
 
 void ClearPendingShaderRegexUnlinks()
 {
-	if (!g_has_pending_shader_regex_unlinks.load(std::memory_order_acquire))
+	if (!g_has_pending_shader_regex_unlinks.load())
 		return;
 	EnterCriticalSectionPretty(&G->mCriticalSection);
 	g_pending_shader_regex_unlinks.clear();
-	g_has_pending_shader_regex_unlinks.store(false, std::memory_order_release);
+	g_has_pending_shader_regex_unlinks.store(false);
 	LeaveCriticalSection(&G->mCriticalSection);
 }
 
 void ProcessPendingShaderRegexUnlinks()
 {
-	if (!g_has_pending_shader_regex_unlinks.load(std::memory_order_acquire))
+	if (!g_has_pending_shader_regex_unlinks.load())
 		return;
 
 	// Mutating ShaderOverride command vectors requires exclusive configuration
@@ -1115,7 +1115,7 @@ void ProcessPendingShaderRegexUnlinks()
 	std::vector<UINT64> hashes;
 	EnterCriticalSectionPretty(&G->mCriticalSection);
 	hashes.swap(g_pending_shader_regex_unlinks);
-	g_has_pending_shader_regex_unlinks.store(false, std::memory_order_release);
+	g_has_pending_shader_regex_unlinks.store(false);
 	LeaveCriticalSection(&G->mCriticalSection);
 
 	for (UINT64 hash : hashes)
@@ -1215,7 +1215,7 @@ static void CopyToFixes(UINT64 hash, HackerDevice *device)
 		// ConfigurationWriteLock rather than mutating command vectors while input
 		// handling holds a shared configuration read lock (or runs reentrantly).
 		g_pending_shader_regex_unlinks.push_back(hash);
-		g_has_pending_shader_regex_unlinks.store(true, std::memory_order_release);
+		g_has_pending_shader_regex_unlinks.store(true);
 		LogOverlay(LOG_INFO, "> successfully copied Marked shader to ShaderFixes\n");
 	}
 	else
@@ -1269,7 +1269,7 @@ static void RevertMissingShaders()
 	}
 
 	if (reverted)
-		G->shader_regex_epoch.fetch_add(1, std::memory_order_release);
+		G->shader_regex_epoch.fetch_add(1);
 }
 
 // Now that we are adding ASM files to the mix, we need to decide who gets precedence.
@@ -2171,7 +2171,7 @@ void ParseHuntingSection()
 	SetAdvancedHuntingConfigured(false);
 	G->hunting = GetIniInt(L"Hunting", L"hunting", 0, nullptr);
 	const bool hunting_configured = (G->hunting != HUNTING_MODE_DISABLED);
-	G->hunting_configured.store(hunting_configured, std::memory_order_release);
+	G->hunting_configured.store(hunting_configured);
 	if (hunting_configured)
 		BackfillResourceInfoFromLiveResources();
 

@@ -57,8 +57,7 @@ HackerContext *HackerContextFactory(ID3D11Device1 *pDevice1, ID3D11DeviceContext
 	// because frame analysis resource dumping still has some dependencies
 	// on stat collection), so G->hunting is already a pre-requisite for
 	// frame analysis:
-	if (G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured.load(std::memory_order_acquire) ||
-	    G->frame_analysis_registered || gLogDebug)
+	if (G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured.load() || G->frame_analysis_registered || gLogDebug)
 	{
 		LogInfo("  Creating FrameAnalysisContext\n");
 		return new FrameAnalysisContext(pDevice1, pContext1);
@@ -798,7 +797,7 @@ void HackerContext::DeferredShaderReplacementBeforeDraw()
 	if (shader_regex_groups.empty())
 		return;
 
-	const uint64_t epoch = G->shader_regex_epoch.load(std::memory_order_acquire);
+	const uint64_t epoch = G->shader_regex_epoch.load();
 	if (mDeferredShaderCheckEpoch != epoch)
 	{
 		mDeferredShaderCheckEpoch = epoch;
@@ -849,7 +848,7 @@ void HackerContext::DeferredShaderReplacementBeforeDispatch()
 	if (shader_regex_groups.empty() || !mCurrentComputeShaderHandle)
 		return;
 
-	const uint64_t epoch = G->shader_regex_epoch.load(std::memory_order_acquire);
+	const uint64_t epoch = G->shader_regex_epoch.load();
 	if (mDeferredShaderCheckEpoch != epoch)
 	{
 		mDeferredShaderCheckEpoch = epoch;
@@ -1550,7 +1549,7 @@ bool HackerContext::MapDenyCPURead(ID3D11Resource *pResource, UINT Subresource, 
 
 	// Currently only replacing first subresource to simplify map type, and
 	// only on read access as it is unclear how to handle a read/write access.
-	if (Subresource != 0 || !G->has_deny_cpu_read.load(std::memory_order_acquire) || G->mTextureOverrideMap.empty())
+	if (Subresource != 0 || !G->has_deny_cpu_read.load() || G->mTextureOverrideMap.empty())
 		return false;
 
 	EnterCriticalSectionPretty(&G->mCriticalSection);
@@ -1607,9 +1606,8 @@ void HackerContext::TrackAndDivertMap(HRESULT map_hr, ID3D11Resource *pResource,
 	if (FAILED(map_hr) || !pResource || !pMappedResource || !pMappedResource->pData)
 		goto out_profile;
 
-	if (!G->track_region_hashes && G->track_texture_updates != 1 &&
-	    !G->has_deny_cpu_read.load(std::memory_order_acquire) &&
-	    !(G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured.load(std::memory_order_acquire)))
+	if (!G->track_region_hashes && G->track_texture_updates != 1 && !G->has_deny_cpu_read.load() &&
+	    !(G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured.load()))
 		goto out_profile;
 
 	switch (MapType)
@@ -2172,7 +2170,7 @@ bool HackerContext::ExpandRegionCopy(ID3D11Resource *pDstResource, UINT DstX, UI
 	uint32_t dstHash;
 	TextureOverrideMap::iterator i;
 
-	if (!G->has_expand_region_copy.load(std::memory_order_acquire) || !pSrcResource || !pDstResource || !pSrcBox)
+	if (!G->has_expand_region_copy.load() || !pSrcResource || !pDstResource || !pSrcBox)
 		return false;
 
 	pSrcResource->GetType(&srcDim);
@@ -2300,8 +2298,7 @@ HackerContext::CopySubresourceRegion(THIS_
 	D3D11_BOX replaceSrcBox;
 	UINT replaceDstX = DstX;
 
-	if ((G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured.load(std::memory_order_acquire)) &&
-	    G->track_texture_updates != 2)
+	if ((G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured.load()) && G->track_texture_updates != 2)
 	{ // Track contamination whenever hunting is active or toggleable
 		MarkResourceHashContaminated(pDstResource, DstSubresource, pSrcResource, SrcSubresource, 'S', DstX, DstY, DstZ,
 		                             pSrcBox);
@@ -2334,8 +2331,7 @@ HackerContext::CopyResource(THIS_
                             /* [annotation] */
                             __in ID3D11Resource *pSrcResource)
 {
-	if ((G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured.load(std::memory_order_acquire)) &&
-	    G->track_texture_updates != 2)
+	if ((G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured.load()) && G->track_texture_updates != 2)
 	{ // Track contamination whenever hunting is active or toggleable
 		MarkResourceHashContaminated(pDstResource, 0, pSrcResource, 0, 'C', 0, 0, 0, nullptr);
 	}
@@ -2345,7 +2341,7 @@ HackerContext::CopyResource(THIS_
 		ClearResourceRegionHashCache(pDstResource);
 	}
 
-	if (G->has_override_byte_width.load(std::memory_order_acquire))
+	if (G->has_override_byte_width.load())
 	{
 		TextureOverrideMatches matches;
 		find_texture_overrides_for_resource(pDstResource, &matches, nullptr);
@@ -2407,8 +2403,7 @@ HackerContext::UpdateSubresource(THIS_
                                  /* [annotation] */
                                  __in UINT SrcDepthPitch)
 {
-	if ((G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured.load(std::memory_order_acquire)) &&
-	    G->track_texture_updates != 2)
+	if ((G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured.load()) && G->track_texture_updates != 2)
 	{ // Track contamination whenever hunting is active or toggleable
 		MarkResourceHashContaminated(pDstResource, DstSubresource, nullptr, 0, 'U', 0, 0, 0, nullptr);
 	}
@@ -2449,7 +2444,7 @@ HackerContext::ClearUnorderedAccessViewUint(THIS_
                                             /* [annotation] */
                                             __in const UINT Values[4])
 {
-	if ((G->active_clear_hooks.load(std::memory_order_acquire) & Globals::CLEAR_HOOK_UAV_UINT) == 0)
+	if ((G->active_clear_hooks.load() & Globals::CLEAR_HOOK_UAV_UINT) == 0)
 	{
 		mOrigContext1->ClearUnorderedAccessViewUint(pUnorderedAccessView, Values);
 		return;
@@ -2467,7 +2462,7 @@ HackerContext::ClearUnorderedAccessViewFloat(THIS_
                                              /* [annotation] */
                                              __in const FLOAT Values[4])
 {
-	if ((G->active_clear_hooks.load(std::memory_order_acquire) & Globals::CLEAR_HOOK_UAV_FLOAT) == 0)
+	if ((G->active_clear_hooks.load() & Globals::CLEAR_HOOK_UAV_FLOAT) == 0)
 	{
 		mOrigContext1->ClearUnorderedAccessViewFloat(pUnorderedAccessView, Values);
 		return;
@@ -2489,7 +2484,7 @@ HackerContext::ClearDepthStencilView(THIS_
                                      /* [annotation] */
                                      __in UINT8 Stencil)
 {
-	if ((G->active_clear_hooks.load(std::memory_order_acquire) & Globals::CLEAR_HOOK_DSV) == 0)
+	if ((G->active_clear_hooks.load() & Globals::CLEAR_HOOK_DSV) == 0)
 	{
 		mOrigContext1->ClearDepthStencilView(pDepthStencilView, ClearFlags, Depth, Stencil);
 		return;
@@ -3925,7 +3920,7 @@ HackerContext::ClearRenderTargetView(THIS_
                                      /* [annotation] */
                                      __in const FLOAT ColorRGBA[4])
 {
-	if ((G->active_clear_hooks.load(std::memory_order_acquire) & Globals::CLEAR_HOOK_RTV) == 0)
+	if ((G->active_clear_hooks.load() & Globals::CLEAR_HOOK_RTV) == 0)
 	{
 		mOrigContext1->ClearRenderTargetView(pRenderTargetView, ColorRGBA);
 		return;
