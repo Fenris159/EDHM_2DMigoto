@@ -557,9 +557,15 @@ typedef unordered_map<uint32_t, pair<ID3D11Resource *, ID3D11Device *>> Resource
 class ResourcePool
 {
   public:
+	SRWLOCK lock = SRWLOCK_INIT;
 	ResourcePoolCache cache;
 
+	ResourcePool() = default;
 	~ResourcePool();
+	ResourcePool(const ResourcePool &) = delete;
+	ResourcePool &operator=(const ResourcePool &) = delete;
+	ResourcePool(ResourcePool &&) = delete;
+	ResourcePool &operator=(ResourcePool &&) = delete;
 
 	void emplace(uint32_t hash, ID3D11Resource *resource, ID3D11Device *device);
 };
@@ -736,7 +742,7 @@ class CustomResourcePool
 	void ResetElements();
 	void ResetPool(bool reset_elements = true);
 
-  protected:
+  private:
 	friend class PoolPreviewOverlay;
 
 	virtual CustomResource *AllocateElementResource(size_t pool_index, const wstring &resource_id);
@@ -754,7 +760,6 @@ class CustomResourcePool
 	size_t last_replacement_index = 0; // Ring pointer for FIFO eviction
 	unsigned last_expiration_run = UINT32_MAX;
 
-  private:
 	void InitializeResource(size_t pool_index);
 	void InitializeVariable(size_t pool_index);
 
@@ -1736,6 +1741,7 @@ bool ParseCommandListFlowControl(const wchar_t *section, const wstring *line, Co
                                  CommandList *post_command_list, const wstring *ini_namespace);
 std::shared_ptr<RunLinkedCommandList> LinkCommandLists(CommandList *dst, CommandList *link, const wstring *ini_line);
 void optimise_command_lists(HackerDevice *device);
+void RefreshRuntimeFeatureFlags();
 bool parse_command_list_var_name(const wstring &name, const wstring *ini_namespace, CommandListVariable **target);
 bool valid_variable_name(const wstring &name);
 

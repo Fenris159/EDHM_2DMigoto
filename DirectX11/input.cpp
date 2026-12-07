@@ -1,6 +1,9 @@
 #include "Input.h"
 
 #include <Xinput.h>
+#include <algorithm>
+#include <array>
+#include <cstring>
 #include <vector>
 
 #include "log.h"
@@ -129,6 +132,35 @@ VKInputButton::VKInputButton(const wchar_t *keyName) : invert(false)
 		throw keyParseError;
 }
 
+// Per-dispatch cache of GetAsyncKeyState(vkey) < 0 so shared keys (especially
+// NO_CTRL/NO_ALT/NO_SHIFT/NO_LWIN/NO_RWIN from no_modifiers) are only queried
+// from the OS once per Present frame instead of once per binding.
+struct DispatchVkCache
+{
+	std::array<int8_t, 256> states{};
+	DispatchVkCache *prev;
+
+	static thread_local DispatchVkCache *current;
+
+	DispatchVkCache() : prev(current)
+	{
+		states.fill(-1);
+		current = this;
+	}
+
+	DispatchVkCache(const DispatchVkCache &) = delete;
+	DispatchVkCache &operator=(const DispatchVkCache &) = delete;
+	DispatchVkCache(DispatchVkCache &&) = delete;
+	DispatchVkCache &operator=(DispatchVkCache &&) = delete;
+
+	~DispatchVkCache()
+	{
+		current = prev;
+	}
+};
+
+thread_local DispatchVkCache *DispatchVkCache::current = nullptr;
+
 // The check for < 0 is a little odd.  The reason to use this form is because
 // the call can also set the low bit in different situations that can theoretically
 // result in non-zero, but top bit not set. This form ensures we only test the
@@ -136,7 +168,19 @@ VKInputButton::VKInputButton(const wchar_t *keyName) : invert(false)
 
 bool VKInputButton::CheckState()
 {
-	return ((GetAsyncKeyState(vkey) < 0) ^ invert);
+	bool down;
+	if (DispatchVkCache::current && vkey >= 0 && vkey < 256)
+	{
+		int8_t &cached = DispatchVkCache::current->states[static_cast<size_t>(vkey)];
+		if (cached < 0)
+			cached = (GetAsyncKeyState(vkey) < 0) ? 1 : 0;
+		down = (cached != 0);
+	}
+	else
+	{
+		down = (GetAsyncKeyState(vkey) < 0);
+	}
+	return (down ^ invert);
 }
 
 // -----------------------------------------------------------------------------
@@ -315,15 +359,23 @@ XInputButton::XInputButton(const wchar_t *keyName)
 	if (button)
 		return;
 
-	if (!_wcsnicmp(keyName, L"LEFT_TRIGGER", 11))
+	constexpr wchar_t kLeftTrigger[] = L"LEFT_TRIGGER";
+	constexpr size_t kLeftTriggerLen = _countof(kLeftTrigger) - 1;
+	constexpr wchar_t kRightTrigger[] = L"RIGHT_TRIGGER";
+	constexpr size_t kRightTriggerLen = _countof(kRightTrigger) - 1;
+
+	if (!_wcsnicmp(keyName, kLeftTrigger, kLeftTriggerLen) &&
+	    (keyName[kLeftTriggerLen] == L'\0' || keyName[kLeftTriggerLen] == L' ' || keyName[kLeftTriggerLen] == L'>'))
 	{
 		trigger = &left_trigger;
-		keyName += 12;
+		keyName += kLeftTriggerLen;
 	}
-	else if (!_wcsnicmp(keyName, L"RIGHT_TRIGGER", 12))
+	else if (!_wcsnicmp(keyName, kRightTrigger, kRightTriggerLen) &&
+	         (keyName[kRightTriggerLen] == L'\0' || keyName[kRightTriggerLen] == L' ' ||
+	          keyName[kRightTriggerLen] == L'>'))
 	{
 		trigger = &right_trigger;
-		keyName += 13;
+		keyName += kRightTriggerLen;
 	}
 	else
 		throw keyParseError;
@@ -339,7 +391,14 @@ XInputButton::XInputButton(const wchar_t *keyName)
 		threshold = _wtoi(keyName);
 	}
 
-	*trigger = static_cast<BYTE>(min(threshold + 1, 255));
+	*trigger = static_cast<BYTE>((std::clamp)(threshold + 1, 1, 255));
+}
+
+uint8_t XInputButton::XInputControllerMask() const
+{
+	if (controller >= 0 && controller < 4)
+		return static_cast<uint8_t>(1u << controller);
+	return 0x0Fu;
 }
 
 bool XInputButton::CheckState()
@@ -420,6 +479,11 @@ InputButtonList::InputButtonList(const wchar_t *keyName)
 	if (buttons.empty())
 		throw keyParseError;
 
+	// Evaluate non-inverted trigger keys before inverted modifiers (such as
+	// no_modifiers -> NO_CTRL/NO_ALT/NO_SHIFT/NO_LWIN/NO_RWIN) so idle bindings
+	// short-circuit on their first unpressed trigger key.
+	std::stable_partition(buttons.begin(), buttons.end(), [](const InputButton *btn) { return !btn->IsInverted(); });
+
 	return;
 fail:
 	clear();
@@ -454,7 +518,16 @@ bool InputButtonList::CheckState()
 	return true;
 }
 
+uint8_t InputButtonList::XInputControllerMask() const
+{
+	uint8_t mask = 0;
+	for (const InputButton *btn : buttons)
+		mask |= btn->XInputControllerMask();
+	return mask;
+}
+
 static std::vector<class InputAction *> actions;
+static uint8_t registered_xinput_mask = 0;
 
 void RegisterKeyBinding(LPCWSTR iniKey, const wchar_t *keyName, shared_ptr<InputListener> listener, int auto_repeat,
                         int down_delay, int up_delay)
@@ -498,6 +571,7 @@ void RegisterKeyBinding(LPCWSTR iniKey, const wchar_t *keyName, shared_ptr<Input
 		action = new InputAction(button, listener);
 
 	LogInfoW(L"  %s=%s\n", iniKey, keyName);
+	registered_xinput_mask |= button->XInputControllerMask();
 	actions.push_back(action);
 }
 
@@ -522,6 +596,7 @@ void ClearKeyBindings()
 		delete *i;
 
 	actions.clear();
+	registered_xinput_mask = 0;
 }
 
 static bool IsAdditionalForegroundWindow(HWND hwnd)
@@ -556,35 +631,38 @@ static bool CheckForegroundWindow()
 
 bool DispatchInputEvents(HackerDevice *device)
 {
-	std::vector<class InputAction *>::iterator i;
-	class InputAction *action;
-	bool input_processed = false;
-	static time_t last_time = 0;
-	time_t now = time(nullptr);
-	int j;
-
 	if (!CheckForegroundWindow())
 		return false;
 
-	for (j = 0; j < 4; j++)
-	{
-		// Stagger polling controllers that were not connected last
-		// frame over four seconds to minimise performance impact,
-		// which has been observed to be extremely significant.
-		if (!XInputState[j].connected && ((now == last_time) || (now % 4 != j)))
-			continue;
+	if (actions.empty())
+		return false;
 
-		XInputState[j].connected = (_XInputGetState(j, &XInputState[j].state) == ERROR_SUCCESS);
+	if (registered_xinput_mask != 0)
+	{
+		static time_t last_time = 0;
+		const time_t now = time(nullptr);
+
+		for (int j = 0; j < 4; j++)
+		{
+			if ((registered_xinput_mask & (1u << j)) == 0)
+				continue;
+
+			// Stagger polling controllers that were not connected last
+			// frame over four seconds to minimise performance impact,
+			// which has been observed to be extremely significant.
+			if (!XInputState[j].connected && ((now == last_time) || (now % 4 != j)))
+				continue;
+
+			XInputState[j].connected = (_XInputGetState(j, &XInputState[j].state) == ERROR_SUCCESS);
+		}
+
+		last_time = now;
 	}
 
-	last_time = now;
-
-	for (i = actions.begin(); i != actions.end(); i++)
-	{
-		action = *i;
-
+	bool input_processed = false;
+	DispatchVkCache vk_cache;
+	for (InputAction *action : actions)
 		input_processed |= action->Dispatch(device);
-	}
 
 	return input_processed;
 }

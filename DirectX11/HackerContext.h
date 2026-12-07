@@ -34,11 +34,12 @@ struct DrawContext
 	ID3D11PixelShader *oldPixelShader;
 	ID3D11VertexShader *oldVertexShader;
 	CommandList *post_commands[5];
+	bool has_post_commands;
 	DrawCallInfo call_info;
 
 	DrawContext(DrawCall type, UINT VertexCount, UINT IndexCount, UINT InstanceCount, UINT FirstVertex, UINT FirstIndex,
 	            UINT FirstInstance, ID3D11Buffer **indirect_buffer, UINT args_offset)
-	    : oldVertexShader(nullptr), oldPixelShader(nullptr),
+	    : oldVertexShader(nullptr), oldPixelShader(nullptr), has_post_commands(false),
 	      call_info(type, VertexCount, IndexCount, InstanceCount, FirstVertex, FirstIndex, FirstInstance,
 		            indirect_buffer, args_offset)
 	{
@@ -133,9 +134,11 @@ class HackerContext : public ID3D11DeviceContext1
 	UINT mCurrentPSUAVStartSlot{};
 	UINT mCurrentPSNumUAVs{};
 
-	HackerInputLayout *mCurrentInputLayout;
-	HackerInputLayout *mOriginalInputLayout;
+	ID3D11InputLayout *mOriginalInputLayout;
 	HackerInputLayout *mOverrideInputLayout;
+	ID3D11InputLayout *mOverrideInputLayoutOrig;
+	uint8_t mDeferredShaderCheckMask{0};
+	uint64_t mDeferredShaderCheckEpoch{0};
 
 	// Used for deny_cpu_read, track_texture_updates and constant buffer matching
 	typedef std::unordered_map<ID3D11Resource *, MappedResourceInfo> MappedResources;
@@ -147,7 +150,6 @@ class HackerContext : public ID3D11DeviceContext1
 	FlatHashMap<UINT, ID3D11Buffer *> mReadbackBuffers = FlatHashMap<UINT, ID3D11Buffer *>(64);
 
 	// These private methods are utility routines for HackerContext.
-	void ClearCurrentInputLayout();
 	void ResetTrackedState();
 	void RefreshAdvancedHuntingPixelShaderResources(UINT StartSlot, UINT NumViews);
 	void RefreshAdvancedHuntingRenderTargets();
@@ -198,7 +200,8 @@ class HackerContext : public ID3D11DeviceContext1
 	// Templates to reduce duplicated code:
 	template <class ID3D11Shader,
 	          void (__stdcall ID3D11DeviceContext::*OrigSetShader)(
-	              THIS_ ID3D11Shader *pShader, ID3D11ClassInstance *const *ppClassInstances, UINT NumClassInstances)>
+	              THIS_ ID3D11Shader *pShader, ID3D11ClassInstance *const *ppClassInstances, UINT NumClassInstances),
+	          uint8_t StageBit>
 	STDMETHODIMP_(void)
 	SetShader(THIS_
 	              /* [annotation] */

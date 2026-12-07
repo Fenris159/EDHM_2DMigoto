@@ -12,6 +12,7 @@
 
 #include <locale>
 #include <chrono>
+#include <memory>
 #include <thread>
 #include <vector>
 #include <windows.graphics.directx.direct3d11.interop.h>
@@ -37,7 +38,7 @@ bool gLogDebug = false;
 // surface creation mode and released only after it has been restored. If the
 // creation mode is not being set it should still be taken around the actual
 // CreateXXX call.
-CRITICAL_SECTION resource_creation_mode_lock;
+// Removed dead NVAPI stereo resource_creation_mode_lock.
 
 // This function checks if 3DMigoto is running in the intended executable - it
 // is similar to verify_intended_target() that we use in DllMain to bail out of
@@ -239,8 +240,6 @@ static BOOL CALLBACK InitD311Once(PINIT_ONCE, PVOID, PVOID *)
 	UINT ret;
 
 	InitializeCriticalSectionPretty(&G->mCriticalSection);
-	InitializeCriticalSectionPretty(&G->mResourcesLock);
-	InitializeCriticalSectionPretty(&resource_creation_mode_lock);
 
 	InitializeDLL();
 
@@ -617,10 +616,11 @@ static HackerDevice *wrap_d3d11_device_and_context(ID3D11Device **ppDevice, ID3D
 	HackerDevice *deviceWrap = nullptr;
 	if (origDevice1 != nullptr)
 	{
-		deviceWrap = new HackerDevice(origDevice1, nullptr);
-
+		auto wrapper = std::make_unique<HackerDevice>(origDevice1, nullptr);
 		if (G->enable_hooks & EnableHooks::DEVICE)
-			deviceWrap->HookDevice();
+			wrapper->HookDevice();
+		// The initial COM reference controls the lifetime after hook installation.
+		deviceWrap = wrapper.release();
 		if (ppDevice && !deviceWrap->IsHooked())
 			*ppDevice = deviceWrap;
 		LogInfo("  HackerDevice %p created to wrap %p\n", deviceWrap, origDevice1);

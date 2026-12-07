@@ -434,6 +434,7 @@ struct Globals
 	MarkingAction marking_actions;
 
 	UINT hunting;
+	std::atomic<bool> hunting_configured{false};
 	int overlay_buffer_hash_lifetime;
 	bool fix_enabled;
 	bool config_reloadable;
@@ -484,8 +485,24 @@ struct Globals
 	CommandList post_clear_uav_uint_command_list;
 	CommandList constants_command_list;
 	CommandList post_constants_command_list;
+	enum ClearHookMask : uint32_t
+	{
+		CLEAR_HOOK_RTV = 1u << 0,
+		CLEAR_HOOK_DSV = 1u << 1,
+		CLEAR_HOOK_UAV_UINT = 1u << 2,
+		CLEAR_HOOK_UAV_FLOAT = 1u << 3,
+	};
+	std::atomic<uint32_t> active_clear_hooks{0};
+	std::atomic<uint64_t> shader_regex_epoch{1};
+	std::atomic<bool> has_override_byte_width{false};
+	std::atomic<bool> has_override_num_elements{false};
+	std::atomic<bool> has_expand_region_copy{false};
+	std::atomic<bool> has_deny_cpu_read{false};
 	bool constants_run;
-	unsigned frame_no;
+	// Atomic so Present can advance frame_no without taking mCriticalSection
+	// when context hunting is inactive while deferred-context hunting and
+	// command-list readers stay race-free.
+	std::atomic<unsigned> frame_no{0};
 	HWND hWnd; // To translate mouse coordinates to the window
 	bool hide_cursor;
 	bool cursor_upscaling_bypass;
@@ -611,7 +628,7 @@ struct Globals
 	// the potential to lead to a deadlock if the timing is unfortunate. //
 	//                                                                   //
 	///////////////////////////////////////////////////////////////////////
-	CRITICAL_SECTION mResourcesLock;
+	SRWLOCK mResourcesLock = SRWLOCK_INIT;
 	ResourceMap mResources;
 
 	std::unordered_map<ID3D11Asynchronous *, AsyncQueryType> mQueryTypes;
@@ -671,7 +688,7 @@ struct Globals
 
 	      iniParamsReserved(0),
 
-	      constants_run(false), frame_no(0), hWnd(nullptr), hide_cursor(false), cursor_upscaling_bypass(true),
+	      constants_run(false), hWnd(nullptr), hide_cursor(false), cursor_upscaling_bypass(true),
 	      check_foreground_window(false), wine_compat(-1), wine_compat_profile_applied(false),
 
 	      GAME_INTERNAL_WIDTH(
@@ -682,7 +699,7 @@ struct Globals
 	      upscaling_command_list_using_explicit_bb_flip(false), bb_is_upscaling_bb(false),
 	      implicit_post_checktextureoverride_used(false),
 
-	      marking_mode(MarkingMode::INVALID), marking_actions(MarkingAction::INVALID), SCISSOR_DISABLE(0),
+	      marking_mode(MarkingMode::INVALID), marking_actions(MarkingAction::INVALID), SCISSOR_DISABLE(false),
 
 	      load_library_redirect(2), enable_hooks(EnableHooks::INVALID), enable_create_device(0),
 	      enable_platform_update(true), gInitialized(false), bIntendedTargetExe(false), gReloadConfigPending(false),

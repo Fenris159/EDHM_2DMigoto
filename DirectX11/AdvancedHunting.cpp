@@ -1,6 +1,7 @@
 #include "AdvancedHunting.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 
 #include "globals.h"
@@ -13,6 +14,8 @@
 #include "log.h"
 
 static AdvancedHuntingState advanced_hunting;
+static std::atomic<bool> g_advanced_hunting_configured{false};
+static std::atomic<bool> g_advanced_hunting_active{false};
 
 const wchar_t *AdvancedHuntingScopeName(AdvancedHuntingScope scope)
 {
@@ -66,18 +69,20 @@ const wchar_t *AdvancedHuntingDrawTypeName(DrawCall type)
 
 bool AdvancedHuntingConfigured()
 {
-	EnterCriticalSectionPretty(&G->mCriticalSection);
-	const bool configured = G->advanced_hunting_enabled;
-	LeaveCriticalSection(&G->mCriticalSection);
-	return configured;
+	return g_advanced_hunting_configured.load();
 }
 
 bool AdvancedHuntingActive()
 {
+	return g_advanced_hunting_active.load();
+}
+
+void SetAdvancedHuntingConfigured(bool enabled)
+{
 	EnterCriticalSectionPretty(&G->mCriticalSection);
-	const bool active = advanced_hunting.Active();
+	G->advanced_hunting_enabled = enabled;
+	g_advanced_hunting_configured.store(enabled);
 	LeaveCriticalSection(&G->mCriticalSection);
-	return active;
 }
 
 bool GetAdvancedHuntingStateForDraw(UINT64 vertex_shader, UINT64 pixel_shader, AdvancedHuntingShaderStage *stage,
@@ -106,9 +111,14 @@ void NoteAdvancedHuntingDeferredContext()
 
 void AdvanceAdvancedHuntingFrame()
 {
+	if (!g_advanced_hunting_active.load())
+	{
+		G->frame_no.fetch_add(1);
+		return;
+	}
 	EnterCriticalSectionPretty(&G->mCriticalSection);
-	G->frame_no++;
-	advanced_hunting.AdvanceFrame(G->frame_no);
+	const unsigned next_frame = G->frame_no.fetch_add(1) + 1;
+	advanced_hunting.AdvanceFrame(next_frame);
 	LeaveCriticalSection(&G->mCriticalSection);
 }
 
@@ -116,6 +126,7 @@ void ResetAdvancedHunting()
 {
 	EnterCriticalSectionPretty(&G->mCriticalSection);
 	advanced_hunting.Reset();
+	g_advanced_hunting_active.store(false);
 	LeaveCriticalSection(&G->mCriticalSection);
 }
 
@@ -142,6 +153,7 @@ static void ToggleAdvancedHunting(HackerDevice *device, void *)
 	if (advanced_hunting.Active())
 	{
 		advanced_hunting.Reset();
+		g_advanced_hunting_active.store(false);
 		LeaveCriticalSection(&G->mCriticalSection);
 		LogOverlay(LOG_INFO, "> Returned to shader-level hunting\n");
 		return;
@@ -174,6 +186,7 @@ static void ToggleAdvancedHunting(HackerDevice *device, void *)
 
 	EnterCriticalSectionPretty(&G->mCriticalSection);
 	advanced_hunting.Enter(stage, hash, frame_no);
+	g_advanced_hunting_active.store(true);
 	LeaveCriticalSection(&G->mCriticalSection);
 	LogOverlay(LOG_INFO, "> Context hunting enabled for %S %016I64x\n", AdvancedHuntingStageName(stage), hash);
 }
@@ -314,7 +327,9 @@ void ParseAdvancedHuntingSection(int repeat)
 
 	EnterCriticalSectionPretty(&G->mCriticalSection);
 	G->advanced_hunting_enabled = enabled;
+	g_advanced_hunting_configured.store(enabled);
 	advanced_hunting.Reset();
+	g_advanced_hunting_active.store(false);
 	advanced_hunting.Configure(default_scope, verbose, max_contexts, lifetime_frames);
 	LeaveCriticalSection(&G->mCriticalSection);
 	if (!enabled)

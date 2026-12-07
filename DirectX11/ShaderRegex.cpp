@@ -28,9 +28,15 @@ static bool find_dcl_end(std::string *asm_text, size_t *dcl_end_pos)
 {
 	// Known limitation: Might be better to scan forwards
 
-	*dcl_end_pos = asm_text->rfind("\ndcl_");
-	*dcl_end_pos = asm_text->find("\n", *dcl_end_pos + 1);
+	const size_t last_dcl = asm_text->rfind("\ndcl_");
+	if (last_dcl == std::string::npos)
+	{
+		*dcl_end_pos = std::string::npos;
+		LogInfo("WARNING: Unable to locate end of shader declarations!\n");
+		return false;
+	}
 
+	*dcl_end_pos = asm_text->find("\n", last_dcl + 1);
 	if (*dcl_end_pos == std::string::npos)
 	{
 		LogInfo("WARNING: Unable to locate end of shader declarations!\n");
@@ -104,7 +110,8 @@ static bool update_dcl_temps(std::string *asm_text, size_t new_val)
 		dcl_temps += 11;
 		dcl_temps_end = asm_text->find("\n", dcl_temps);
 		LogInfo("Updating dcl_temps %Iu\n", new_val);
-		asm_text->replace(dcl_temps, dcl_temps_end - dcl_temps, std::to_string(new_val));
+		const size_t replace_len = dcl_temps_end == std::string::npos ? std::string::npos : (dcl_temps_end - dcl_temps);
+		asm_text->replace(dcl_temps, replace_len, std::to_string(new_val));
 		return true;
 	}
 
@@ -119,7 +126,47 @@ static bool update_dcl_temps(std::string *asm_text, size_t new_val)
 	return true;
 }
 
-ShaderRegexPattern::ShaderRegexPattern() : regex(nullptr), do_replace(false) {}
+struct ReusablePcre2MatchData
+{
+	pcre2_match_data *data = nullptr;
+	uint32_t capacity = 0;
+
+	ReusablePcre2MatchData() = default;
+	ReusablePcre2MatchData(const ReusablePcre2MatchData &) = delete;
+	ReusablePcre2MatchData &operator=(const ReusablePcre2MatchData &) = delete;
+	ReusablePcre2MatchData(ReusablePcre2MatchData &&) = delete;
+	ReusablePcre2MatchData &operator=(ReusablePcre2MatchData &&) = delete;
+
+	~ReusablePcre2MatchData()
+	{
+		if (data)
+			pcre2_match_data_free(data);
+	}
+
+	pcre2_match_data *Acquire(uint32_t needed_slots)
+	{
+		if (!data || capacity < needed_slots)
+		{
+			const uint32_t new_capacity = (std::max)(needed_slots, 32u);
+			pcre2_match_data *next = pcre2_match_data_create(new_capacity, nullptr);
+			if (!next)
+				return nullptr;
+			if (data)
+				pcre2_match_data_free(data);
+			data = next;
+			capacity = new_capacity;
+		}
+		return data;
+	}
+};
+
+static pcre2_match_data *AcquireThreadMatchData(uint32_t capture_count)
+{
+	thread_local ReusablePcre2MatchData cache;
+	return cache.Acquire(capture_count + 1);
+}
+
+ShaderRegexPattern::ShaderRegexPattern() : regex(nullptr), capture_count(0), do_replace(false) {}
 
 ShaderRegexPattern::~ShaderRegexPattern()
 {
@@ -127,10 +174,11 @@ ShaderRegexPattern::~ShaderRegexPattern()
 }
 
 ShaderRegexPattern::ShaderRegexPattern(ShaderRegexPattern &&other) noexcept
-    : regex(other.regex), replace(std::move(other.replace)), do_replace(other.do_replace),
-      named_capture_groups(std::move(other.named_capture_groups))
+    : regex(other.regex), capture_count(other.capture_count), replace(std::move(other.replace)),
+      do_replace(other.do_replace), named_capture_groups(std::move(other.named_capture_groups))
 {
 	other.regex = nullptr;
+	other.capture_count = 0;
 }
 
 ShaderRegexPattern &ShaderRegexPattern::operator=(ShaderRegexPattern &&other) noexcept
@@ -139,10 +187,12 @@ ShaderRegexPattern &ShaderRegexPattern::operator=(ShaderRegexPattern &&other) no
 	{
 		pcre2_code_free(regex);
 		regex = other.regex;
+		capture_count = other.capture_count;
 		replace = std::move(other.replace);
 		do_replace = other.do_replace;
 		named_capture_groups = std::move(other.named_capture_groups);
 		other.regex = nullptr;
+		other.capture_count = 0;
 	}
 	return *this;
 }
@@ -173,6 +223,7 @@ bool ShaderRegexPattern::compile(std::string *pattern)
 	// some cases pcre2 can fall back to using the slower interpreter
 	pcre2_jit_compile(regex, 0);
 
+	pcre2_pattern_info(regex, PCRE2_INFO_CAPTURECOUNT, &capture_count);
 	pcre2_pattern_info(regex, PCRE2_INFO_NAMECOUNT, &name_table_count);
 	pcre2_pattern_info(regex, PCRE2_INFO_NAMEENTRYSIZE, &name_table_entry_size);
 	pcre2_pattern_info(regex, PCRE2_INFO_NAMETABLE, static_cast<void *>(&name_table_result));
@@ -199,32 +250,26 @@ bool ShaderRegexPattern::named_group_overlaps(ShaderRegexTemps &other_set)
 
 bool ShaderRegexPattern::matches(std::string *asm_text) const
 {
-	pcre2_match_data *match_data = nullptr;
-	bool match = false;
-	int rc;
-
 	// Future work: Assign per-thread JIT stack if the default 32K turns out to be
 	// insufficient. Can probably store this in the context, as that is
 	// supposed to be per-thread, or use thread local storage.
 
-	match_data = pcre2_match_data_create_from_pattern(regex, nullptr);
+	pcre2_match_data *match_data = AcquireThreadMatchData(capture_count);
+	if (!match_data)
+		return false;
 
 	// Future work: Consider using pcre2_jit_match - doco claims 10% faster, but
 	// has less sanity checks. Future work: Use callback to confirm JIT was used
-	rc = pcre2_match(regex, (PCRE2_SPTR)asm_text->c_str(), asm_text->length(), 0, 0, match_data, nullptr);
+	const int rc = pcre2_match(regex, (PCRE2_SPTR)asm_text->c_str(), asm_text->length(), 0, 0, match_data, nullptr);
 	if (rc == PCRE2_ERROR_NOMATCH)
-		goto out_free;
+		return false;
 	if (rc < 0)
 	{
 		log_pcre2_error_nonl(rc, "  WARNING: regex match error");
-		goto out_free;
+		return false;
 	}
 
-	match = true;
-
-out_free:
-	pcre2_match_data_free(match_data);
-	return match;
+	return true;
 }
 
 static void replacement_search_and_replace(std::string &str, std::string *search, std::string *replace)
@@ -261,11 +306,8 @@ static void substitute_temp_regs(std::string &replacement, ShaderRegexTemps *tem
 
 bool ShaderRegexPattern::patch(std::string *asm_text, ShaderRegexTemps *temp_regs, unsigned dcl_temps) const
 {
-	pcre2_match_data *match_data = nullptr;
 	PCRE2_SIZE est_size, output_size;
 	std::string replace_copy;
-	PCRE2_UCHAR *buf = nullptr;
-	bool patch = false;
 	uint32_t options;
 	int rc;
 
@@ -285,13 +327,16 @@ bool ShaderRegexPattern::patch(std::string *asm_text, ShaderRegexTemps *temp_reg
 	// which needs extended substitution processing to be enabled:
 	options = PCRE2_SUBSTITUTE_EXTENDED;
 
-	match_data = pcre2_match_data_create_from_pattern(regex, nullptr);
+	pcre2_match_data *match_data = AcquireThreadMatchData(capture_count);
+	if (!match_data)
+		return false;
 
 	output_size = est_size = asm_text->length() + replace_copy.length() + 1024;
-	buf = new PCRE2_UCHAR[output_size];
+	std::string out(output_size, '\0');
 	rc = pcre2_substitute(regex, (PCRE2_SPTR)asm_text->c_str(), asm_text->length(), 0,
 	                      options | PCRE2_SUBSTITUTE_OVERFLOW_LENGTH, match_data, nullptr,
-	                      (PCRE2_SPTR)replace_copy.c_str(), replace_copy.length(), buf, &output_size);
+	                      (PCRE2_SPTR)replace_copy.c_str(), replace_copy.length(),
+	                      reinterpret_cast<PCRE2_UCHAR *>(&out[0]), &output_size);
 
 	if (rc == PCRE2_ERROR_NOMEMORY)
 	{
@@ -301,31 +346,24 @@ bool ShaderRegexPattern::patch(std::string *asm_text, ShaderRegexTemps *temp_reg
 		LogInfo("  NOTICE: You didn't inject a matrix inverse or two in assembly did you?\n");
 		LogInfo("  NOTICE: Once more, with passion!\n");
 
-		delete[] buf;
-		buf = new PCRE2_UCHAR[output_size];
-
+		out.resize(output_size);
 		rc = pcre2_substitute(regex, (PCRE2_SPTR)asm_text->c_str(), asm_text->length(), 0,
 		                      options, // No PCRE2_SUBSTITUTE_OVERFLOW_LENGTH this time
-		                      match_data, nullptr, (PCRE2_SPTR)replace_copy.c_str(), replace_copy.length(), buf,
-		                      &output_size);
+		                      match_data, nullptr, (PCRE2_SPTR)replace_copy.c_str(), replace_copy.length(),
+		                      reinterpret_cast<PCRE2_UCHAR *>(&out[0]), &output_size);
 	}
 
 	if (rc == 0)
-		goto out_free;
+		return false;
 	if (rc < 0)
 	{
 		log_pcre2_error_nonl(rc, "  WARNING: regex replace error");
-		goto out_free;
+		return false;
 	}
 
-	*asm_text = (char *)buf;
-	patch = true;
-
-out_free:
-	pcre2_match_data_free(match_data);
-	delete[] buf;
-
-	return patch;
+	out.resize(output_size);
+	*asm_text = std::move(out);
+	return true;
 }
 
 void ShaderRegexGroup::apply_regex_patterns(std::string *asm_text, bool *match, bool *patch)

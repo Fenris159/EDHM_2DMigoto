@@ -49,20 +49,16 @@ static inline void end(State *state, Profiling::Overhead *overhead)
 template <class T>
 static inline typename T::iterator lookup_map(T &map, typename T::key_type key, Profiling::Overhead *overhead)
 {
-	Profiling::State state;
+	if (Profiling::mode != Profiling::Mode::SUMMARY)
+		return map.find(key);
 
-	if (Profiling::mode == Profiling::Mode::SUMMARY)
-	{
-		overhead->count++;
-		Profiling::start(&state);
-	}
+	Profiling::State state;
+	overhead->count++;
+	Profiling::start(&state);
 	auto ret = map.find(key);
-	if (Profiling::mode == Profiling::Mode::SUMMARY)
-	{
-		Profiling::end(&state, overhead);
-		if (ret != map.end())
-			overhead->hits++;
-	}
+	Profiling::end(&state, overhead);
+	if (ret != map.end())
+		overhead->hits++;
 	return ret;
 }
 

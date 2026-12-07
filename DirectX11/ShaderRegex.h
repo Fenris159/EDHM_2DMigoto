@@ -34,6 +34,7 @@ class ShaderRegexPattern
 {
   public:
 	pcre2_code *regex;
+	uint32_t capture_count;
 	std::string replace;
 
 	bool do_replace;

@@ -88,8 +88,9 @@ void ResetCommandListParseRegistries()
 #define COMMAND_LIST_LOG(state, fmt, ...)                                                                              \
 	do                                                                                                                 \
 	{                                                                                                                  \
-		(state)->mHackerContext->FrameAnalysisLog("3DMigoto%*s " fmt, state->recursion + state->extra_indent, "",      \
-		                                          __VA_ARGS__);                                                        \
+		if (G->analyse_frame || gLogDebug)                                                                             \
+			(state)->mHackerContext->FrameAnalysisLog("3DMigoto%*s " fmt, (state)->recursion + (state)->extra_indent,  \
+			                                          "", __VA_ARGS__);                                                \
 	} while (0)
 
 #pragma region CommandListProfiling
@@ -235,10 +236,10 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 #pragma region InputLayoutOverride
 
 static void RealignInputLayoutOffsets(std::vector<D3D11_INPUT_ELEMENT_DESC> &elements, size_t modified_index,
-                                      UINT original_offset [[maybe_unused]], DXGI_FORMAT original_format,
-                                      INT size_delta)
+                                      UINT original_offset, DXGI_FORMAT original_format, INT size_delta)
 {
 	const UINT inputSlot = elements[modified_index].InputSlot;
+	const UINT boundary = original_offset + dxgi_format_size(original_format);
 
 	//LogInfo("RealignInputLayoutOffsets: index=%zu slot=%u originalOffset=%u sizeDelta=%d\n", modifiedIndex, inputSlot, originalOffset, sizeDelta);
 
@@ -254,8 +255,6 @@ static void RealignInputLayoutOffsets(std::vector<D3D11_INPUT_ELEMENT_DESC> &ele
 
 		if (element.AlignedByteOffset == D3D11_APPEND_ALIGNED_ELEMENT)
 			continue;
-
-		UINT boundary = original_format + dxgi_format_size(original_format);
 
 		if (element.AlignedByteOffset >= boundary)
 		{
@@ -485,6 +484,12 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice, HackerContext *m
                                    ID3D11View *view, bool post)
 {
 	const ConfigurationReadLock configuration;
+	if (!command_list)
+		return;
+	command_list = command_list->ResolveCommandList();
+	if (command_list->commands.empty())
+		return;
+
 	CommandListState state;
 	state.mHackerDevice = mHackerDevice;
 	state.mHackerContext = mHackerContext;
@@ -496,10 +501,9 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice, HackerContext *m
 	state.view = view;
 	state.post = post;
 
+	_RunCommandList(command_list, &state);
 	if (!post && !state.input_layout_overrides.empty())
 		UpdateInputLayout(command_list->ini_section.c_str(), &state);
-
-	_RunCommandList(command_list, &state);
 	CommandListFlushState(&state);
 }
 
@@ -516,6 +520,10 @@ void RunCommandList(HackerDevice *mHackerDevice, HackerContext *mHackerContext, 
 void RunViewCommandList(HackerDevice *mHackerDevice, HackerContext *mHackerContext, CommandList *command_list,
                         ID3D11View *view, bool post)
 {
+	const ConfigurationReadLock configuration;
+	if (!command_list || command_list->ResolveCommandList()->commands.empty())
+		return;
+
 	ID3D11Resource *res = nullptr;
 
 	if (view)
@@ -525,6 +533,55 @@ void RunViewCommandList(HackerDevice *mHackerDevice, HackerContext *mHackerConte
 
 	if (res)
 		res->Release();
+}
+
+void RefreshRuntimeFeatureFlags()
+{
+	if (!G)
+		return;
+
+	auto has_commands = [](CommandList &list) { return !list.ResolveCommandList()->commands.empty(); };
+	uint32_t clear_hooks = 0;
+	if (has_commands(G->clear_rtv_command_list) || has_commands(G->post_clear_rtv_command_list))
+		clear_hooks |= Globals::CLEAR_HOOK_RTV;
+	if (has_commands(G->clear_dsv_command_list) || has_commands(G->post_clear_dsv_command_list))
+		clear_hooks |= Globals::CLEAR_HOOK_DSV;
+	if (has_commands(G->clear_uav_uint_command_list) || has_commands(G->post_clear_uav_uint_command_list))
+		clear_hooks |= Globals::CLEAR_HOOK_UAV_UINT;
+	if (has_commands(G->clear_uav_float_command_list) || has_commands(G->post_clear_uav_float_command_list))
+		clear_hooks |= Globals::CLEAR_HOOK_UAV_FLOAT;
+	G->active_clear_hooks.store(clear_hooks);
+
+	bool has_byte_width = false;
+	bool has_num_elements = false;
+	bool has_expand_region = false;
+	bool has_deny_cpu = false;
+	auto inspect = [&](const TextureOverride &to)
+	{
+		if (to.override_byte_width != -1)
+			has_byte_width = true;
+		if (to.override_num_elements > 0)
+			has_num_elements = true;
+		if (to.expand_region_copy)
+			has_expand_region = true;
+		if (to.deny_cpu_read)
+			has_deny_cpu = true;
+	};
+	for (const auto &entry : G->mTextureOverrideMap)
+	{
+		for (const TextureOverride &to : entry.second)
+			inspect(to);
+	}
+	for (const auto &fuzzy : G->mFuzzyTextureOverrides)
+	{
+		if (fuzzy && fuzzy->texture_override)
+			inspect(*fuzzy->texture_override);
+	}
+	G->has_override_byte_width.store(has_byte_width);
+	G->has_override_num_elements.store(has_num_elements);
+	G->has_expand_region_copy.store(has_expand_region);
+	G->has_deny_cpu_read.store(has_deny_cpu);
+	G->shader_regex_epoch.fetch_add(1);
 }
 
 void optimise_command_lists(HackerDevice *device)
@@ -603,6 +660,7 @@ void optimise_command_lists(HackerDevice *device)
 	} while (making_progress);
 
 	Profiling::update_cto_warning(!ignore_cto_post);
+	RefreshRuntimeFeatureFlags();
 
 	LogInfo("Command List Optimiser finished after %ums\n", GetTickCount() - start);
 	registered_command_lists.clear();
@@ -2152,9 +2210,9 @@ bool CustomShader::compile(char type, wchar_t *filename, const wstring *wname [[
 	found = false;
 	if (!namespace_path->empty() && GetActiveConfigDirectory(wpath, ARRAYSIZE(wpath)))
 	{
-		const size_t base_len = wcslen(wpath);
+		const size_t base_len = wcsnlen_s(wpath, ARRAYSIZE(wpath));
 		const size_t ns_len = namespace_path->size();
-		const size_t file_len = wcslen(filename);
+		const size_t file_len = wcsnlen_s(filename, ARRAYSIZE(wpath));
 		if (ns_len < ARRAYSIZE(wpath) - base_len && file_len < ARRAYSIZE(wpath) - base_len - ns_len)
 		{
 			wmemcpy(wpath + base_len, namespace_path->c_str(), ns_len);
@@ -2170,8 +2228,8 @@ bool CustomShader::compile(char type, wchar_t *filename, const wstring *wname [[
 			LogOverlay(LOG_DIRE, "CustomShader::compile: GetActiveConfigDirectory failed\n");
 			goto err;
 		}
-		const size_t base_len = wcslen(wpath);
-		const size_t file_len = wcslen(filename);
+		const size_t base_len = wcsnlen_s(wpath, ARRAYSIZE(wpath));
+		const size_t file_len = wcsnlen_s(filename, ARRAYSIZE(wpath));
 		if (file_len >= ARRAYSIZE(wpath) - base_len)
 		{
 			LogOverlayW(LOG_WARNING, L"Shader path exceeds MAX_PATH: %ls%ls\n", wpath, filename);
@@ -3182,9 +3240,7 @@ static void _CreateTextureFromBitmap(HDC dc, BITMAP *bitmap_obj, HBITMAP hbitmap
 	desc.CPUAccessFlags = 0;
 	desc.MiscFlags = 0;
 
-	LockResourceCreationMode();
 	hr = state->mOrigDevice1->CreateTexture2D(&desc, &data, tex);
-	UnlockResourceCreationMode();
 	if (FAILED(hr))
 	{
 		LogInfo("Software Mouse: CreateTexture2D Failed: 0x%x\n", hr);
@@ -5694,7 +5750,7 @@ static ResourceType *GetResourceFromPool(wstring *ini_line, ResourceType *src_re
 	ResourceType *resource = nullptr;
 	DescType old_desc{};
 	uint32_t hash;
-	size_t size;
+	size_t size = 0;
 	HRESULT hr;
 	ResourcePoolCache::iterator pool_i;
 	ID3D11Device *old_device = nullptr;
@@ -5705,29 +5761,43 @@ static ResourceType *GetResourceFromPool(wstring *ini_line, ResourceType *src_re
 	// doesn't matter what we use - just has to be fast.
 	hash = crc32c_hw(0, desc, sizeof(DescType));
 
+	ID3D11Resource *stale_resource = nullptr;
+	AcquireSRWLockExclusive(&resource_pool->lock);
 	pool_i = Profiling::lookup_map(resource_pool->cache, hash, &Profiling::resource_pool_lookup_overhead);
 	if (pool_i != resource_pool->cache.end())
 	{
 		resource = (ResourceType *)pool_i->second.first;
 		old_device = pool_i->second.second;
 		if (!resource)
+		{
+			ReleaseSRWLockExclusive(&resource_pool->lock);
 			return nullptr;
+		}
 
 		if (old_device == state->mOrigDevice1)
 		{
 			if (resource == dst_resource)
+			{
+				ReleaseSRWLockExclusive(&resource_pool->lock);
 				return nullptr;
+			}
 
 			LogDebug("Switching cached resource %S\n", ini_line->c_str());
 			Profiling::resource_pool_swaps++;
 			resource->AddRef();
+			ReleaseSRWLockExclusive(&resource_pool->lock);
 			return resource;
 		}
 
 		LogInfo("Device mismatch, discarding %S from resource pool\n", ini_line->c_str());
 		resource_pool->cache.erase(pool_i);
-		resource->Release();
+		stale_resource = resource;
+		resource = nullptr;
 	}
+	ReleaseSRWLockExclusive(&resource_pool->lock);
+
+	if (stale_resource)
+		stale_resource->Release();
 
 	LogInfo("Creating cached resource %S\n", ini_line->c_str());
 	Profiling::resources_created++;
@@ -5742,17 +5812,57 @@ static ResourceType *GetResourceFromPool(wstring *ini_line, ResourceType *src_re
 		LogResourceDesc(&old_desc);
 
 		// Prevent further attempts:
-		resource_pool->emplace(hash, nullptr, nullptr);
+		AcquireSRWLockExclusive(&resource_pool->lock);
+		if (resource_pool->cache.find(hash) == resource_pool->cache.end())
+			resource_pool->emplace(hash, nullptr, nullptr);
+		ReleaseSRWLockExclusive(&resource_pool->lock);
 
 		return nullptr;
 	}
-	resource_pool->emplace(hash, resource, state->mOrigDevice1);
-	size = resource_pool->cache.size();
+
+	ID3D11Resource *discard_duplicate = nullptr;
+	ResourceType *result = resource;
+	AcquireSRWLockExclusive(&resource_pool->lock);
+	pool_i = resource_pool->cache.find(hash);
+	if (pool_i != resource_pool->cache.end())
+	{
+		auto *existing = static_cast<ResourceType *>(pool_i->second.first);
+		if (existing && pool_i->second.second == state->mOrigDevice1)
+		{
+			discard_duplicate = resource;
+			if (existing == dst_resource)
+			{
+				result = nullptr;
+			}
+			else
+			{
+				existing->AddRef();
+				result = existing;
+			}
+		}
+		else
+		{
+			discard_duplicate = existing;
+			resource_pool->cache.erase(pool_i);
+			resource_pool->emplace(hash, resource, state->mOrigDevice1);
+			size = resource_pool->cache.size();
+		}
+	}
+	else
+	{
+		resource_pool->emplace(hash, resource, state->mOrigDevice1);
+		size = resource_pool->cache.size();
+	}
+	ReleaseSRWLockExclusive(&resource_pool->lock);
+
+	if (discard_duplicate)
+		discard_duplicate->Release();
+
 	if (size > 1)
 		LogInfo("  NOTICE: cache now contains %Ii resources\n", size);
 
 	LogDebugResourceDesc(desc);
-	return resource;
+	return result;
 }
 
 #pragma endregion ResourcePool
@@ -5895,8 +6005,6 @@ void CustomResource::Substantiate(ID3D11Device *mOrigDevice1, D3D11_BIND_FLAG bi
 	// parameters while probing the hardware before it settles on the one
 	// it will actually use.
 
-	LockResourceCreationMode();
-
 	if (!filename.empty())
 	{
 		LoadFromFile(mOrigDevice1);
@@ -5922,8 +6030,6 @@ void CustomResource::Substantiate(ID3D11Device *mOrigDevice1, D3D11_BIND_FLAG bi
 			break;
 		}
 	}
-
-	UnlockResourceCreationMode();
 }
 
 void CustomResource::LoadBufferFromFile(ID3D11Device *mOrigDevice1)
@@ -6287,7 +6393,7 @@ void CustomResource::OverrideTexDesc(D3D11_TEXTURE3D_DESC *desc)
 	if (override_height != -1)
 		desc->Height = override_height;
 	if (override_depth != -1)
-		desc->Height = override_depth;
+		desc->Depth = override_depth;
 	if (override_mips != -1)
 		desc->MipLevels = override_mips;
 	if (override_format != (DXGI_FORMAT)-1)
@@ -6435,8 +6541,6 @@ static ID3D11Resource *inter_device_resource_transfer(ID3D11Device *dst_dev, ID3
 	// better off just trying to avoid getting down this code path - maybe
 	// just discarding resources for re-substantiation and re-running
 	// Contants will be sufficient in most cases
-	LockResourceCreationMode();
-
 	src_res->GetDevice(&src_dev);
 	reason = "Source device unavailable\n";
 	if (!src_dev)
@@ -6687,7 +6791,6 @@ out:
 		src_ctx->Release();
 	if (src_dev)
 		src_dev->Release();
-	UnlockResourceCreationMode();
 	return dst_res;
 
 err:
@@ -10152,6 +10255,14 @@ static bool IsConversionToStructuredBufferRequired(ID3D11View *view, UINT stride
 	                        D3D11_BIND_UNORDERED_ACCESS));
 }
 
+static ResourceCopyTargetType CopyDestinationType(const ResourceCopyTarget *dst,
+                                                  const ResolvedCopyDestination *resolved_dst)
+{
+	if (resolved_dst)
+		return resolved_dst->type;
+	return dst ? dst->type : ResourceCopyTargetType::INVALID;
+}
+
 static ID3D11Buffer *RecreateCompatibleBuffer(wstring *ini_line,
                                               ResourceCopyTarget *src,                     // May be nullptr
                                               ResourceCopyTarget *dst,                     // May be nullptr
@@ -10177,9 +10288,7 @@ static ID3D11Buffer *RecreateCompatibleBuffer(wstring *ini_line,
 	if (!(new_desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS)))
 		new_desc.MiscFlags &= ~D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
 
-	const ResourceCopyTargetType dst_type =
-	    resolved_dst ? resolved_dst->type : (dst ? dst->type : ResourceCopyTargetType::INVALID);
-	if (dst_type == ResourceCopyTargetType::CPU)
+	if (CopyDestinationType(dst, resolved_dst) == ResourceCopyTargetType::CPU)
 	{
 		new_desc.Usage = D3D11_USAGE_STAGING;
 		new_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -10390,9 +10499,7 @@ static ResourceType *RecreateCompatibleTexture(wstring *ini_line,
 	src_resource->GetDesc(&new_desc);
 	new_desc.BindFlags = bind_flags;
 
-	const ResourceCopyTargetType dst_type =
-	    resolved_dst ? resolved_dst->type : (dst ? dst->type : ResourceCopyTargetType::INVALID);
-	if (dst_type == ResourceCopyTargetType::CPU)
+	if (CopyDestinationType(dst, resolved_dst) == ResourceCopyTargetType::CPU)
 	{
 		new_desc.Usage = D3D11_USAGE_STAGING;
 		new_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -10459,8 +10566,6 @@ static void RecreateCompatibleResource(wstring *ini_line,
 		    resolved_dst ? dst->BindFlags(state, *resolved_dst, &misc_flags) : dst->BindFlags(state, &misc_flags);
 	}
 
-	LockResourceCreationMode();
-
 	src_resource->GetType(&src_dimension);
 	switch (src_dimension)
 	{
@@ -10485,8 +10590,6 @@ static void RecreateCompatibleResource(wstring *ini_line,
 		    resource_pool, bind_flags, state, options);
 		break;
 	}
-
-	UnlockResourceCreationMode();
 
 	if (res)
 	{
@@ -10902,8 +11005,9 @@ void ResourceCopyOperation::CopyResourceToDestination(CommandListState *state,
 
 		// View builders take an exclusive buffer extent; copy helpers take a
 		// byte count. A copied region starts at zero in its new buffer.
-		const UINT copy_extent =
-		    buf_dst_size ? buf_dst_size : (region_size ? region_offset + region_size : buf_src_size);
+		UINT copy_extent = buf_dst_size;
+		if (copy_extent == 0)
+			copy_extent = region_size ? region_offset + region_size : buf_src_size;
 		const ResourceViewRequest copy_view_request = ResourceViewRequest::FromExclusiveExtent(
 		    effective_target, stride, offset, copy_extent, format, raw_mode, allow_cache, false);
 		if (dst_custom_resource)

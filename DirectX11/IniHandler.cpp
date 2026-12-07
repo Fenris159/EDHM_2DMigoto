@@ -2,18 +2,18 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <clocale>
 #include <cmath>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <mutex>
-#include <string>
-#include <strsafe.h>
-#include <fstream>
-#include <limits>
 #include <sstream>
-#include <memory>
+#include <string>
+#include <string_view>
+#include <strsafe.h>
 #include <pcre2.h>
-#include <codecvt>
 
 #include "log.h"
 #include "Globals.h"
@@ -27,10 +27,7 @@
 #include "ConfigurationSession.h"
 #include <chrono>
 #include <optional>
-
-#include "vector"
-#include <locale>
-#include <cmath>
+#include <vector>
 
 #define INI_FILENAME L"d3dx.ini"
 
@@ -236,6 +233,39 @@ static const wchar_t *SectionPrefix(const wchar_t *section)
 	return ret;
 }
 
+static inline wchar_t ascii_or_wide_tolower(wchar_t c) noexcept
+{
+	if (c >= L'A' && c <= L'Z')
+		return static_cast<wchar_t>(c + (L'a' - L'A'));
+	if (c < 128)
+		return c;
+	return static_cast<wchar_t>(::towlower(c));
+}
+
+static inline bool WStringInsensitiveEqualView(std::wstring_view x, std::wstring_view y) noexcept
+{
+	if (x.size() != y.size())
+		return false;
+	for (size_t i = 0; i < x.size(); ++i)
+	{
+		if (ascii_or_wide_tolower(x[i]) != ascii_or_wide_tolower(y[i]))
+			return false;
+	}
+	return true;
+}
+
+static inline bool WStringInsensitiveStartsWith(std::wstring_view s, std::wstring_view prefix) noexcept
+{
+	if (s.size() < prefix.size())
+		return false;
+	for (size_t i = 0; i < prefix.size(); ++i)
+	{
+		if (ascii_or_wide_tolower(s[i]) != ascii_or_wide_tolower(prefix[i]))
+			return false;
+	}
+	return true;
+}
+
 // Case insensitive version of less comparitor. This is used to create case
 // insensitive sets of section names in the ini so we can detect duplicate
 // sections that vary only by case, e.g. [Key1] and [KEY1], as these are
@@ -244,36 +274,51 @@ static const wchar_t *SectionPrefix(const wchar_t *section)
 // over all section names starting with a given case insensitive prefix.
 struct WStringInsensitiveLess
 {
-	bool operator()(const wstring &x, const wstring &y) const
+	using is_transparent = void;
+
+	bool operator()(std::wstring_view x, std::wstring_view y) const noexcept
 	{
-		return _wcsicmp(x.c_str(), y.c_str()) < 0;
+		const size_t n = (std::min)(x.size(), y.size());
+		for (size_t i = 0; i < n; ++i)
+		{
+			const wchar_t cx = ascii_or_wide_tolower(x[i]);
+			const wchar_t cy = ascii_or_wide_tolower(y[i]);
+			if (cx != cy)
+				return cx < cy;
+		}
+		return x.size() < y.size();
 	}
 };
 
 // Case insensitive version of the wstring hashing and equality functions for
-// case insensitive maps that we can use to look up ini sections and keys:
+// case insensitive hash containers without allocating a temporary lowercase copy:
 struct WStringInsensitiveHash
 {
-	size_t operator()(const wstring &s) const
+	size_t operator()(std::wstring_view s) const noexcept
 	{
-		std::wstring l;
-		std::hash<std::wstring> whash;
-
-		l.resize(s.size());
-		std::transform(s.begin(), s.end(), l.begin(), ::towlower);
-		return whash(l);
+		// FNV-1a over lowercased code units.
+		size_t hash =
+		    sizeof(size_t) == 8 ? static_cast<size_t>(14695981039346656037ULL) : static_cast<size_t>(2166136261U);
+		constexpr size_t prime =
+		    sizeof(size_t) == 8 ? static_cast<size_t>(1099511628211ULL) : static_cast<size_t>(16777619U);
+		for (wchar_t c : s)
+		{
+			hash ^= static_cast<size_t>(ascii_or_wide_tolower(c));
+			hash *= prime;
+		}
+		return hash;
 	}
 };
 struct WStringInsensitiveEquality
 {
-	size_t operator()(const wstring &x, const wstring &y) const
+	bool operator()(std::wstring_view x, std::wstring_view y) const noexcept
 	{
-		return _wcsicmp(x.c_str(), y.c_str()) == 0;
+		return WStringInsensitiveEqualView(x, y);
 	}
 };
 
-// Unsorted maps for fast case insensitive key lookups by name
-typedef std::unordered_map<wstring, wstring, WStringInsensitiveHash, WStringInsensitiveEquality> IniSectionMap;
+// Transparent C++17 map for zero-allocation case-insensitive key lookups by name
+typedef std::map<wstring, wstring, WStringInsensitiveLess> IniSectionMap;
 typedef std::unordered_set<wstring, WStringInsensitiveHash, WStringInsensitiveEquality> IniSectionSet;
 
 struct IniSection
@@ -300,23 +345,52 @@ struct IniSection
 typedef std::map<wstring, IniSection, WStringInsensitiveLess> IniSections;
 
 IniSections ini_sections;
+static std::atomic<uint64_t> ini_sections_generation{1};
+
+static void InvalidateIniSectionCache() noexcept
+{
+	ini_sections_generation.fetch_add(1);
+}
+
+static IniSection *FindIniSection(const wchar_t *section)
+{
+	if (!section)
+		return nullptr;
+
+	thread_local uint64_t cached_generation = 0;
+	thread_local IniSections::iterator cached_it;
+
+	const uint64_t gen = ini_sections_generation.load();
+	const std::wstring_view section_view(section);
+	if (cached_generation == gen && WStringInsensitiveEqualView(cached_it->first, section_view))
+		return &cached_it->second;
+
+	auto it = ini_sections.find(section_view);
+	if (it == ini_sections.end())
+		return nullptr;
+
+	cached_it = it;
+	cached_generation = gen;
+	return &it->second;
+}
 
 void ClearParsedIniSections()
 {
 	ini_sections.clear();
+	InvalidateIniSectionCache();
 }
 
 // Returns an iterator to the first element in a set that does not begin with
 // prefix in a case insensitive way. Combined with set::lower_bound, this can
 // be used to iterate over all elements in the sections set that begin with a
 // given prefix.
-static IniSections::iterator prefix_upper_bound(IniSections &sections, const wstring &prefix)
+static IniSections::iterator prefix_upper_bound(IniSections &sections, std::wstring_view prefix)
 {
 	IniSections::iterator i;
 
 	for (i = sections.lower_bound(prefix); i != sections.end(); i++)
 	{
-		if (_wcsnicmp(i->first.c_str(), prefix.c_str(), prefix.length()) > 0)
+		if (!WStringInsensitiveStartsWith(i->first, prefix))
 			return i;
 	}
 
@@ -392,14 +466,21 @@ wstring get_namespaced_var_name_lower(const wstring var, const wstring *ini_name
 
 static bool _get_section_namespace(IniSections *custom_ini_sections, const wchar_t *section, wstring *ret)
 {
-	try
+	const IniSection *entry = nullptr;
+	if (custom_ini_sections == &ini_sections)
 	{
-		*ret = custom_ini_sections->at(wstring(section)).ini_namespace;
+		entry = FindIniSection(section);
 	}
-	catch (const std::out_of_range &)
+	else if (section)
 	{
+		auto it = custom_ini_sections->find(std::wstring_view(section));
+		if (it != custom_ini_sections->end())
+			entry = &it->second;
+	}
+	if (!entry)
 		return false;
-	}
+
+	*ret = entry->ini_namespace;
 	return (!ret->empty());
 }
 
@@ -410,16 +491,19 @@ bool get_section_namespace(const wchar_t *section, wstring *ret)
 
 static bool _get_section_path(IniSections *custom_ini_sections, const wchar_t *section, wstring *ret)
 {
-	IniSection *entry;
-
-	try
+	const IniSection *entry = nullptr;
+	if (custom_ini_sections == &ini_sections)
 	{
-		entry = &custom_ini_sections->at(wstring(section));
+		entry = FindIniSection(section);
 	}
-	catch (const std::out_of_range &)
+	else if (section)
 	{
+		auto it = custom_ini_sections->find(std::wstring_view(section));
+		if (it != custom_ini_sections->end())
+			entry = &it->second;
+	}
+	if (!entry)
 		return false;
-	}
 
 	if (entry->ini_path.empty())
 		*ret = entry->ini_namespace;
@@ -695,16 +779,14 @@ static void ParseIniKeyValLine(wstring *wline, wstring *section, int warn_duplic
 		}
 	}
 
-	section_entry->kv_vec.emplace_back(key, val, *wline, *ini_namespace);
+	section_entry->kv_vec.emplace_back(std::move(key), std::move(val), *wline, *ini_namespace);
 }
 
-static void ParseIniStream(wistream *stream, const wstring *_ini_namespace)
+static void ParseIniBuffer(std::wstring_view content, const wstring *_ini_namespace)
 {
 	wstring wline;
 	wstring section;
 	wstring ini_path;
-	size_t first;
-	size_t last;
 	IniSection *section_entry = nullptr;
 	int warn_duplicates = 1;
 	bool warn_lines_without_equals = true;
@@ -718,16 +800,33 @@ static void ParseIniStream(wistream *stream, const wstring *_ini_namespace)
 		ini_namespace = L"";
 	ini_path = ini_namespace;
 
-	while (std::getline(*stream, wline))
+	size_t pos = 0;
+	const size_t total_len = content.size();
+	while (pos < total_len)
 	{
+		const size_t eol = content.find(L'\n', pos);
+		std::wstring_view line;
+		if (eol == std::wstring_view::npos)
+		{
+			line = content.substr(pos);
+			pos = total_len;
+		}
+		else
+		{
+			line = content.substr(pos, eol - pos);
+			pos = eol + 1;
+		}
+
+		// Match text-mode CRLF translation before trimming spaces and tabs:
+		if (!line.empty() && line.back() == L'\r')
+			line.remove_suffix(1);
+
 		// Strip preceding and trailing whitespace:
-		first = wline.find_first_not_of(L" \t");
-		last = wline.find_last_not_of(L" \t");
-
-		if (first == wline.npos)
+		const size_t first = line.find_first_not_of(L" \t");
+		if (first == std::wstring_view::npos)
 			continue;
-
-		wline = wline.substr(first, last - first + 1);
+		const size_t last = line.find_last_not_of(L" \t");
+		line = line.substr(first, last - first + 1);
 
 		// Comments are lines that start with a semicolon as the first
 		// non-whitespace character that we want to skip over (note
@@ -739,8 +838,10 @@ static void ParseIniStream(wistream *stream, const wstring *_ini_namespace)
 		// here, at least not without auditing most of the d3dx.ini
 		// files already in the wild. Let's at least try not to add any
 		// new syntax that includes semicolons anyway!)
-		if (wline[0] == L';')
+		if (line[0] == L';')
 			continue;
+
+		wline.assign(line.data(), line.size());
 
 		// Section?
 		if (wline[0] == L'[')
@@ -764,9 +865,9 @@ static void ParseIniStream(wistream *stream, const wstring *_ini_namespace)
 
 static void ParseIniExcerpt(const wchar_t *excerpt)
 {
-	std::wistringstream stream(excerpt);
-
-	ParseIniStream(&stream, nullptr);
+	if (!excerpt)
+		return;
+	ParseIniBuffer(std::wstring_view(excerpt), nullptr);
 }
 
 // Parse the ini file into data structures. We used to use the
@@ -789,24 +890,87 @@ static void ParseIniExcerpt(const wchar_t *excerpt)
 // it, make sure you delay calling it until after the log file has been opened!
 static void ParseNamespacedIniFile(const wchar_t *ini, const wstring *ini_namespace)
 {
-	wifstream f(ini, ios::in, _SH_DENYNO);
-	if (!f)
+	HANDLE hFile = CreateFileW(ini, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+	                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+	if (hFile == INVALID_HANDLE_VALUE)
 	{
-		DWORD attributes = GetFileAttributesW(ini);
-		DWORD error = attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_OPEN_FAILED;
+		LogOverlay(LOG_WARNING, "  Error opening %S (Win32 error %lu)\n", ini, GetLastError());
+		return;
+	}
+
+	LARGE_INTEGER file_size;
+	file_size.QuadPart = 0;
+	if (!GetFileSizeEx(hFile, &file_size))
+	{
+		const DWORD error = GetLastError();
+		CloseHandle(hFile);
 		LogOverlay(LOG_WARNING, "  Error opening %S (Win32 error %lu)\n", ini, error);
 		return;
 	}
-	std::unique_ptr<std::codecvt_utf8<wchar_t, 0x10ffff, std::consume_header>> utf8_facet =
-	    std::make_unique<std::codecvt_utf8<wchar_t, 0x10ffff, std::consume_header>>();
-	f.imbue(std::locale(f.getloc(), utf8_facet.get()));
-	[[maybe_unused]] auto *transferred_utf8_facet = utf8_facet.release();
-	ParseIniStream(&f, ini_namespace);
+
+	const LONGLONG size = file_size.QuadPart;
+	if (size == 0)
+	{
+		CloseHandle(hFile);
+		return;
+	}
+
+	if (size < 0 || size > (std::numeric_limits<int>::max)())
+	{
+		CloseHandle(hFile);
+		LogOverlay(LOG_WARNING, "  Error opening %S (file too large)\n", ini);
+		return;
+	}
+
+	const auto total_bytes = static_cast<size_t>(size);
+	std::string raw(total_bytes, '\0');
+	size_t bytes_read = 0;
+	while (bytes_read < total_bytes)
+	{
+		DWORD chunk = 0;
+		const DWORD to_read = static_cast<DWORD>((std::min)(total_bytes - bytes_read, static_cast<size_t>(MAXDWORD)));
+		if (!ReadFile(hFile, &raw[bytes_read], to_read, &chunk, nullptr))
+		{
+			const DWORD error = GetLastError();
+			CloseHandle(hFile);
+			LogOverlay(LOG_WARNING, "  Error reading %S (Win32 error %lu)\n", ini, error);
+			return;
+		}
+		if (chunk == 0)
+			break;
+		bytes_read += chunk;
+	}
+	CloseHandle(hFile);
+	raw.resize(bytes_read);
+
+	const char *utf8_data = raw.data();
+	size_t utf8_len = raw.size();
+	// Strip UTF-8 BOM if present, matching std::codecvt_utf8<..., std::consume_header>.
+	if (utf8_len >= 3 && static_cast<unsigned char>(utf8_data[0]) == 0xEF &&
+	    static_cast<unsigned char>(utf8_data[1]) == 0xBB && static_cast<unsigned char>(utf8_data[2]) == 0xBF)
+	{
+		utf8_data += 3;
+		utf8_len -= 3;
+	}
+
+	if (utf8_len == 0)
+		return;
+
+	const int wide_len = MultiByteToWideChar(CP_UTF8, 0, utf8_data, static_cast<int>(utf8_len), nullptr, 0);
+	if (wide_len <= 0)
+		return;
+
+	std::wstring wide_content(static_cast<size_t>(wide_len), L'\0');
+	if (!MultiByteToWideChar(CP_UTF8, 0, utf8_data, static_cast<int>(utf8_len), &wide_content[0], wide_len))
+		return;
+
+	ParseIniBuffer(wide_content, ini_namespace);
 }
 
 static void ParseIniFile(const wchar_t *ini)
 {
 	ini_sections.clear();
+	InvalidateIniSectionCache();
 
 	return ParseNamespacedIniFile(ini, nullptr);
 }
@@ -839,21 +1003,31 @@ static void InsertBuiltInIniSections()
 	ParseIniExcerpt(text);
 }
 
-static string to_utf8(const wstring &wstr)
+static string to_utf8(const wchar_t *data, size_t length)
 {
-	if (wstr.empty() || wstr.length() > static_cast<size_t>((std::numeric_limits<int>::max)()))
+	if (!data || length == 0 || length > static_cast<size_t>((std::numeric_limits<int>::max)()))
 		return string();
 
-	int wchar_count = static_cast<int>(wstr.length());
-	int len = WideCharToMultiByte(CP_UTF8, 0, wstr.c_str(), wchar_count, nullptr, 0, nullptr, nullptr);
+	const int wchar_count = static_cast<int>(length);
+	const int len = WideCharToMultiByte(CP_UTF8, 0, data, wchar_count, nullptr, 0, nullptr, nullptr);
 	if (!len)
 		return string();
 
 	string utf8_str(len, 0);
-	if (!WideCharToMultiByte(CP_UTF8, 0, wstr.c_str(), wchar_count, &utf8_str[0], len, nullptr, nullptr))
+	if (!WideCharToMultiByte(CP_UTF8, 0, data, wchar_count, &utf8_str[0], len, nullptr, nullptr))
 		return string();
 
 	return utf8_str;
+}
+
+static string to_utf8(const wstring &wstr)
+{
+	return to_utf8(wstr.c_str(), wstr.length());
+}
+
+static string to_utf8(const wchar_t *wstr)
+{
+	return wstr ? to_utf8(wstr, wcslen(wstr)) : string();
 }
 
 static pcre2_code *glob_to_regex(wstring &pattern)
@@ -903,27 +1077,33 @@ static void free_globbing_vector(vector<pcre2_code *> &patterns)
 
 static bool matches_globbing_vector(wchar_t *filename, vector<pcre2_code *> &patterns)
 {
-	string afilename;
-	pcre2_match_data *md;
-	int rc;
+	if (patterns.empty())
+		return false;
 
 	// In a lot of cases we just use fake conversion to/from wstring,
 	// because we assume the d3dx.ini is ASCII (at some point we should
 	// eliminate all unecessary uses of wchar_t/wstring). Since this is a
 	// filename, it can contain legitimate unicode characters, so we should
 	// convert it properly to UTF8:
-	afilename = to_utf8(filename); // Replaced deprecated wstring_convert with custom optimized function
+	const string afilename = to_utf8(filename);
 
+	pcre2_match_data *md = pcre2_match_data_create(1, nullptr);
+	if (!md)
+		return false;
+
+	bool matched = false;
 	for (pcre2_code *regex : patterns)
 	{
-		md = pcre2_match_data_create_from_pattern(regex, nullptr);
-		rc = pcre2_match(regex, (PCRE2_SPTR)afilename.c_str(), PCRE2_ZERO_TERMINATED, 0, 0, md, nullptr);
-		pcre2_match_data_free(md);
+		const int rc = pcre2_match(regex, (PCRE2_SPTR)afilename.c_str(), afilename.size(), 0, 0, md, nullptr);
 		if (rc > 0)
-			return true;
+		{
+			matched = true;
+			break;
+		}
 	}
 
-	return false;
+	pcre2_match_data_free(md);
+	return matched;
 }
 
 static void ParseIniFilesRecursive(wchar_t *migoto_path, const wstring &rel_path, vector<pcre2_code *> &exclude)
@@ -1000,25 +1180,33 @@ static void ParseIniFilesRecursive(wchar_t *migoto_path, const wstring &rel_path
 
 static bool IniHasKey(const wchar_t *section, const wchar_t *key)
 {
-	try
-	{
-		return !!ini_sections.at(section).kv_map.count(key);
-	}
-	catch (const std::out_of_range &)
-	{
+	if (!key)
 		return false;
-	}
+	const IniSection *ini_section = FindIniSection(section);
+	return ini_section && ini_section->kv_map.find(std::wstring_view(key)) != ini_section->kv_map.end();
 }
 
 static void _GetIniSection(IniSections *custom_ini_sections, IniSectionVector **key_vals, const wchar_t *section)
 {
 	static IniSectionVector empty_section_vector;
 
-	try
+	IniSection *entry = nullptr;
+	if (custom_ini_sections == &ini_sections)
 	{
-		*key_vals = &custom_ini_sections->at(section).kv_vec;
+		entry = FindIniSection(section);
 	}
-	catch (const std::out_of_range &)
+	else if (section)
+	{
+		auto it = custom_ini_sections->find(std::wstring_view(section));
+		if (it != custom_ini_sections->end())
+			entry = &it->second;
+	}
+
+	if (entry)
+	{
+		*key_vals = &entry->kv_vec;
+	}
+	else
 	{
 		LogDebug("WARNING: GetIniSection() called on a section not in the ini_sections map: %S\n", section);
 		*key_vals = &empty_section_vector;
@@ -1032,10 +1220,10 @@ void GetIniSection(IniSectionVector **key_vals, const wchar_t *section)
 
 const std::wstring &GetIniSectionNamespace(const wchar_t *section)
 {
-	auto it = ini_sections.find(section);
+	const IniSection *entry = FindIniSection(section);
 
-	if (it != ini_sections.end() && !it->second.ini_namespace.empty())
-		return it->second.ini_namespace;
+	if (entry && !entry->ini_namespace.empty())
+		return entry->ini_namespace;
 
 	return G->gDefaultNamespace;
 }
@@ -1056,13 +1244,12 @@ int GetIniString(const wchar_t *section, const wchar_t *key, const wchar_t *def,
 	int rc = 0;
 	bool found = false;
 
-	auto ini_section = ini_sections.find(section);
+	const IniSection *ini_section = FindIniSection(section);
 
-	// Switch from try-catch to more explicit and efficient checks
-	if (ini_section != ini_sections.end())
+	if (ini_section && key)
 	{
-		auto &kv_map = ini_section->second.kv_map;
-		auto kv_pair = kv_map.find(key);
+		const auto &kv_map = ini_section->kv_map;
+		auto kv_pair = kv_map.find(std::wstring_view(key));
 		if (kv_pair != kv_map.end())
 		{
 			const std::wstring &val = kv_pair->second;
@@ -1083,7 +1270,7 @@ int GetIniString(const wchar_t *section, const wchar_t *key, const wchar_t *def,
 			{
 				// I'd also rather not have to calculate the string
 				// length if we don't use it
-				rc = (int)wcslen(ret);
+				rc = static_cast<int>(val.size());
 			}
 			found = true;
 		}
@@ -1120,39 +1307,29 @@ int GetIniString(const wchar_t *section, const wchar_t *key, const wchar_t *def,
 // returns wide characters would be counter-productive to that goal.
 bool GetIniString(const wchar_t *section, const wchar_t *key, const wchar_t *def, std::string *ret)
 {
-	std::wstring wret;
-	bool found = false;
-
 	if (!ret)
 	{
 		LogInfo("BUG: Misuse of GetIniString()\n");
 		DoubleBeepExit();
 	}
 
-	// Switch from try-catch to more explicit and efficient checks
-	auto ini_section = ini_sections.find(section);
-	if (ini_section != ini_sections.end())
+	const IniSection *ini_section = FindIniSection(section);
+	if (ini_section && key)
 	{
-		auto &kv_map = ini_section->second.kv_map;
-		auto kv_pair = kv_map.find(key);
+		const auto &kv_map = ini_section->kv_map;
+		auto kv_pair = kv_map.find(std::wstring_view(key));
 		if (kv_pair != kv_map.end())
 		{
-			wret = kv_pair->second;
-			found = true;
+			*ret = to_utf8(kv_pair->second);
+			return true;
 		}
 	}
-	if (!found)
-	{
-		if (def)
-			wret = def;
-		else
-			wret = L"";
-	}
 
-	// Future work: Get rid of all the wide character strings that the old ini
-	// parsing API forced on us so we don't need this re-conversion:
-	*ret = to_utf8(wret);
-	return found;
+	if (def)
+		*ret = to_utf8(def);
+	else
+		ret->clear();
+	return false;
 }
 
 // For sections that allow the same key to be used multiple times with
@@ -1197,12 +1374,14 @@ static bool GetIniStringAndLog(const wchar_t *section, const wchar_t *key, const
 
 const wstring *GetIniWstring(const wchar_t *section, const wchar_t *key)
 {
-	auto section_it = ini_sections.find(section);
-	if (section_it == ini_sections.end())
+	if (!key)
+		return nullptr;
+	const IniSection *ini_section = FindIniSection(section);
+	if (!ini_section)
 		return nullptr;
 
-	auto value_it = section_it->second.kv_map.find(key);
-	if (value_it == section_it->second.kv_map.end())
+	auto value_it = ini_section->kv_map.find(std::wstring_view(key));
+	if (value_it == ini_section->kv_map.end())
 		return nullptr;
 
 	return &value_it->second;
@@ -1434,20 +1613,21 @@ inline bool ConvertExpressionToBool(float expr, bool &out) noexcept
 bool ParseBoolValue(const wchar_t *section, const wchar_t *key, const wstring &val, bool &out, bool warn = false,
                     const wstring *ini_namespace_override = nullptr)
 {
-	wstring normalized = NormalizeString(val);
-
-	if (normalized == L"1" || normalized == L"true" || normalized == L"yes" || normalized == L"on")
+	if (WStringInsensitiveEqualView(val, L"1") || WStringInsensitiveEqualView(val, L"true") ||
+	    WStringInsensitiveEqualView(val, L"yes") || WStringInsensitiveEqualView(val, L"on"))
 	{
 		out = true;
 		return true;
 	}
 
-	if (normalized == L"0" || normalized == L"false" || normalized == L"no" || normalized == L"off")
+	if (WStringInsensitiveEqualView(val, L"0") || WStringInsensitiveEqualView(val, L"false") ||
+	    WStringInsensitiveEqualView(val, L"no") || WStringInsensitiveEqualView(val, L"off"))
 	{
 		out = false;
 		return true;
 	}
 
+	wstring normalized = NormalizeString(val);
 	return ParseIniExpression(ini_namespace_override, section, key, normalized, out, warn, ConvertExpressionToBool,
 	                          false);
 }
@@ -1464,19 +1644,18 @@ bool GetIniBool(const wchar_t *section, const wchar_t *key, bool def, bool *foun
 
 static UINT64 GetIniHash(const wchar_t *section, const wchar_t *key, UINT64 def, bool *found)
 {
-	std::string val;
 	UINT64 ret = def;
-	int len;
+	int len = 0;
 
 	if (found)
 		*found = false;
 
-	if (GetIniString(section, key, nullptr, &val))
+	if (const wstring *val = GetIniWstring(section, key))
 	{
-		if (sscanf_s(val.c_str(), "%16llx%n", &ret, &len) != 1 || static_cast<size_t>(len) != val.length())
+		if (swscanf_s(val->c_str(), L"%16llx%n", &ret, &len) != 1 || static_cast<size_t>(len) != val->length())
 		{
-			wstring ini_namespace = ini_sections[section].ini_namespace;
-			IniWarningW(L"Hash parse error: %ls=%S\n - [%ls] @ [%ls]\n", key, val.c_str(), section,
+			const wstring &ini_namespace = GetIniSectionNamespace(section);
+			IniWarningW(L"Hash parse error: %ls=%ls\n - [%ls] @ [%ls]\n", key, val->c_str(), section,
 			            ini_namespace.c_str());
 			ret = def;
 		}
@@ -1493,19 +1672,18 @@ static UINT64 GetIniHash(const wchar_t *section, const wchar_t *key, UINT64 def,
 
 static int GetIniHexString(const wchar_t *section, const wchar_t *key, int def, bool *found)
 {
-	std::string val;
 	int ret = def;
-	int len;
+	int len = 0;
 
 	if (found)
 		*found = false;
 
-	if (GetIniString(section, key, nullptr, &val))
+	if (const wstring *val = GetIniWstring(section, key))
 	{
-		if (sscanf_s(val.c_str(), "%x%n", &ret, &len) != 1 || static_cast<size_t>(len) != val.length())
+		if (swscanf_s(val->c_str(), L"%x%n", &ret, &len) != 1 || static_cast<size_t>(len) != val->length())
 		{
-			wstring ini_namespace = ini_sections[section].ini_namespace;
-			IniWarningW(L"Hex string parse error: %ls=%S\n - [%ls] @ [%ls]\n", key, val.c_str(), section,
+			const wstring &ini_namespace = GetIniSectionNamespace(section);
+			IniWarningW(L"Hex string parse error: %ls=%ls\n - [%ls] @ [%ls]\n", key, val->c_str(), section,
 			            ini_namespace.c_str());
 			ret = def;
 		}
@@ -1747,11 +1925,12 @@ static void ParseIncludedIniFiles()
 		// included files anything new in the ini_sections data
 		// will be included from one of the newly parsed files. We
 		// repeat this process until no more include files appear.
-		lower = ini_sections.lower_bound(wstring(L"Include"));
-		upper = prefix_upper_bound(ini_sections, wstring(L"Include"));
+		lower = ini_sections.lower_bound(L"Include");
+		upper = prefix_upper_bound(ini_sections, L"Include");
 		include_sections.clear();
 		include_sections.insert(lower, upper);
 		ini_sections.erase(lower, upper);
+		InvalidateIniSectionCache();
 
 		for (i = include_sections.begin(); i != include_sections.end(); i++)
 		{
@@ -1819,8 +1998,8 @@ static void RegisterPresetKeyBindings()
 	vector<wstring> keys;
 	vector<wstring> back;
 
-	lower = ini_sections.lower_bound(wstring(L"Key"));
-	upper = prefix_upper_bound(ini_sections, wstring(L"Key"));
+	lower = ini_sections.lower_bound(L"Key");
+	upper = prefix_upper_bound(ini_sections, L"Key");
 
 	for (i = lower; i != upper; i++)
 	{
@@ -1870,8 +2049,8 @@ static void EnumeratePresetOverrideSections()
 
 	presetOverrides.clear();
 
-	lower = ini_sections.lower_bound(wstring(L"Preset"));
-	upper = prefix_upper_bound(ini_sections, wstring(L"Preset"));
+	lower = ini_sections.lower_bound(L"Preset");
+	upper = prefix_upper_bound(ini_sections, L"Preset");
 
 	for (i = lower; i != upper; i++)
 	{
@@ -2416,8 +2595,8 @@ static void ParseResourceSections()
 	// Prior pools, resources, and deferred bind-flag edges were already torn
 	// down in strict dependency order by ConfigurationParseScope /
 	// ResetLoadedConfiguration() before [Constants] was parsed.
-	auto lower = ini_sections.lower_bound(wstring(L"Pool"));
-	auto upper = prefix_upper_bound(ini_sections, wstring(L"Pool"));
+	auto lower = ini_sections.lower_bound(L"Pool");
+	auto upper = prefix_upper_bound(ini_sections, L"Pool");
 
 	for (auto i = lower; i != upper; i++)
 	{
@@ -2428,8 +2607,8 @@ static void ParseResourceSections()
 		ParseResourcePoolSection(section_name.c_str());
 	}
 
-	lower = ini_sections.lower_bound(wstring(L"Resource"));
-	upper = prefix_upper_bound(ini_sections, wstring(L"Resource"));
+	lower = ini_sections.lower_bound(L"Resource");
+	upper = prefix_upper_bound(ini_sections, L"Resource");
 
 	for (auto i = lower; i != upper; i++)
 	{
@@ -2491,6 +2670,7 @@ static void ParseCommandList(const wchar_t *id, CommandList *pre_command_list, C
 	const wchar_t *key_ptr;
 	CommandList *command_list;
 	CommandList *explicit_command_list;
+	uint64_t seen_whitelist_mask = 0;
 	IniSectionSet whitelisted_keys;
 	CommandListScope scope;
 	int i;
@@ -2549,11 +2729,21 @@ static void ParseCommandList(const wchar_t *id, CommandList *pre_command_list, C
 				// allowed duplicate keys *except for these
 				// whitelisted entries*, so check for
 				// duplicates here:
-				if (whitelisted_keys.count(*key))
+				bool duplicate = false;
+				if (i < 64)
+				{
+					const uint64_t bit = 1ULL << static_cast<unsigned>(i);
+					duplicate = (seen_whitelist_mask & bit) != 0;
+					seen_whitelist_mask |= bit;
+				}
+				else
+				{
+					duplicate = !whitelisted_keys.insert(*key).second;
+				}
+				if (duplicate)
 				{
 					IniWarningW(L"Duplicate non-command list key found: %ls\n - [%ls]\n", key->c_str(), id);
 				}
-				whitelisted_keys.insert(key->c_str());
 
 				continue;
 			}
@@ -2643,8 +2833,6 @@ static void ParseConstantsSection()
 {
 	VariableFlags flags;
 	IniSectionVector *section = nullptr;
-	IniSectionVector::iterator entry;
-	IniSectionVector::iterator next;
 	wstring *key;
 	wstring *val;
 	wstring name;
@@ -2673,19 +2861,19 @@ static void ParseConstantsSection()
 	// already cleared (after customResourcePools) by ConfigurationParseScope /
 	// ResetLoadedConfiguration().
 	GetIniSection(&section, L"Constants");
-	for (next = section->begin(), entry = next; entry < section->end(); entry = next)
+	auto write_it = section->begin();
+	for (auto read_it = section->begin(); read_it != section->end(); ++read_it)
 	{
-		next++;
-		key = &entry->first;
-		val = &entry->second;
-		ini_namespace = &entry->ini_namespace;
+		key = &read_it->first;
+		val = &read_it->second;
+		ini_namespace = &read_it->ini_namespace;
 
 		// The variable name will either be in the key if this line
 		// also includes an assignment, or in raw_line if it does not:
 		if (!key->empty())
 			name = *key;
 		else
-			name = entry->raw_line;
+			name = read_it->raw_line;
 
 		// Convert variable name to lower case since ini files are
 		// supposed to be case insensitive:
@@ -2698,13 +2886,21 @@ static void ParseConstantsSection()
 		flags =
 		    parse_enum_option_string_prefix<const wchar_t *, VariableFlags>(VariableFlagNames, name.c_str(), &name_pos);
 		if (!(flags & VariableFlags::GLOBAL))
+		{
+			if (write_it != read_it)
+				*write_it = std::move(*read_it);
+			++write_it;
 			continue;
+		}
 		name = name_pos;
 
 		if (!valid_variable_name(name))
 		{
 			IniWarningW(L"Illegal global variable name: \"%ls\"\n - [Constants] @ [%ls]\n", name.c_str(),
 			            ini_namespace->c_str());
+			if (write_it != read_it)
+				*write_it = std::move(*read_it);
+			++write_it;
 			continue;
 		}
 
@@ -2715,19 +2911,26 @@ static void ParseConstantsSection()
 		// If the initialiser is present and simple.
 		float fval = 0.0f;
 		if ((!val->empty()) && (!ParseFloatValue(L"Constants", key->c_str(), *val, fval, true, ini_namespace)))
-
+		{
+			if (write_it != read_it)
+				*write_it = std::move(*read_it);
+			++write_it;
 			continue;
+		}
 
 		if (!RegisterGlobalVariable(name, &fval, flags))
 		{
 			IniWarningW(L"Redeclaration of %ls\n - [Constants] @ [%ls]\n", name.c_str(), ini_namespace->c_str());
+			if (write_it != read_it)
+				*write_it = std::move(*read_it);
+			++write_it;
 			continue;
 		}
 
-		// Remove this line from the ini section data structures so the
-		// command list won't consider it in the 2nd pass:
-		next = section->erase(entry);
+		// Drop this line from the ini section data structures in O(N) via
+		// compaction so the command list won't consider it in the 2nd pass.
 	}
+	section->erase(write_it, section->end());
 }
 
 static constexpr auto true_false_overrule = std::array{
@@ -2850,8 +3053,8 @@ static void ParseShaderOverrideSections()
 
 	G->mShaderOverrideMap.clear();
 
-	lower = ini_sections.lower_bound(wstring(L"ShaderOverride"));
-	upper = prefix_upper_bound(ini_sections, wstring(L"ShaderOverride"));
+	lower = ini_sections.lower_bound(L"ShaderOverride");
+	upper = prefix_upper_bound(ini_sections, L"ShaderOverride");
 	for (i = lower; i != upper; i++)
 	{
 		id = i->first.c_str();
@@ -3070,15 +3273,13 @@ static bool parse_shader_regex_section_replace(const std::wstring *section_id, c
 	std::wstring *wline;
 	std::string aline;
 
-	try
-	{
-		regex_pattern = &regex_group->patterns.at(*pattern_id);
-	}
-	catch (const std::out_of_range &)
+	auto pattern_it = regex_group->patterns.find(*pattern_id);
+	if (pattern_it == regex_group->patterns.end())
 	{
 		IniWarningW(L"Missing corresponding pattern section\n - [%ls]\n", section_id->c_str());
 		return false;
 	}
+	regex_pattern = &pattern_it->second;
 
 	GetIniSection(&section, section_id->c_str());
 	for (entry = section->begin(); entry < section->end(); entry++)
@@ -3109,15 +3310,13 @@ static ShaderRegexGroup *get_regex_group(std::wstring *regex_id, bool allow_crea
 	if (allow_creation)
 		return &shader_regex_groups[*regex_id];
 
-	try
-	{
-		return &shader_regex_groups.at(*regex_id);
-	}
-	catch (const std::out_of_range &)
+	auto it = shader_regex_groups.find(*regex_id);
+	if (it == shader_regex_groups.end())
 	{
 		IniWarningW(L"Missing section\n - [%ls]\n", regex_id->c_str());
 		return nullptr;
 	}
+	return &it->second;
 }
 
 // Bo3b:
@@ -3135,8 +3334,8 @@ static void delete_regex_group(std::wstring *regex_id)
 
 		i->second.command_list.clear();
 		i->second.post_command_list.clear();
+		shader_regex_groups.erase(i);
 	}
-	shader_regex_groups.erase(i);
 }
 
 static void ParseShaderRegexSections()
@@ -3163,8 +3362,8 @@ static void ParseShaderRegexSections()
 	    crc32c_hw(hash, &G->disassemble_undecipherable_custom_data, sizeof(G->disassemble_undecipherable_custom_data));
 	hash = crc32c_hw(hash, &G->patch_cb_offsets, sizeof(G->patch_cb_offsets));
 
-	lower = ini_sections.lower_bound(wstring(L"ShaderRegex"));
-	upper = prefix_upper_bound(ini_sections, wstring(L"ShaderRegex"));
+	lower = ini_sections.lower_bound(L"ShaderRegex");
+	upper = prefix_upper_bound(ini_sections, L"ShaderRegex");
 	for (i = lower; i != upper; i++)
 	{
 		section_id = &i->first;
@@ -3910,8 +4109,8 @@ static void ParseTextureOverrideSections()
 	G->mTextureOverrideMap.clear();
 	G->mFuzzyTextureOverrides.clear();
 
-	lower = ini_sections.lower_bound(wstring(L"TextureOverride"));
-	upper = prefix_upper_bound(ini_sections, wstring(L"TextureOverride"));
+	lower = ini_sections.lower_bound(L"TextureOverride");
+	upper = prefix_upper_bound(ini_sections, L"TextureOverride");
 
 	for (i = lower; i != upper; i++)
 	{
@@ -4214,7 +4413,7 @@ static constexpr auto StencilOps = std::array{
     L"", L"KEEP", L"ZERO", L"REPLACE", L"INCR_SAT", L"DECR_SAT", L"INVERT", L"INCR", L"DECR",
 };
 
-static void ParseStencilOp(wchar_t *key, wchar_t *val, D3D11_DEPTH_STENCILOP_DESC *desc)
+static void ParseStencilOp(const wchar_t *key, const wchar_t *val, D3D11_DEPTH_STENCILOP_DESC *desc)
 {
 	wchar_t func_buf[32];
 	wchar_t both_pass_buf[32];
@@ -4277,7 +4476,6 @@ static void ParseDepthStencilState(CustomShader *shader, const wchar_t *section)
 	D3D11_DEPTH_STENCIL_DESC *desc = &shader->depth_stencil_desc;
 	D3D11_DEPTH_STENCIL_DESC *mask = &shader->depth_stencil_mask;
 	wchar_t setting[MAX_PATH];
-	wchar_t key[32];
 	bool found;
 
 	memset(desc, 0, sizeof(D3D11_DEPTH_STENCIL_DESC));
@@ -4344,14 +4542,14 @@ static void ParseDepthStencilState(CustomShader *shader, const wchar_t *section)
 	if (GetIniStringAndLog(section, L"stencil_front", nullptr, setting, MAX_PATH))
 	{
 		shader->depth_stencil_override = 1;
-		ParseStencilOp(key, setting, &desc->FrontFace);
+		ParseStencilOp(L"stencil_front", setting, &desc->FrontFace);
 		memset(&mask->FrontFace, 0, sizeof(D3D11_DEPTH_STENCILOP_DESC));
 	}
 
 	if (GetIniStringAndLog(section, L"stencil_back", nullptr, setting, MAX_PATH))
 	{
 		shader->depth_stencil_override = 1;
-		ParseStencilOp(key, setting, &desc->BackFace);
+		ParseStencilOp(L"stencil_back", setting, &desc->BackFace);
 		memset(&mask->BackFace, 0, sizeof(D3D11_DEPTH_STENCILOP_DESC));
 	}
 
@@ -4654,12 +4852,12 @@ static void EnumerateCustomShaderSections()
 
 	customShaders.clear();
 
-	lower = ini_sections.lower_bound(wstring(L"BuiltInCustomShader"));
-	upper = prefix_upper_bound(ini_sections, wstring(L"BuiltInCustomShader"));
+	lower = ini_sections.lower_bound(L"BuiltInCustomShader");
+	upper = prefix_upper_bound(ini_sections, L"BuiltInCustomShader");
 	_EnumerateCustomShaderSections(lower, upper);
 
-	lower = ini_sections.lower_bound(wstring(L"CustomShader"));
-	upper = prefix_upper_bound(ini_sections, wstring(L"CustomShader"));
+	lower = ini_sections.lower_bound(L"CustomShader");
+	upper = prefix_upper_bound(ini_sections, L"CustomShader");
 	_EnumerateCustomShaderSections(lower, upper);
 }
 static void ParseCustomShaderSections()
@@ -4760,12 +4958,12 @@ static void EnumerateExplicitCommandListSections()
 
 	explicitCommandListSections.clear();
 
-	lower = ini_sections.lower_bound(wstring(L"BuiltInCommandList"));
-	upper = prefix_upper_bound(ini_sections, wstring(L"BuiltInCommandList"));
+	lower = ini_sections.lower_bound(L"BuiltInCommandList");
+	upper = prefix_upper_bound(ini_sections, L"BuiltInCommandList");
 	_EnumerateExplicitCommandListSections(lower, upper);
 
-	lower = ini_sections.lower_bound(wstring(L"CommandList"));
-	upper = prefix_upper_bound(ini_sections, wstring(L"CommandList"));
+	lower = ini_sections.lower_bound(L"CommandList");
+	upper = prefix_upper_bound(ini_sections, L"CommandList");
 	_EnumerateExplicitCommandListSections(lower, upper);
 }
 
@@ -5372,6 +5570,7 @@ static void MarkAllShadersDeferredUnprocessed()
 		// any that are loaded from disk:
 		i->second.deferred_replacement_processed = false;
 	}
+	G->shader_regex_epoch.fetch_add(1);
 
 	// Future work: If ShaderRegex hash is unchanged leave these shaders in place
 	// and just update the ShaderOverrides & filter_index

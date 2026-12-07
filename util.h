@@ -50,31 +50,6 @@ const DWORD MAX_SHADER_FILE_SIZE = 64 * 1024 * 1024; // 64 MiB
 
 // -----------------------------------------------------------------------------------------------
 
-// This critical section must be held to avoid race conditions when creating
-// any resource. The nvapi functions used to set the resource creation mode
-// affect global state, so if multiple threads are creating resources
-// simultaneously it is possible for mono copy
-// on one thread to affect another. This should be taken before setting the
-// surface creation mode and released only after it has been restored. If the
-// creation mode is not being set it should still be taken around the actual
-// CreateXXX call.
-//
-// The actual variable definition is in the DX11 project to remind anyone using
-// this from another project that they need to InitializeCriticalSection[Pretty]
-extern CRITICAL_SECTION resource_creation_mode_lock;
-
-// Use the pretty lock debugging version if lock.h is included first, otherwise
-// use the regular EnterCriticalSection:
-#ifdef EnterCriticalSectionPretty
-#define LockResourceCreationMode() EnterCriticalSectionPretty(&resource_creation_mode_lock)
-#else
-#define LockResourceCreationMode() EnterCriticalSection(&resource_creation_mode_lock)
-#endif
-
-#define UnlockResourceCreationMode() LeaveCriticalSection(&resource_creation_mode_lock)
-
-// -----------------------------------------------------------------------------------------------
-
 // Create hash code for textures or buffers.
 
 // Wrapped in try/catch because it can crash in Dirt Rally,
@@ -818,7 +793,7 @@ static string BinaryToAsmText(const void *pShaderBytecode, size_t BytecodeLength
 // We previously would overwrite the file only after checking if the contents were different,
 // this relaxes that to just being same file name.
 
-static HRESULT CreateTextFile(wchar_t *fullPath, string *asmText, bool overwrite)
+static HRESULT CreateTextFile(const wchar_t *fullPath, string *asmText, bool overwrite)
 {
 	FILE *f;
 
@@ -828,8 +803,7 @@ static HRESULT CreateTextFile(wchar_t *fullPath, string *asmText, bool overwrite
 		if (f)
 		{
 			fclose(f);
-			LogInfoW(L"    CreateTextFile error: file already exists %s\n", fullPath);
-			return ERROR_FILE_EXISTS;
+			return HRESULT_FROM_WIN32(ERROR_FILE_EXISTS);
 		}
 	}
 
@@ -848,7 +822,7 @@ static HRESULT CreateTextFile(wchar_t *fullPath, string *asmText, bool overwrite
 
 // Specific variant to name files consistently, so we know they are Asm text.
 
-[[maybe_unused]] static HRESULT CreateAsmTextFile(wchar_t *fileDirectory, UINT64 hash, const wchar_t *shaderType,
+[[maybe_unused]] static HRESULT CreateAsmTextFile(const wchar_t *fileDirectory, UINT64 hash, const wchar_t *shaderType,
                                                   const void *pShaderBytecode, size_t bytecodeLength,
                                                   bool patch_cb_offsets)
 {
@@ -863,15 +837,23 @@ static HRESULT CreateTextFile(wchar_t *fullPath, string *asmText, bool overwrite
 			return E_OUTOFMEMORY;
 		}
 
+		wchar_t fileName[32];
+		const int nameLength = swprintf_s(fileName, ARRAYSIZE(fileName), L"%016llx-%ls.txt", hash, shaderType);
+		const size_t directoryLength = wcsnlen_s(fileDirectory, MAX_PATH);
+		if (nameLength < 0 || directoryLength + 1 + static_cast<size_t>(nameLength) >= MAX_PATH)
+			return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
+
 		wchar_t fullPath[MAX_PATH];
-		swprintf_s(fullPath, MAX_PATH, L"%ls\\%016llx-%ls.txt", fileDirectory, hash, shaderType);
+		wmemcpy(fullPath, fileDirectory, directoryLength);
+		fullPath[directoryLength] = L'\\';
+		wmemcpy(fullPath + directoryLength + 1, fileName, static_cast<size_t>(nameLength) + 1);
 
 		HRESULT hr = CreateTextFile(fullPath, &asmText, false);
 
 		if (SUCCEEDED(hr))
-			LogInfoW(L"    storing disassembly to %s\n", fullPath);
+			LogInfoW(L"    storing disassembly to %s\n", fileName);
 		else
-			LogInfoW(L"    error: %x, storing disassembly to %s\n", hr, fullPath);
+			LogInfoW(L"    error: %x, storing disassembly to %s\n", hr, fileName);
 
 		return hr;
 	}

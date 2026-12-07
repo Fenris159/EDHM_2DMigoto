@@ -66,7 +66,7 @@ static std::unordered_map<size_t, LockStack> cached_stacks;
 static std::unordered_set<size_t> reported_stacks;
 static std::set<std::pair<CRITICAL_SECTION *, CRITICAL_SECTION *>> overlay_reported;
 
-static bool lock_dependency_checks_enabled;
+// Protected by g_lock_dependency_checks_enabled in lock.h.
 
 // Future work: If we get any more of these put them in a list
 static uintptr_t ntdll_base, ntdll_end;
@@ -396,7 +396,7 @@ static void EnterCriticalSectionHook(CRITICAL_SECTION *lock)
 
 void _EnterCriticalSectionPretty(CRITICAL_SECTION *lock, const char *function, int line)
 {
-	if (!lock_dependency_checks_enabled)
+	if (!g_lock_dependency_checks_enabled.load())
 		return EnterCriticalSection(lock);
 
 	// Protect against reentrancy:
@@ -470,13 +470,13 @@ static void LeaveCriticalSectionHook(CRITICAL_SECTION *lock)
 static void DeleteCriticalSectionHook(CRITICAL_SECTION *lock)
 {
 	// If a TLS structure hasn't been allocated yet for this thread, we
-	// might be in the TLS allocation itself!
-	if (!TlsGetValue(tls_idx))
+	// might be in the TLS allocation itself! Still forward to the real
+	// DeleteCriticalSection so the underlying OS lock is never leaked.
+	if (!TlsGetValue(tls_idx) || get_tls()->hooking_quirk_protection)
+	{
+		_DeleteCriticalSection(lock);
 		return;
-
-	// Protect against reentrancy:
-	if (get_tls()->hooking_quirk_protection)
-		return;
+	}
 	{
 		ScopedHookingQuirkProtection quirkProtection;
 
@@ -528,9 +528,8 @@ void enable_lock_dependency_checks()
 	HMODULE mod_handle;
 	MODULEINFO mod_info;
 
-	if (lock_dependency_checks_enabled)
+	if (g_lock_dependency_checks_enabled.exchange(true))
 		return;
-	lock_dependency_checks_enabled = true;
 
 	InitializeCriticalSectionPretty(&graph_lock);
 

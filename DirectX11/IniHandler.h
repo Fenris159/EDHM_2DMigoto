@@ -30,8 +30,8 @@ struct IniLine
 	// to resolve references within the namespace:
 	wstring ini_namespace;
 
-	IniLine(wstring &key, wstring &val, wstring &line, const wstring &ini_namespace)
-	    : first(key), second(val), raw_line(line), ini_namespace(ini_namespace)
+	IniLine(wstring key, wstring val, wstring line, const wstring &ini_namespace)
+	    : first(std::move(key)), second(std::move(val)), raw_line(std::move(line)), ini_namespace(ini_namespace)
 	{
 	}
 };

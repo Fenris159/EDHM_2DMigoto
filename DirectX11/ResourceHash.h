@@ -358,6 +358,32 @@ struct RegionHashKeyHasherL2
 	}
 };
 
+struct SpatialHashKeyL2
+{
+	uint32_t offset_x;
+	uint32_t offset_y;
+	uint32_t offset_z;
+	uint32_t cell_size_bits;
+
+	bool operator==(const SpatialHashKeyL2 &other) const
+	{
+		return offset_x == other.offset_x && offset_y == other.offset_y && offset_z == other.offset_z &&
+		       cell_size_bits == other.cell_size_bits;
+	}
+};
+
+struct SpatialHashKeyHasherL2
+{
+	size_t operator()(const SpatialHashKeyL2 &k) const
+	{
+		uint64_t h1 = (static_cast<uint64_t>(k.offset_x) << 32) | k.offset_y;
+		uint64_t h2 = (static_cast<uint64_t>(k.offset_z) << 32) | k.cell_size_bits;
+		uint64_t h = h1 ^ (h2 * 0x9e3779b97f4a7c15ULL);
+		h ^= h >> 33;
+		return static_cast<size_t>(h);
+	}
+};
+
 struct RegionHashKeyL3
 {
 	uint64_t ptr;
@@ -405,17 +431,21 @@ struct RegionHashesCache
 	void Initialize(size_t buffer_size);
 	void Add(const RegionHashKeyL2 &key, uint32_t hash);
 	uint32_t Get(const RegionHashKeyL2 &key);
+	void AddSpatial(const SpatialHashKeyL2 &key, uint32_t hash);
+	bool GetSpatial(const SpatialHashKeyL2 &key, uint32_t *out_hash) const;
 	size_t GetSize();
 	void Invalidate(size_t start, size_t end);
 	void Clear();
 
   private:
 	bool GetRegionVersion(const RegionHashKeyL2 &key, uint64_t *version) const;
+	bool GetSpatialVersion(const SpatialHashKeyL2 &key, uint64_t *version) const;
 
 	// Cache of per-region hashes for given buffer.
 	// Key = region offset, Value = CRC32 hash of that region.
 	// Avoids recomputing hashes for the same draw-call regions.
 	std::unique_ptr<FlatHashMap<RegionHashKeyL2, RegionCacheEntry, RegionHashKeyHasherL2>> cache;
+	std::unique_ptr<FlatHashMap<SpatialHashKeyL2, RegionCacheEntry, SpatialHashKeyHasherL2>> spatial_cache;
 	std::vector<uint64_t> page_versions;
 	std::vector<uint64_t> block_versions;
 	uint64_t next_version = 0;
@@ -429,6 +459,8 @@ struct ResourceHandleInfo
 	uint32_t hash = 0;
 	uint32_t orig_hash = 0; // Original hash at the time of creation
 	uint32_t data_hash = 0; // Just the data hash for track_texture_updates
+	bool has_desc = false;
+	bool initial_data_used_in_hash = false;
 
 	// CPU-side copy of the resource data captured via hooks or staging buffer.
 	// Used to compute hashes for arbitrary regions without re-mapping
@@ -450,12 +482,15 @@ struct ResourceHandleInfo
 	// copy is safer but wasteful.
 	union
 	{
+		D3D11_BUFFER_DESC descBuf;
+		D3D11_TEXTURE1D_DESC desc1D;
 		D3D11_TEXTURE2D_DESC desc2D;
 		D3D11_TEXTURE3D_DESC desc3D;
 	};
 
 	void InitializeDataCache(size_t size, size_t offset = 0);
 	void SetDataCache(const void *src, size_t size);
+	void AdoptDataCache(std::shared_ptr<uint8_t[]> data, size_t size);
 	void SetDataCacheRegion(const void *src, size_t size, UINT offset);
 	// Clears cached region hashes and invalidates cached buffer data.
 	// Should be called when the underlying resource contents change.
@@ -464,6 +499,8 @@ struct ResourceHandleInfo
 
 	void CacheRegionHash(const RegionHashKeyL2 &key, uint32_t hash) const;
 	uint32_t GetCachedRegionHash(const RegionHashKeyL2 &key) const;
+	void CacheSpatialHash(const SpatialHashKeyL2 &key, uint32_t hash) const;
+	bool GetCachedSpatialHash(const SpatialHashKeyL2 &key, uint32_t *out_hash) const;
 };
 
 struct CopySubresourceRegionContamination
@@ -581,6 +618,7 @@ class CustomResource;
 // Irreversible retirement after runtime work has stopped, before global teardown.
 // Late COM callbacks must not touch Globals or its locks after this point.
 void RetireResourceRegistry() noexcept;
+void BackfillResourceInfoFromLiveResources();
 
 class ResourceReleaseTracker : public IUnknown
 {

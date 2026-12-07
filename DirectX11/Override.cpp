@@ -272,8 +272,6 @@ void KeyOverrideCycle::ParseIniSection(LPCWSTR section)
 	OverrideParams params;
 	OverrideVars vars;
 	bool is_conditional;
-	CommandListExpression condition_expression;
-	CommandList activate_command_list, deactivate_command_list;
 	IniSectionVector *section_vec = nullptr;
 	IniSectionVector::iterator entry;
 	CommandListVariable *var = nullptr;
@@ -358,6 +356,8 @@ void KeyOverrideCycle::ParseIniSection(LPCWSTR section)
 			}
 		}
 
+		CommandListExpression condition_expression;
+		CommandList activate_command_list, deactivate_command_list;
 		is_conditional = condition.as_expression(section, &condition_expression);
 		run.as_run_command(section, &activate_command_list, &deactivate_command_list);
 
@@ -666,11 +666,12 @@ void OverrideTransition::ScheduleTransition(HackerDevice *wrapper [[maybe_unused
 
 void OverrideTransition::UpdatePresets(HackerDevice *wrapper)
 {
-	PresetOverrideMap::iterator i;
+	if (presetOverrides.empty())
+		return;
 
 	// Deactivate any presets that were not triggered this frame:
-	for (i = presetOverrides.begin(); i != presetOverrides.end(); i++)
-		i->second.Update(wrapper);
+	for (auto &entry : presetOverrides)
+		entry.second.Update(wrapper);
 }
 
 static float _UpdateTransition(struct OverrideTransitionParam *transition, ULONGLONG now)
@@ -706,6 +707,9 @@ static float _UpdateTransition(struct OverrideTransitionParam *transition, ULONG
 
 void OverrideTransition::UpdateTransitions(HackerDevice *wrapper)
 {
+	if (params.empty() && vars.empty() && pending_post_command_lists.empty())
+		return;
+
 	std::map<OverrideParam, OverrideTransitionParam>::iterator i;
 	std::map<CommandListVariable *, OverrideTransitionParam>::iterator j;
 	ULONGLONG now = GetTickCount64();

@@ -122,6 +122,7 @@ class AdvancedHuntingState
 
 bool AdvancedHuntingConfigured();
 bool AdvancedHuntingActive();
+void SetAdvancedHuntingConfigured(bool enabled);
 bool GetAdvancedHuntingStateForDraw(UINT64 vertex_shader, UINT64 pixel_shader, AdvancedHuntingShaderStage *stage,
                                     UINT64 *hash, bool *parent_matches);
 bool SubmitAdvancedHuntingContext(const AdvancedHuntingContext &context);

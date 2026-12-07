@@ -812,35 +812,36 @@ ResourceHandleInfo *GetResourceHandleInfo(ID3D11Resource *resource)
 	std::unordered_map<ID3D11Resource *, ResourceHandleInfo>::iterator j;
 	ResourceHandleInfo *ret = nullptr;
 
-	EnterCriticalSectionPretty(&G->mResourcesLock);
+	AcquireSRWLockShared(&G->mResourcesLock);
 
 	j = lookup_resource_handle_info(resource);
 	if (j != G->mResources.end())
 		ret = &j->second;
 
-	LeaveCriticalSection(&G->mResourcesLock);
+	ReleaseSRWLockShared(&G->mResourcesLock);
 
 	return ret;
 }
 
-// Must be called with the critical section held to protect mResources against
-// simultaneous reads & modifications
 uint32_t GetOrigResourceHash(ID3D11Resource *resource)
 {
-	ResourceHandleInfo *handle_info = GetResourceHandleInfo(resource);
-	if (handle_info)
-		return handle_info->orig_hash;
-
-	return 0;
+	uint32_t orig_hash = 0;
+	AcquireSRWLockShared(&G->mResourcesLock);
+	const auto j = lookup_resource_handle_info(resource);
+	if (j != G->mResources.end())
+		orig_hash = j->second.orig_hash;
+	ReleaseSRWLockShared(&G->mResourcesLock);
+	return orig_hash;
 }
 
-// Must be called with the critical section held to protect mResources against
-// simultaneous reads & modifications
 uint32_t GetResourceHash(ID3D11Resource *resource)
 {
-	ResourceHandleInfo *handle_info = GetResourceHandleInfo(resource);
-	if (handle_info)
-		return handle_info->hash;
+	uint32_t hash = 0;
+	AcquireSRWLockShared(&G->mResourcesLock);
+	const auto j = lookup_resource_handle_info(resource);
+	if (j != G->mResources.end())
+		hash = j->second.hash;
+	ReleaseSRWLockShared(&G->mResourcesLock);
 
 	// We can get here for a few legitimate reasons where a resource has
 	// not been hashed. Resources created by 3DMigoto bypass the
@@ -852,7 +853,7 @@ uint32_t GetResourceHash(ID3D11Resource *resource)
 	//
 	// Return a 0 so it is obvious that this resource has not been hashed.
 
-	return 0;
+	return hash;
 }
 
 uint32_t CalcTexture1DDataHash(const D3D11_TEXTURE1D_DESC *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData)
@@ -1251,8 +1252,8 @@ out_unlock:
 
 bool MapTrackResourceHashUpdate(ID3D11Resource *pResource, UINT Subresource)
 {
-	if (G->hunting && G->track_texture_updates != 2)
-	{ // Any hunting mode - want to catch hash contamination even while soft disabled
+	if ((G->hunting == HUNTING_MODE_ENABLED || G->hunting_configured.load()) && G->track_texture_updates != 2)
+	{ // Track contamination whenever hunting is active or toggleable
 		MarkResourceHashContaminated(pResource, Subresource, nullptr, 0, 'M', 0, 0, 0, nullptr);
 	}
 
@@ -1280,6 +1281,45 @@ static_assert(std::is_trivially_destructible_v<decltype(resource_registry_active
 void RetireResourceRegistry() noexcept
 {
 	resource_registry_active.store(false);
+}
+
+void BackfillResourceInfoFromLiveResources()
+{
+	if (!G)
+		return;
+
+	// Follow the documented lock order (mCriticalSection before mResourcesLock).
+	EnterCriticalSectionPretty(&G->mCriticalSection);
+	AcquireSRWLockShared(&G->mResourcesLock);
+	for (const auto &entry : G->mResources)
+	{
+		const ResourceHandleInfo &info = entry.second;
+		if (!info.has_desc || G->mResourceInfo.find(info.orig_hash) != G->mResourceInfo.end())
+			continue;
+
+		ResourceHashInfo &hash_info = G->mResourceInfo[info.orig_hash];
+		switch (info.type)
+		{
+		case D3D11_RESOURCE_DIMENSION_BUFFER:
+			hash_info = info.descBuf;
+			break;
+		case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
+			hash_info = info.desc1D;
+			break;
+		case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
+			hash_info = info.desc2D;
+			break;
+		case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
+			hash_info = info.desc3D;
+			break;
+		default:
+			G->mResourceInfo.erase(info.orig_hash);
+			continue;
+		}
+		hash_info.initial_data_used_in_hash = info.initial_data_used_in_hash;
+	}
+	ReleaseSRWLockShared(&G->mResourcesLock);
+	LeaveCriticalSection(&G->mCriticalSection);
 }
 
 // {4A40BF2F-6358-470F-BA0A-662E3E2D8CD3}
@@ -1370,9 +1410,9 @@ ULONG STDMETHODCALLTYPE ResourceReleaseTracker::Release(void)
 		////////////////////////////////////////////////////////////
 		if (resource_registry_active.load())
 		{
-			EnterCriticalSectionPretty(&G->mResourcesLock);
+			AcquireSRWLockExclusive(&G->mResourcesLock);
 			G->mResources.erase(resource);
-			LeaveCriticalSection(&G->mResourcesLock);
+			ReleaseSRWLockExclusive(&G->mResourcesLock);
 		}
 		this->~ResourceReleaseTracker();
 		HeapFree(GetProcessHeap(), 0, this);
@@ -1815,6 +1855,8 @@ template <typename DescType>
 static void find_texture_overrides_for_desc(const DescType *desc, TextureOverrideMatches *matches,
                                             DrawCallInfo *call_info)
 {
+	if (G->mFuzzyTextureOverrides.empty())
+		return;
 	FuzzyTextureOverrides::iterator i;
 	const bool profile = Profiling::mode == Profiling::Mode::SUMMARY;
 	Profiling::State timing{};
@@ -1867,6 +1909,8 @@ template void find_texture_overrides<D3D11_TEXTURE3D_DESC>(uint32_t hash, const 
 void find_texture_overrides_for_resource_desc(ID3D11Resource *resource, TextureOverrideMatches *matches,
                                               DrawCallInfo *call_info)
 {
+	if (G->mFuzzyTextureOverrides.empty())
+		return;
 	D3D11_RESOURCE_DIMENSION dimension;
 	resource->GetType(&dimension);
 	switch (dimension)
@@ -1963,6 +2007,8 @@ void RegionHashesCache::Initialize(size_t buffer_size)
 		data_size = buffer_size;
 		if (cache)
 			cache->clear();
+		if (spatial_cache)
+			spatial_cache->clear();
 	}
 	else
 	{
@@ -2049,9 +2095,58 @@ uint32_t RegionHashesCache::Get(const RegionHashKeyL2 &key)
 	return entry->hash;
 }
 
+bool RegionHashesCache::GetSpatialVersion(const SpatialHashKeyL2 &key, uint64_t *version) const
+{
+	if (!version || data_size < 4)
+		return false;
+
+	const size_t max_index = (data_size - 4) / 4;
+	if (key.offset_x > max_index || key.offset_y > max_index || key.offset_z > max_index)
+		return false;
+
+	// Each 4-byte aligned float lies entirely within a single 256-byte page.
+	const uint64_t vx = page_versions[(static_cast<size_t>(key.offset_x) * 4) / PAGE_SIZE];
+	const uint64_t vy = page_versions[(static_cast<size_t>(key.offset_y) * 4) / PAGE_SIZE];
+	const uint64_t vz = page_versions[(static_cast<size_t>(key.offset_z) * 4) / PAGE_SIZE];
+	*version = (std::max)(vx, (std::max)(vy, vz));
+	return true;
+}
+
+void RegionHashesCache::AddSpatial(const SpatialHashKeyL2 &key, uint32_t hash)
+{
+	uint64_t version = 0;
+	if (!GetSpatialVersion(key, &version))
+		return;
+
+	if (!spatial_cache)
+		spatial_cache = std::make_unique<FlatHashMap<SpatialHashKeyL2, RegionCacheEntry, SpatialHashKeyHasherL2>>(16);
+
+	RegionCacheEntry entry{};
+	entry.hash = hash;
+	entry.version = version;
+	spatial_cache->insert(key, entry);
+}
+
+bool RegionHashesCache::GetSpatial(const SpatialHashKeyL2 &key, uint32_t *out_hash) const
+{
+	if (!spatial_cache || !out_hash)
+		return false;
+
+	const RegionCacheEntry *entry = spatial_cache->find_ptr(key);
+	if (!entry)
+		return false;
+
+	uint64_t version = 0;
+	if (!GetSpatialVersion(key, &version) || entry->version != version)
+		return false;
+
+	*out_hash = entry->hash;
+	return true;
+}
+
 size_t RegionHashesCache::GetSize()
 {
-	return cache ? cache->size() : 0;
+	return (cache ? cache->size() : 0) + (spatial_cache ? spatial_cache->size() : 0);
 }
 
 // Invalidate a byte range by bumping page versions.
@@ -2100,6 +2195,8 @@ void RegionHashesCache::Clear()
 	//LogInfo("RegionHashesCache::Clear\n");
 	if (cache)
 		cache->clear();
+	if (spatial_cache)
+		spatial_cache->clear();
 	// Reset all versions so existing entries (if any reused) become invalid.
 	std::fill(page_versions.begin(), page_versions.end(), 0);
 	std::fill(block_versions.begin(), block_versions.end(), 0);
@@ -2142,6 +2239,15 @@ void ResourceHandleInfo::SetDataCache(const void *src, size_t size)
 
 	//cached_data_hash = crc32c_hw(0, GetCachedData(), size);
 	//LogInfo("SetDataCache size=%d, data_hash=%08lx\n", size, cached_data_hash);
+}
+
+void ResourceHandleInfo::AdoptDataCache(std::shared_ptr<uint8_t[]> data, size_t size)
+{
+	if (!data || !size)
+		return;
+
+	InitializeDataCache(size);
+	cached_data = std::move(data);
 }
 
 void ResourceHandleInfo::SetDataCacheRegion(const void *src, size_t region_size, UINT offset)
@@ -2221,6 +2327,19 @@ uint32_t ResourceHandleInfo::GetCachedRegionHash(const RegionHashKeyL2 &key) con
 	return region_hashes_cache->Get(key);
 }
 
+void ResourceHandleInfo::CacheSpatialHash(const SpatialHashKeyL2 &key, uint32_t hash) const
+{
+	if (region_hashes_cache)
+		region_hashes_cache->AddSpatial(key, hash);
+}
+
+bool ResourceHandleInfo::GetCachedSpatialHash(const SpatialHashKeyL2 &key, uint32_t *out_hash) const
+{
+	if (!region_hashes_cache)
+		return false;
+	return region_hashes_cache->GetSpatial(key, out_hash);
+}
+
 // Helper function that clears region hash cache for a specific D3D resource.
 // Used when the underlying resource contents may have changed.
 void ClearResourceRegionHashCache(ID3D11Resource *resource)
@@ -2257,6 +2376,8 @@ static bool CacheBufferData(HackerContext *context, ID3D11Buffer *buffer, Resour
 	// Query the buffer size.
 	D3D11_BUFFER_DESC desc;
 	buffer->GetDesc(&desc);
+	if (desc.ByteWidth == 0)
+		return false;
 
 	// Acquire a cached staging buffer. Buffers are pooled by size and reused
 	// across calls to avoid repeated CreateBuffer() overhead.
@@ -2265,16 +2386,6 @@ static bool CacheBufferData(HackerContext *context, ID3D11Buffer *buffer, Resour
 	if (!staging)
 	{
 		LogInfo("CacheBufferData: Failed to acquire staging buffer\n");
-		return false;
-	}
-
-	// Allocate a CPU-owned copy. The mapped staging memory becomes invalid
-	// after Unmap(), so the contents must be copied before releasing it.
-	// SetDataCache copies these bytes; this buffer is only a temporary.
-	std::unique_ptr<void, decltype(&free)> copy(malloc(desc.ByteWidth), free);
-	if (!copy)
-	{
-		LogInfo("CacheBufferData: Out of memory\n");
 		return false;
 	}
 
@@ -2300,6 +2411,16 @@ static bool CacheBufferData(HackerContext *context, ID3D11Buffer *buffer, Resour
 		return false;
 	}
 
+	// Allocate the final CPU snapshot buffer directly and adopt it under the
+	// lock to avoid a second allocation and memcpy.
+	std::shared_ptr<uint8_t[]> copy(new (std::nothrow) uint8_t[desc.ByteWidth]);
+	if (!copy)
+	{
+		context->Unmap(staging, 0);
+		LogInfo("CacheBufferData: Out of memory\n");
+		return false;
+	}
+
 	// Preserve the contents before unmapping the staging resource.
 	memcpy(copy.get(), mapped.pData, desc.ByteWidth);
 
@@ -2308,7 +2429,7 @@ static bool CacheBufferData(HackerContext *context, ID3D11Buffer *buffer, Resour
 	// Store a CPU copy of the entire buffer so region hashes can be
 	// computed without re-mapping the resource multiple times.
 	EnterCriticalSectionPretty(&G->mCriticalSection);
-	handle_info->SetDataCache(copy.get(), desc.ByteWidth);
+	handle_info->AdoptDataCache(std::move(copy), desc.ByteWidth);
 	LeaveCriticalSection(&G->mCriticalSection);
 
 	//handle_info->cached_data_hash = crc32c_hw(0, handle_info->cached_data, handle_info->cached_data_size);
@@ -2665,13 +2786,15 @@ uint32_t GetSpatialHash(HackerContext *context, ID3D11Buffer *buffer, UINT offse
 		return 0;
 	}
 
-	uint32_t hash;
+	uint32_t hash = 0;
 
-	// Lookup offset in L2 cache. This one is slower and requires `handle_info` lookup.
-	RegionHashKeyL2 level_2_cache_key{offset_x ^ (offset_y * 0x9e3779b9u) ^ (offset_z * 0x85ebca6bu),
-	                                  BitCastToUint(cell_size)};
-	hash = handle_info->GetCachedRegionHash(level_2_cache_key);
-	if (hash)
+	// CustomResource views share cached_data with another resource whose
+	// SetDataCacheRegion() updates do not bump this alias's page_versions;
+	// bypass the spatial L2 cache for aliases so shared-buffer updates are
+	// observed immediately.
+	const bool use_spatial_l2_cache = (custom_resource == nullptr);
+	const SpatialHashKeyL2 level_2_cache_key{offset_x, offset_y, offset_z, BitCastToUint(cell_size)};
+	if (use_spatial_l2_cache && handle_info->GetCachedSpatialHash(level_2_cache_key, &hash))
 	{
 		//region_hashes_global_cache.insert(level_3_cache_key, hash);
 		LeaveCriticalSection(&G->mCriticalSection);
@@ -2680,7 +2803,7 @@ uint32_t GetSpatialHash(HackerContext *context, ID3D11Buffer *buffer, UINT offse
 	}
 
 	// Check if cached buffer snapshot exists in RAM
-	if (!handle_info->cached_data_size)
+	if (!handle_info->cached_data || !handle_info->cached_data_size)
 	{
 		LeaveCriticalSection(&G->mCriticalSection);
 		if (custom_resource == nullptr)
@@ -2710,22 +2833,21 @@ uint32_t GetSpatialHash(HackerContext *context, ID3D11Buffer *buffer, UINT offse
 	const size_t min_buffer_size = max_offset * 4 + 4;
 
 	// Exact-fit buffers are valid (last float occupies the final 4 bytes).
-	if (min_buffer_size > handle_info->cached_data_size)
+	const uint8_t *ptr = handle_info->GetCachedData();
+	if (!ptr || min_buffer_size > handle_info->cached_data_size)
 	{
 		LeaveCriticalSection(&G->mCriticalSection);
 		return 0;
 	}
-
-	// Make pointer for given offset in L1 cache (raw data).
-	const uint8_t *ptr = handle_info->GetCachedData();
 
 	const auto *data = reinterpret_cast<const float *>(ptr);
 
 	// Compute spatial hash for the 3D coordinates.
 	hash = PackCellCoords(data[offset_x], data[offset_y], data[offset_z], cell_size);
 
-	// Store computed region hash in the L2 cache (local per ResourceHandleInfo).
-	handle_info->CacheRegionHash(level_2_cache_key, hash);
+	// Store computed spatial hash in the L2 cache (local per ResourceHandleInfo).
+	if (use_spatial_l2_cache)
+		handle_info->CacheSpatialHash(level_2_cache_key, hash);
 	// Store computed region hash in the L3 cache (global per-frame).
 	//region_hashes_global_cache.insert(level_3_cache_key, hash);
 

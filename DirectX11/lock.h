@@ -1,11 +1,22 @@
 #pragma once
 
 #include <windows.h>
+#include <atomic>
 #include <vector>
 
+inline std::atomic<bool> g_lock_dependency_checks_enabled{false};
+
 // This version of EnterCriticalSection will use the function and line number
-// in any lock stacks dumped when potential deadlock hazards are detected:
-#define EnterCriticalSectionPretty(lock) _EnterCriticalSectionPretty(lock, __FUNCTION__, __LINE__)
+// in any lock stacks dumped when potential deadlock hazards are detected.
+// Fast-paths directly to EnterCriticalSection when debug_locks=0 (default).
+#define EnterCriticalSectionPretty(lock)                                                                               \
+	do                                                                                                                 \
+	{                                                                                                                  \
+		if (!g_lock_dependency_checks_enabled.load(std::memory_order_relaxed))                                         \
+			EnterCriticalSection(lock);                                                                                \
+		else                                                                                                           \
+			_EnterCriticalSectionPretty(lock, __FUNCTION__, __LINE__);                                                 \
+	} while (0)
 void _EnterCriticalSectionPretty(CRITICAL_SECTION *lock, const char *function, int line);
 
 class CriticalSectionLock
