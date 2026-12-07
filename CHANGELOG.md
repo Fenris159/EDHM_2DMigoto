@@ -18,6 +18,36 @@ DLL file properties (`version.h`) match package SemVer (same MAJOR.MINOR.PATCH a
 
 - Further EDHM smoke validation against stock 3Dmigoto / EDHM packages
 
+## [2.0.0-rc.1] - 2026-12-07
+
+This release candidate includes the runtime changes developed since v0.1.9,
+including the changes recorded under 1.0.0.
+
+### Changed
+
+- Slimmed the Direct3D 11 runtime by removing unused Direct3D 9, stereo, and
+  NVAPI code and reducing the DirectXTK components linked into the DLL.
+- Reduced startup and configuration reload work by indexing INI sections and
+  reusing shader regex match data. The runtime also skips unused work during
+  ordinary drawing, resource copies, and presentation.
+- Reduced per-frame input polling by sharing key state across bindings. The
+  overlay creates its graphics resources when a notice, hunting, or profiling
+  needs to draw.
+
+### Fixed
+
+- Preserve D3D11 device and context wrapper lifetimes across interface queries
+  and final releases. If device hook installation fails, the runtime falls
+  back to the wrapper.
+- Keep Frame Analysis available with `hunting=2`. Enabling hunting through
+  a live reload populates metadata for resources that already exist.
+- Refresh deferred shader checks after `reload_fixes` and clear the tracked
+  compute shader when the context is reset.
+- Apply input-layout format and offset changes before the draw that uses them.
+  Keep spatial buffer reads current when custom resources share backing data.
+- Skip draws and dispatches that would read unsupported typed UAV formats,
+  including work submitted through command lists.
+
 ## [1.0.0] - 2026-12-03
 
 ### Changed
@@ -727,7 +757,8 @@ DLL file properties (`version.h`) match package SemVer (same MAJOR.MINOR.PATCH a
 - `d3dcompiler_47.dll` remains the Microsoft redistributable (SDK / EDHM package)
 - Stereo features remain stripped (2Dmigoto); XXMI performance-oriented code paths retained
 
-[Unreleased]: https://github.com/Fenris159/EDHM_2DMigoto/compare/v0.1.4...HEAD
+[Unreleased]: https://github.com/Fenris159/EDHM_2DMigoto/compare/v2.0.0-rc.1...HEAD
+[2.0.0-rc.1]: https://github.com/Fenris159/EDHM_2DMigoto/compare/v0.1.9...v2.0.0-rc.1
 [0.1.4]: https://github.com/Fenris159/EDHM_2DMigoto/compare/v0.1.3...v0.1.4
 [0.1.4-beta.3]: https://github.com/Fenris159/EDHM_2DMigoto/compare/v0.1.4-beta.2...v0.1.4-beta.3
 [0.1.4-beta.2]: https://github.com/Fenris159/EDHM_2DMigoto/compare/v0.1.4-beta.1...v0.1.4-beta.2

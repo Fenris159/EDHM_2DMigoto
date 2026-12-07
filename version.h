@@ -27,7 +27,7 @@
 
 // Package version for this EDHM compatibility build. Product attribution stays
 // with 3Dmigoto; EDHM_2DMigoto is the repository and distribution name.
-#define VERSION_MAJOR 1
+#define VERSION_MAJOR 2
 #define VERSION_MINOR 0
 #define VERSION_REVISION 0
 
