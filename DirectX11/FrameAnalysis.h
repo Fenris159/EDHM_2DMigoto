@@ -86,7 +86,7 @@ typedef std::unique_ptr<FrameAnalysisDeferredTex2D> FrameAnalysisDeferredTex2DPt
 class FrameAnalysisContext : public HackerContext
 {
   private:
-	template <class ID3D11Shader> void FrameAnalysisLogShaderHash(ID3D11Shader *shader);
+	void FrameAnalysisLogShaderHash(ID3D11DeviceChild *shader);
 	void FrameAnalysisLogResourceHash(ID3D11Resource *resource);
 	void FrameAnalysisLogResource(int slot, const char *slot_name, ID3D11Resource *resource);
 	void FrameAnalysisLogResourceArray(UINT start, UINT len, ID3D11Resource *const *ppResources);
@@ -96,10 +96,21 @@ class FrameAnalysisContext : public HackerContext
 	void FrameAnalysisLogAsyncQuery(ID3D11Asynchronous *async);
 	void FrameAnalysisLogData(void *buf, UINT size);
 	void FrameAnalysisLogResourceHashInline(ID3D11Resource *resource);
-	void FrameAnalysisLogConstantBuffer(int slot, char *slot_name, ID3D11Resource *resource, UINT first_constant,
+	void FrameAnalysisLogConstantBuffer(int slot, const char *slot_name, ID3D11Resource *resource, UINT first_constant,
 	                                    UINT num_constants);
 	void FrameAnalysisLogConstantBufferArray(UINT start, UINT len, ID3D11Resource *const *ppResources,
 	                                         const UINT *pFirstConstant, const UINT *pNumConstants);
+	bool PrepareFrameAnalysisLog();
+	void LogStageBuffers(const char *name, UINT start, UINT num, ID3D11Buffer *const *buffers);
+	void LogStageBuffers1(const char *name, UINT start, UINT num, ID3D11Buffer *const *buffers, const UINT *first,
+	                      const UINT *counts, bool log_offsets);
+	void LogStageViews(const char *name, UINT start, UINT num, ID3D11ShaderResourceView *const *views);
+	void LogStageSamplers(const char *name, UINT start, UINT num, ID3D11SamplerState *const *samplers);
+	void LogStageSetShader(const char *name, const char *param, ID3D11DeviceChild *shader,
+	                       ID3D11ClassInstance *const *instances, UINT num_instances);
+	void LogStageGetShader(const char *name, const char *param, ID3D11DeviceChild *const *shader,
+	                       ID3D11ClassInstance **instances, UINT *num_instances);
+	void FinishDrawOrDispatch(bool compute, DrawCallInfo *call_info);
 
 	FILE *frame_analysis_log;
 	unsigned draw_call;
@@ -164,6 +175,7 @@ class FrameAnalysisContext : public HackerContext
 	void dump_deferred_resources(ID3D11CommandList *command_list);
 	void finish_deferred_resources(ID3D11CommandList *command_list);
 
+	void AppendResourceHashToFilename(wchar_t *&pos, size_t &rem, ID3D11Resource *handle, uint32_t override_hash);
 	HRESULT FrameAnalysisFilename(wchar_t *filename, size_t size, bool compute, const wchar_t *reg, char shader_type,
 	                              int idx, ID3D11Resource *handle, uint32_t override_hash = 0);
 	HRESULT FrameAnalysisFilenameResource(wchar_t *filename, size_t size, const wchar_t *type, ID3D11Resource *handle,
@@ -188,6 +200,7 @@ class FrameAnalysisContext : public HackerContext
 	void determine_vb_count(UINT *count, ID3D11Buffer *staged_ib_for_vb, DrawCallInfo *call_info, UINT ib_off_for_vb,
 	                        DXGI_FORMAT ib_fmt);
 
+	bool ShouldClearAnalysisView(ID3D11View *view);
 	void FrameAnalysisClearRT(ID3D11RenderTargetView *target);
 	void FrameAnalysisClearUAV(ID3D11UnorderedAccessView *uav);
 	void update_per_draw_analyse_options();
@@ -226,37 +239,8 @@ class FrameAnalysisContext : public HackerContext
 	    /* [in] */ REFIID riid,
 	    /* [iid_is][out] */ _COM_Outptr_ void __RPC_FAR * __RPC_FAR * ppvObject);
 
-	ULONG STDMETHODCALLTYPE AddRef(void);
-
-	ULONG STDMETHODCALLTYPE Release(void);
-
-	// ******************* ID3D11DeviceChild interface
-
-	STDMETHOD_(void, GetDevice)(THIS_
-	                                /* [annotation] */
-	                                __out ID3D11Device **ppDevice);
-
-	STDMETHOD(GetPrivateData)(THIS_
-	                              /* [annotation] */
-	                              __in REFGUID guid,
-	                          /* [annotation] */
-	                          __inout UINT *pDataSize,
-	                          /* [annotation] */
-	                          __out_bcount_opt(*pDataSize) void *pData);
-
-	STDMETHOD(SetPrivateData)(THIS_
-	                              /* [annotation] */
-	                              __in REFGUID guid,
-	                          /* [annotation] */
-	                          __in UINT DataSize,
-	                          /* [annotation] */
-	                          __in_bcount_opt(DataSize) const void *pData);
-
-	STDMETHOD(SetPrivateDataInterface)(THIS_
-	                                       /* [annotation] */
-	                                       __in REFGUID guid,
-	                                   /* [annotation] */
-	                                   __in_opt const IUnknown *pData);
+	// AddRef, Release, and ID3D11DeviceChild methods are inherited directly
+	// from HackerContext without redundant pass-through overrides.
 
 	// ******************* ID3D11DeviceContext interface
 

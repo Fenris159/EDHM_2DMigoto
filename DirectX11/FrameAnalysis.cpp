@@ -20,7 +20,7 @@
 #include <shobjidl.h>
 #include <shlguid.h>
 
-#include <stdexcept>
+#include <cstring>
 
 // Flag introduced in Windows 10 Fall Creators Update
 // Someone was clearly on crack when they decided this flag was necessary
@@ -48,35 +48,27 @@ FrameAnalysisContext::~FrameAnalysisContext()
 		fclose(frame_analysis_log);
 }
 
-void FrameAnalysisContext::vFrameAnalysisLog(const char *fmt, va_list ap)
+static inline bool ShouldLogFrameAnalysis(const FILE *log) noexcept
 {
-	wchar_t filename[MAX_PATH];
+	return G->analyse_frame || gLogDebug || log != nullptr;
+}
 
-	LogDebugNoNL("FrameAnalysisContext(%s@%p)::", type_name(this), this);
-	vLogDebug(fmt, ap);
-
+bool FrameAnalysisContext::PrepareFrameAnalysisLog()
+{
 	if (!G->analyse_frame)
 	{
 		if (frame_analysis_log)
 			fclose(frame_analysis_log);
 		frame_analysis_log = nullptr;
-		return;
+		return false;
 	}
 
-	// DSS note: the below comment was originally referring to the
-	// C->cur_analyse_options & FrameAnalysisOptions::LOG test we used to
-	// have here, but even though we removed that test this is still a good
-	// reminder for other settings as well.
-	//
 	// Using the global analyse options here as the local copy in the
-	// context is only updated after draw calls. We could potentially
-	// process the triggers here, but this function is intended to log
-	// other calls as well where that wouldn't make sense. We could change
-	// it so that this is called from FrameAnalysisAfterDraw, but we want
-	// to log calls for deferred contexts here as well.
-
+	// context is only updated after draw calls, and we want to log calls
+	// for deferred contexts here as well.
 	if (!frame_analysis_log)
 	{
+		wchar_t filename[MAX_PATH];
 		// Use the original context to check the type, otherwise we
 		// will recursively call ourselves:
 		if (GetPassThroughOrigContext1()->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE)
@@ -88,7 +80,7 @@ void FrameAnalysisContext::vFrameAnalysisLog(const char *fmt, va_list ap)
 		if (!frame_analysis_log)
 		{
 			LogInfoW(L"Error opening %s\n", filename);
-			return;
+			return false;
 		}
 		draw_call = 1;
 
@@ -100,62 +92,27 @@ void FrameAnalysisContext::vFrameAnalysisLog(const char *fmt, va_list ap)
 	if (G->def_analyse_options & FrameAnalysisOptions::HOLD)
 		fprintf(frame_analysis_log, "%u.", G->analyse_frame_no);
 	fprintf(frame_analysis_log, "%06u ", draw_call);
+	return true;
+}
+
+void FrameAnalysisContext::vFrameAnalysisLog(const char *fmt, va_list ap)
+{
+	LogDebugNoNL("FrameAnalysisContext(%s@%p)::", type_name(this), this);
+	vLogDebug(fmt, ap);
+
+	if (!PrepareFrameAnalysisLog())
+		return;
 
 	vfprintf(frame_analysis_log, fmt, ap);
 }
 
 void FrameAnalysisContext::vFrameAnalysisLogW(const wchar_t *fmt, va_list ap)
 {
-	wchar_t filename[MAX_PATH];
-
 	LogDebugNoNL("FrameAnalysisContext(%s@%p)::", type_name(this), this);
 	vLogDebugW(fmt, ap);
 
-	if (!G->analyse_frame)
-	{
-		if (frame_analysis_log)
-			fclose(frame_analysis_log);
-		frame_analysis_log = nullptr;
+	if (!PrepareFrameAnalysisLog())
 		return;
-	}
-
-	// DSS note: the below comment was originally referring to the
-	// C->cur_analyse_options & FrameAnalysisOptions::LOG test we used to
-	// have here, but even though we removed that test this is still a good
-	// reminder for other settings as well.
-	//
-	// Using the global analyse options here as the local copy in the
-	// context is only updated after draw calls. We could potentially
-	// process the triggers here, but this function is intended to log
-	// other calls as well where that wouldn't make sense. We could change
-	// it so that this is called from FrameAnalysisAfterDraw, but we want
-	// to log calls for deferred contexts here as well.
-
-	if (!frame_analysis_log)
-	{
-		// Use the original context to check the type, otherwise we
-		// will recursively call ourselves:
-		if (GetPassThroughOrigContext1()->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE)
-			swprintf_s(filename, MAX_PATH, L"%ls\\log.txt", G->ANALYSIS_PATH);
-		else
-			swprintf_s(filename, MAX_PATH, L"%ls\\log-0x%p.txt", G->ANALYSIS_PATH, this);
-
-		frame_analysis_log = _wfsopen(filename, L"w", _SH_DENYNO);
-		if (!frame_analysis_log)
-		{
-			LogInfoW(L"Error opening %s\n", filename);
-			return;
-		}
-		draw_call = 1;
-
-		fprintf(frame_analysis_log, "analyse_options: %08x\n", G->cur_analyse_options);
-	}
-
-	// We don't allow hold to be changed mid-frame due to potential
-	// for filename conflicts, so use def_analyse_options:
-	if (G->def_analyse_options & FrameAnalysisOptions::HOLD)
-		fprintf(frame_analysis_log, "%u.", G->analyse_frame_no);
-	fprintf(frame_analysis_log, "%06u ", draw_call);
 
 	vfwprintf(frame_analysis_log, fmt, ap);
 }
@@ -179,17 +136,17 @@ void FrameAnalysisContext::FrameAnalysisLogW(const wchar_t *fmt, ...)
 }
 
 #define FALogInfo(fmt, ...)                                                                                            \
+	do                                                                                                                 \
 	{                                                                                                                  \
 		FrameAnalysisLogW("3DMigoto " fmt, __VA_ARGS__);                                                               \
-	}                                                                                                                  \
-	while (0)
+	} while (0)
 
 #define FALogErr(fmt, ...)                                                                                             \
+	do                                                                                                                 \
 	{                                                                                                                  \
 		LogInfoW("Frame Analysis: " fmt, __VA_ARGS__);                                                                 \
 		FrameAnalysisLogW("3DMigoto " fmt, __VA_ARGS__);                                                               \
-	}                                                                                                                  \
-	while (0)
+	} while (0)
 
 static void FrameAnalysisLogSlot(FILE *frame_analysis_log, int slot, const char *slot_name)
 {
@@ -199,7 +156,7 @@ static void FrameAnalysisLogSlot(FILE *frame_analysis_log, int slot, const char 
 		fprintf(frame_analysis_log, "       %u:", slot);
 }
 
-template <class ID3D11Shader> void FrameAnalysisContext::FrameAnalysisLogShaderHash(ID3D11Shader *shader)
+void FrameAnalysisContext::FrameAnalysisLogShaderHash(ID3D11DeviceChild *shader)
 {
 	ShaderMap::iterator hash;
 
@@ -228,40 +185,42 @@ template <class ID3D11Shader> void FrameAnalysisContext::FrameAnalysisLogShaderH
 
 void FrameAnalysisContext::FrameAnalysisLogResourceHashInline(ID3D11Resource *resource)
 {
-	uint32_t hash;
-	uint32_t orig_hash;
-	struct ResourceHashInfo *info;
-
 	if (!G->analyse_frame || !frame_analysis_log || !resource)
 		return;
 
 	EnterCriticalSectionPretty(&G->mCriticalSection);
 	EnterCriticalSectionPretty(&G->mResourcesLock);
 
-	try
+	const auto res_it = G->mResources.find(resource);
+	if (res_it != G->mResources.end())
 	{
-		hash = G->mResources.at(resource).hash;
-		orig_hash = G->mResources.at(resource).orig_hash;
+		const uint32_t hash = res_it->second.hash;
+		const uint32_t orig_hash = res_it->second.orig_hash;
 		if (hash)
 			fprintf(frame_analysis_log, " hash=%08x", hash);
 		if (orig_hash != hash)
 			fprintf(frame_analysis_log, " orig_hash=%08x", orig_hash);
 
-		info = &G->mResourceInfo.at(orig_hash);
-		if (info->hash_contaminated)
+		const auto info_it = G->mResourceInfo.find(orig_hash);
+		if (info_it != G->mResourceInfo.end() && info_it->second.hash_contaminated)
 		{
+			const ResourceHashInfo &info = info_it->second;
 			fprintf(frame_analysis_log, " hash_contamination=");
-			if (!info->map_contamination.empty())
+			if (!info.map_contamination.empty())
 				fprintf(frame_analysis_log, "Map,");
-			if (!info->update_contamination.empty())
+			if (!info.update_contamination.empty())
 				fprintf(frame_analysis_log, "UpdateSubresource,");
-			if (!info->copy_contamination.empty())
+			if (!info.copy_contamination.empty())
 				fprintf(frame_analysis_log, "CopyResource,");
-			if (!info->region_contamination.empty())
+			if (!info.region_contamination.empty())
 				fprintf(frame_analysis_log, "UpdateSubresourceRegion,");
 		}
+		else if (info_it == G->mResourceInfo.end())
+		{
+			LogDebug("Frame analysis resource metadata was unavailable\n");
+		}
 	}
-	catch (const std::out_of_range &)
+	else
 	{
 		LogDebug("Frame analysis resource metadata was unavailable\n");
 	}
@@ -404,61 +363,28 @@ void FrameAnalysisContext::FrameAnalysisLogAsyncQuery(ID3D11Asynchronous *async)
 		return;
 	}
 
-	switch (desc.Query)
-	{
-	case D3D11_QUERY_EVENT:
-		fprintf(frame_analysis_log, "event");
-		break;
-	case D3D11_QUERY_OCCLUSION:
-		fprintf(frame_analysis_log, "occlusion");
-		break;
-	case D3D11_QUERY_TIMESTAMP:
-		fprintf(frame_analysis_log, "timestamp");
-		break;
-	case D3D11_QUERY_TIMESTAMP_DISJOINT:
-		fprintf(frame_analysis_log, "timestamp_disjoint");
-		break;
-	case D3D11_QUERY_PIPELINE_STATISTICS:
-		fprintf(frame_analysis_log, "pipeline_statistics");
-		break;
-	case D3D11_QUERY_OCCLUSION_PREDICATE:
-		fprintf(frame_analysis_log, "occlusion_predicate");
-		break;
-	case D3D11_QUERY_SO_STATISTICS:
-		fprintf(frame_analysis_log, "so_statistics");
-		break;
-	case D3D11_QUERY_SO_OVERFLOW_PREDICATE:
-		fprintf(frame_analysis_log, "so_overflow_predicate");
-		break;
-	case D3D11_QUERY_SO_STATISTICS_STREAM0:
-		fprintf(frame_analysis_log, "so_statistics_stream0");
-		break;
-	case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM0:
-		fprintf(frame_analysis_log, "so_overflow_predicate_stream0");
-		break;
-	case D3D11_QUERY_SO_STATISTICS_STREAM1:
-		fprintf(frame_analysis_log, "so_statistics_stream1");
-		break;
-	case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM1:
-		fprintf(frame_analysis_log, "so_overflow_predicate_stream1");
-		break;
-	case D3D11_QUERY_SO_STATISTICS_STREAM2:
-		fprintf(frame_analysis_log, "so_statistics_stream2");
-		break;
-	case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM2:
-		fprintf(frame_analysis_log, "so_overflow_predicate_stream2");
-		break;
-	case D3D11_QUERY_SO_STATISTICS_STREAM3:
-		fprintf(frame_analysis_log, "so_statistics_stream3");
-		break;
-	case D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM3:
-		fprintf(frame_analysis_log, "so_overflow_predicate_stream3");
-		break;
-	default:
-		fprintf(frame_analysis_log, "?");
-		break;
-	}
-	fprintf(frame_analysis_log, " MiscFlags=0x%x\n", desc.MiscFlags);
+	static constexpr const char *kQueryNames[] = {
+	    "event",
+	    "occlusion",
+	    "timestamp",
+	    "timestamp_disjoint",
+	    "pipeline_statistics",
+	    "occlusion_predicate",
+	    "so_statistics",
+	    "so_overflow_predicate",
+	    "so_statistics_stream0",
+	    "so_overflow_predicate_stream0",
+	    "so_statistics_stream1",
+	    "so_overflow_predicate_stream1",
+	    "so_statistics_stream2",
+	    "so_overflow_predicate_stream2",
+	    "so_statistics_stream3",
+	    "so_overflow_predicate_stream3",
+	};
+	const auto query_idx = static_cast<size_t>(desc.Query);
+	const char *query_name =
+	    (desc.Query >= D3D11_QUERY_EVENT && query_idx < std::size(kQueryNames)) ? kQueryNames[query_idx] : "?";
+	fprintf(frame_analysis_log, "%s MiscFlags=0x%x\n", query_name, desc.MiscFlags);
 }
 
 void FrameAnalysisContext::FrameAnalysisLogData(void *buf, UINT size)
@@ -475,7 +401,7 @@ void FrameAnalysisContext::FrameAnalysisLogData(void *buf, UINT size)
 	fprintf(frame_analysis_log, "\n");
 }
 
-void FrameAnalysisContext::FrameAnalysisLogConstantBuffer(int slot, char *slot_name, ID3D11Resource *resource,
+void FrameAnalysisContext::FrameAnalysisLogConstantBuffer(int slot, const char *slot_name, ID3D11Resource *resource,
                                                           UINT first_constant, UINT num_constants)
 {
 	if (!resource || !G->analyse_frame || !frame_analysis_log)
@@ -868,70 +794,26 @@ static const char *TopologyStr(D3D11_PRIMITIVE_TOPOLOGY topology)
 		return "trianglelist_adj";
 	case D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ:
 		return "trianglestrip_adj";
-	case D3D11_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST:
-		return "1_control_point_patchlist";
-	case D3D11_PRIMITIVE_TOPOLOGY_2_CONTROL_POINT_PATCHLIST:
-		return "2_control_point_patchlist";
-	case D3D11_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST:
-		return "3_control_point_patchlist";
-	case D3D11_PRIMITIVE_TOPOLOGY_4_CONTROL_POINT_PATCHLIST:
-		return "4_control_point_patchlist";
-	case D3D11_PRIMITIVE_TOPOLOGY_5_CONTROL_POINT_PATCHLIST:
-		return "5_control_point_patchlist";
-	case D3D11_PRIMITIVE_TOPOLOGY_6_CONTROL_POINT_PATCHLIST:
-		return "6_control_point_patchlist";
-	case D3D11_PRIMITIVE_TOPOLOGY_7_CONTROL_POINT_PATCHLIST:
-		return "7_control_point_patchlist";
-	case D3D11_PRIMITIVE_TOPOLOGY_8_CONTROL_POINT_PATCHLIST:
-		return "8_control_point_patchlist";
-	case D3D11_PRIMITIVE_TOPOLOGY_9_CONTROL_POINT_PATCHLIST:
-		return "9_control_point_patchlist";
-	case D3D11_PRIMITIVE_TOPOLOGY_10_CONTROL_POINT_PATCHLIST:
-		return "10_control_point_patchlist";
-	case D3D11_PRIMITIVE_TOPOLOGY_11_CONTROL_POINT_PATCHLIST:
-		return "11_control_point_patchlist";
-	case D3D11_PRIMITIVE_TOPOLOGY_12_CONTROL_POINT_PATCHLIST:
-		return "12_control_point_patchlist";
-	case D3D11_PRIMITIVE_TOPOLOGY_13_CONTROL_POINT_PATCHLIST:
-		return "13_control_point_patchlist";
-	case D3D11_PRIMITIVE_TOPOLOGY_14_CONTROL_POINT_PATCHLIST:
-		return "14_control_point_patchlist";
-	case D3D11_PRIMITIVE_TOPOLOGY_15_CONTROL_POINT_PATCHLIST:
-		return "15_control_point_patchlist";
-	case D3D11_PRIMITIVE_TOPOLOGY_16_CONTROL_POINT_PATCHLIST:
-		return "16_control_point_patchlist";
-	case D3D11_PRIMITIVE_TOPOLOGY_17_CONTROL_POINT_PATCHLIST:
-		return "17_control_point_patchlist";
-	case D3D11_PRIMITIVE_TOPOLOGY_18_CONTROL_POINT_PATCHLIST:
-		return "18_control_point_patchlist";
-	case D3D11_PRIMITIVE_TOPOLOGY_19_CONTROL_POINT_PATCHLIST:
-		return "19_control_point_patchlist";
-	case D3D11_PRIMITIVE_TOPOLOGY_20_CONTROL_POINT_PATCHLIST:
-		return "20_control_point_patchlist";
-	case D3D11_PRIMITIVE_TOPOLOGY_21_CONTROL_POINT_PATCHLIST:
-		return "21_control_point_patchlist";
-	case D3D11_PRIMITIVE_TOPOLOGY_22_CONTROL_POINT_PATCHLIST:
-		return "22_control_point_patchlist";
-	case D3D11_PRIMITIVE_TOPOLOGY_23_CONTROL_POINT_PATCHLIST:
-		return "23_control_point_patchlist";
-	case D3D11_PRIMITIVE_TOPOLOGY_24_CONTROL_POINT_PATCHLIST:
-		return "24_control_point_patchlist";
-	case D3D11_PRIMITIVE_TOPOLOGY_25_CONTROL_POINT_PATCHLIST:
-		return "25_control_point_patchlist";
-	case D3D11_PRIMITIVE_TOPOLOGY_26_CONTROL_POINT_PATCHLIST:
-		return "26_control_point_patchlist";
-	case D3D11_PRIMITIVE_TOPOLOGY_27_CONTROL_POINT_PATCHLIST:
-		return "27_control_point_patchlist";
-	case D3D11_PRIMITIVE_TOPOLOGY_28_CONTROL_POINT_PATCHLIST:
-		return "28_control_point_patchlist";
-	case D3D11_PRIMITIVE_TOPOLOGY_29_CONTROL_POINT_PATCHLIST:
-		return "29_control_point_patchlist";
-	case D3D11_PRIMITIVE_TOPOLOGY_30_CONTROL_POINT_PATCHLIST:
-		return "30_control_point_patchlist";
-	case D3D11_PRIMITIVE_TOPOLOGY_31_CONTROL_POINT_PATCHLIST:
-		return "31_control_point_patchlist";
-	case D3D11_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST:
-		return "32_control_point_patchlist";
+	default:
+		break;
+	}
+	if (topology >= D3D11_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST &&
+	    topology <= D3D11_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST)
+	{
+		static constexpr const char *kPatchlistNames[32] = {
+		    "1_control_point_patchlist",  "2_control_point_patchlist",  "3_control_point_patchlist",
+		    "4_control_point_patchlist",  "5_control_point_patchlist",  "6_control_point_patchlist",
+		    "7_control_point_patchlist",  "8_control_point_patchlist",  "9_control_point_patchlist",
+		    "10_control_point_patchlist", "11_control_point_patchlist", "12_control_point_patchlist",
+		    "13_control_point_patchlist", "14_control_point_patchlist", "15_control_point_patchlist",
+		    "16_control_point_patchlist", "17_control_point_patchlist", "18_control_point_patchlist",
+		    "19_control_point_patchlist", "20_control_point_patchlist", "21_control_point_patchlist",
+		    "22_control_point_patchlist", "23_control_point_patchlist", "24_control_point_patchlist",
+		    "25_control_point_patchlist", "26_control_point_patchlist", "27_control_point_patchlist",
+		    "28_control_point_patchlist", "29_control_point_patchlist", "30_control_point_patchlist",
+		    "31_control_point_patchlist", "32_control_point_patchlist",
+		};
+		return kPatchlistNames[topology - D3D11_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST];
 	}
 	return "invalid";
 }
@@ -1150,7 +1032,9 @@ static float float16(uint16_t f16)
 		f32 |= biased_exponent << 23;
 	}
 
-	return *(float *)&f32;
+	float result = 0.0f;
+	std::memcpy(&result, &f32, sizeof(result));
+	return result;
 }
 
 static float unorm24(uint32_t val)
@@ -1178,185 +1062,251 @@ static float snorm8(int8_t val)
 	return (float)val / (float)0x7f;
 }
 
-static int fprint_dxgi_format(FILE *fd, DXGI_FORMAT format, uint8_t *buf)
+namespace
 {
-	auto *f = (float *)buf;
-	auto *u32 = (uint32_t *)buf;
-	auto *s32 = (int32_t *)buf;
-	auto *u16 = (uint16_t *)buf;
-	auto *s16 = (int16_t *)buf;
-	uint8_t *u8 = buf;
-	auto *s8 = (int8_t *)buf;
-	unsigned i;
+enum class FormatComponentKind : uint8_t
+{
+	Unknown,
+	U32Hex,
+	F32,
+	U32,
+	S32,
+	U16Hex,
+	F16,
+	UNorm16,
+	SNorm16,
+	U16,
+	S16,
+	U8Hex,
+	UNorm8,
+	SNorm8,
+	U8,
+	S8,
+};
 
+struct FormatComponentSpec
+{
+	FormatComponentKind kind;
+	uint8_t count;
+};
+
+FormatComponentSpec DescribeSimpleDxgiFormat(DXGI_FORMAT format) noexcept
+{
 	switch (format)
 	{
 	// --- 32-bit ---
 	case DXGI_FORMAT_R32G32B32A32_TYPELESS:
-		return fprintf(fd, "%08x, %08x, %08x, %08x", u32[0], u32[1], u32[2], u32[3]);
+		return {FormatComponentKind::U32Hex, 4};
 	case DXGI_FORMAT_R32G32B32_TYPELESS:
-		return fprintf(fd, "%08x, %08x, %08x", u32[0], u32[1], u32[2]);
+		return {FormatComponentKind::U32Hex, 3};
 	case DXGI_FORMAT_R32G32_TYPELESS:
-		return fprintf(fd, "%08x, %08x", u32[0], u32[1]);
+		return {FormatComponentKind::U32Hex, 2};
 	case DXGI_FORMAT_R32_TYPELESS:
-		return fprintf(fd, "%08x", u32[0]);
-
+		return {FormatComponentKind::U32Hex, 1};
 	case DXGI_FORMAT_R32G32B32A32_FLOAT:
-		return fprintf(fd, "%.9g, %.9g, %.9g, %.9g", f[0], f[1], f[2], f[3]);
+		return {FormatComponentKind::F32, 4};
 	case DXGI_FORMAT_R32G32B32_FLOAT:
-		return fprintf(fd, "%.9g, %.9g, %.9g", f[0], f[1], f[2]);
+		return {FormatComponentKind::F32, 3};
 	case DXGI_FORMAT_R32G32_FLOAT:
-		return fprintf(fd, "%.9g, %.9g", f[0], f[1]);
+		return {FormatComponentKind::F32, 2};
 	case DXGI_FORMAT_D32_FLOAT:
 	case DXGI_FORMAT_R32_FLOAT:
-		return fprintf(fd, "%.9g", f[0]);
-
+		return {FormatComponentKind::F32, 1};
 	case DXGI_FORMAT_R32G32B32A32_UINT:
-		return fprintf(fd, "%u, %u, %u, %u", u32[0], u32[1], u32[2], u32[3]);
+		return {FormatComponentKind::U32, 4};
 	case DXGI_FORMAT_R32G32B32_UINT:
-		return fprintf(fd, "%u, %u, %u", u32[0], u32[1], u32[2]);
+		return {FormatComponentKind::U32, 3};
 	case DXGI_FORMAT_R32G32_UINT:
-		return fprintf(fd, "%u, %u", u32[0], u32[1]);
+		return {FormatComponentKind::U32, 2};
 	case DXGI_FORMAT_R32_UINT:
-		return fprintf(fd, "%u", u32[0]);
-
+		return {FormatComponentKind::U32, 1};
 	case DXGI_FORMAT_R32G32B32A32_SINT:
-		return fprintf(fd, "%d, %d, %d, %d", s32[0], s32[1], s32[2], s32[3]);
+		return {FormatComponentKind::S32, 4};
 	case DXGI_FORMAT_R32G32B32_SINT:
-		return fprintf(fd, "%d, %d, %d", s32[0], s32[1], s32[2]);
+		return {FormatComponentKind::S32, 3};
 	case DXGI_FORMAT_R32G32_SINT:
-		return fprintf(fd, "%d, %d", s32[0], s32[1]);
+		return {FormatComponentKind::S32, 2};
 	case DXGI_FORMAT_R32_SINT:
-		return fprintf(fd, "%d", s32[0]);
+		return {FormatComponentKind::S32, 1};
 
 	// --- 16-bit ---
 	case DXGI_FORMAT_R16G16B16A16_TYPELESS:
-		return fprintf(fd, "%04x, %04x, %04x, %04x", u16[0], u16[1], u16[2], u16[3]);
+		return {FormatComponentKind::U16Hex, 4};
 	case DXGI_FORMAT_R16G16_TYPELESS:
-		return fprintf(fd, "%04x, %04x", u16[0], u16[1]);
+		return {FormatComponentKind::U16Hex, 2};
 	case DXGI_FORMAT_R16_TYPELESS:
-		return fprintf(fd, "%04x", u16[0]);
-
-	// %.9g is probably excessive, but I haven't calculated or
-	// verified the actual decimal precision needed to ensure
-	// 16-bit floats can be reproduced exactly, and I know that
-	// %.9g is enough for 32-bit floats so it is safer for now:
+		return {FormatComponentKind::U16Hex, 1};
 	case DXGI_FORMAT_R16G16B16A16_FLOAT:
-		return fprintf(fd, "%.9g, %.9g, %.9g, %.9g", float16(u16[0]), float16(u16[1]), float16(u16[2]),
-		               float16(u16[3]));
+		return {FormatComponentKind::F16, 4};
 	case DXGI_FORMAT_R16G16_FLOAT:
-		return fprintf(fd, "%.9g, %.9g", float16(u16[0]), float16(u16[1]));
+		return {FormatComponentKind::F16, 2};
 	case DXGI_FORMAT_R16_FLOAT:
-		return fprintf(fd, "%.9g", float16(u16[0]));
-
-	// And of course, if we were to work out a better decimal
-	// precision value, remember that a 16-bit UNORM has 16 bits of
-	// precision, while a 16-bit FLOAT only has 11.
+		return {FormatComponentKind::F16, 1};
 	case DXGI_FORMAT_R16G16B16A16_UNORM:
-		return fprintf(fd, "%.9g, %.9g, %.9g, %.9g", unorm16(u16[0]), unorm16(u16[1]), unorm16(u16[2]),
-		               unorm16(u16[3]));
+		return {FormatComponentKind::UNorm16, 4};
 	case DXGI_FORMAT_R16G16_UNORM:
-		return fprintf(fd, "%.9g, %.9g", unorm16(u16[0]), unorm16(u16[1]));
+		return {FormatComponentKind::UNorm16, 2};
 	case DXGI_FORMAT_D16_UNORM:
 	case DXGI_FORMAT_R16_UNORM:
-		return fprintf(fd, "%.9g", unorm16(u16[0]));
-
+		return {FormatComponentKind::UNorm16, 1};
 	case DXGI_FORMAT_R16G16B16A16_SNORM:
-		return fprintf(fd, "%.9g, %.9g, %.9g, %.9g", snorm16(s16[0]), snorm16(s16[1]), snorm16(s16[2]),
-		               snorm16(s16[3]));
+		return {FormatComponentKind::SNorm16, 4};
 	case DXGI_FORMAT_R16G16_SNORM:
-		return fprintf(fd, "%.9g, %.9g", snorm16(s16[0]), snorm16(s16[1]));
+		return {FormatComponentKind::SNorm16, 2};
 	case DXGI_FORMAT_R16_SNORM:
-		return fprintf(fd, "%.9g", snorm16(s16[0]));
-
+		return {FormatComponentKind::SNorm16, 1};
 	case DXGI_FORMAT_R16G16B16A16_UINT:
-		return fprintf(fd, "%u, %u, %u, %u", u16[0], u16[1], u16[2], u16[3]);
+		return {FormatComponentKind::U16, 4};
 	case DXGI_FORMAT_R16G16_UINT:
-		return fprintf(fd, "%u, %u", u16[0], u16[1]);
+		return {FormatComponentKind::U16, 2};
 	case DXGI_FORMAT_R16_UINT:
-		return fprintf(fd, "%u", u16[0]);
-
+		return {FormatComponentKind::U16, 1};
 	case DXGI_FORMAT_R16G16B16A16_SINT:
-		return fprintf(fd, "%d, %d, %d, %d", s16[0], s16[1], s16[2], s16[3]);
+		return {FormatComponentKind::S16, 4};
 	case DXGI_FORMAT_R16G16_SINT:
-		return fprintf(fd, "%d, %d", s16[0], s16[1]);
+		return {FormatComponentKind::S16, 2};
 	case DXGI_FORMAT_R16_SINT:
-		return fprintf(fd, "%d", s16[0]);
+		return {FormatComponentKind::S16, 1};
 
 	// --- 8-bit ---
 	case DXGI_FORMAT_R8G8B8A8_TYPELESS:
 	case DXGI_FORMAT_B8G8R8A8_TYPELESS:
-		return fprintf(fd, "%02x, %02x, %02x, %02x", u8[0], u8[1], u8[2], u8[3]);
+		return {FormatComponentKind::U8Hex, 4};
 	case DXGI_FORMAT_B8G8R8X8_TYPELESS:
-		return fprintf(fd, "%02x, %02x, %02x", u8[0], u8[1], u8[2]);
+		return {FormatComponentKind::U8Hex, 3};
 	case DXGI_FORMAT_R8G8_TYPELESS:
-		return fprintf(fd, "%02x, %02x", u8[0], u8[1]);
+		return {FormatComponentKind::U8Hex, 2};
 	case DXGI_FORMAT_R8_TYPELESS:
-		return fprintf(fd, "%02x", u8[0]);
-
+		return {FormatComponentKind::U8Hex, 1};
 	case DXGI_FORMAT_R8G8B8A8_UNORM:
-	case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: // XXX: Should we apply the SRGB formula?
+	case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
 	case DXGI_FORMAT_B8G8R8A8_UNORM:
 	case DXGI_FORMAT_B8G8R8X8_UNORM:
-	case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: // XXX: Should we apply the SRGB formula?
-	case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: // XXX: Should we apply the SRGB formula?
+	case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+	case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
 	case DXGI_FORMAT_R8G8_B8G8_UNORM:
 	case DXGI_FORMAT_G8R8_G8B8_UNORM:
-		return fprintf(fd, "%.9g, %.9g, %.9g, %.9g", unorm8(u8[0]), unorm8(u8[1]), unorm8(u8[2]), unorm8(u8[3]));
+		return {FormatComponentKind::UNorm8, 4};
 	case DXGI_FORMAT_R8G8_UNORM:
-		return fprintf(fd, "%.9g, %.9g", unorm8(u8[0]), unorm8(u8[1]));
+		return {FormatComponentKind::UNorm8, 2};
 	case DXGI_FORMAT_R8_UNORM:
-		return fprintf(fd, "%.9g", unorm8(u8[0]));
-
-	case DXGI_FORMAT_R8G8B8A8_SNORM:
-		return fprintf(fd, "%.9g, %.9g, %.9g, %.9g", snorm8(s8[0]), snorm8(s8[1]), snorm8(s8[2]), snorm8(s8[3]));
-	case DXGI_FORMAT_R8G8_SNORM:
-		return fprintf(fd, "%.9g, %.9g", snorm8(s8[0]), snorm8(s8[1]));
-	case DXGI_FORMAT_R8_SNORM:
 	case DXGI_FORMAT_A8_UNORM:
-		return fprintf(fd, "%.9g", snorm8(s8[0]));
-
+		return {FormatComponentKind::UNorm8, 1};
+	case DXGI_FORMAT_R8G8B8A8_SNORM:
+		return {FormatComponentKind::SNorm8, 4};
+	case DXGI_FORMAT_R8G8_SNORM:
+		return {FormatComponentKind::SNorm8, 2};
+	case DXGI_FORMAT_R8_SNORM:
+		return {FormatComponentKind::SNorm8, 1};
 	case DXGI_FORMAT_R8G8B8A8_UINT:
-		return fprintf(fd, "%u, %u, %u, %u", u8[0], u8[1], u8[2], u8[3]);
+		return {FormatComponentKind::U8, 4};
 	case DXGI_FORMAT_R8G8_UINT:
-		return fprintf(fd, "%u, %u", u8[0], u8[1]);
+		return {FormatComponentKind::U8, 2};
 	case DXGI_FORMAT_R8_UINT:
-		return fprintf(fd, "%u", u8[0]);
-
+		return {FormatComponentKind::U8, 1};
 	case DXGI_FORMAT_R8G8B8A8_SINT:
-		return fprintf(fd, "%d, %d, %d, %d", s8[0], s8[1], s8[2], s8[3]);
+		return {FormatComponentKind::S8, 4};
 	case DXGI_FORMAT_R8G8_SINT:
-		return fprintf(fd, "%d, %d", s8[0], s8[1]);
+		return {FormatComponentKind::S8, 2};
 	case DXGI_FORMAT_R8_SINT:
-		return fprintf(fd, "%d", s8[0]);
+		return {FormatComponentKind::S8, 1};
+	default:
+		return {FormatComponentKind::Unknown, 0};
+	}
+}
+} // namespace
 
+static void fprint_dxgi_format(FILE *fd, DXGI_FORMAT format, const uint8_t *buf)
+{
+	const FormatComponentSpec spec = DescribeSimpleDxgiFormat(format);
+	if (spec.kind != FormatComponentKind::Unknown)
+	{
+		const auto *f = reinterpret_cast<const float *>(buf);
+		const auto *u32 = reinterpret_cast<const uint32_t *>(buf);
+		const auto *s32 = reinterpret_cast<const int32_t *>(buf);
+		const auto *u16 = reinterpret_cast<const uint16_t *>(buf);
+		const auto *s16 = reinterpret_cast<const int16_t *>(buf);
+		const auto *u8 = buf;
+		const auto *s8 = reinterpret_cast<const int8_t *>(buf);
+		for (uint8_t c = 0; c < spec.count; ++c)
+		{
+			if (c > 0)
+				fputs(", ", fd);
+			switch (spec.kind)
+			{
+			case FormatComponentKind::U32Hex:
+				fprintf(fd, "%08x", u32[c]);
+				break;
+			case FormatComponentKind::F32:
+				fprintf(fd, "%.9g", f[c]);
+				break;
+			case FormatComponentKind::U32:
+				fprintf(fd, "%u", u32[c]);
+				break;
+			case FormatComponentKind::S32:
+				fprintf(fd, "%d", s32[c]);
+				break;
+			case FormatComponentKind::U16Hex:
+				fprintf(fd, "%04x", u16[c]);
+				break;
+			case FormatComponentKind::F16:
+				fprintf(fd, "%.9g", float16(u16[c]));
+				break;
+			case FormatComponentKind::UNorm16:
+				fprintf(fd, "%.9g", unorm16(u16[c]));
+				break;
+			case FormatComponentKind::SNorm16:
+				fprintf(fd, "%.9g", snorm16(s16[c]));
+				break;
+			case FormatComponentKind::U16:
+				fprintf(fd, "%u", u16[c]);
+				break;
+			case FormatComponentKind::S16:
+				fprintf(fd, "%d", s16[c]);
+				break;
+			case FormatComponentKind::U8Hex:
+				fprintf(fd, "%02x", u8[c]);
+				break;
+			case FormatComponentKind::UNorm8:
+				fprintf(fd, "%.9g", unorm8(u8[c]));
+				break;
+			case FormatComponentKind::SNorm8:
+				fprintf(fd, "%.9g", snorm8(s8[c]));
+				break;
+			case FormatComponentKind::U8:
+				fprintf(fd, "%u", u8[c]);
+				break;
+			case FormatComponentKind::S8:
+				fprintf(fd, "%d", s8[c]);
+				break;
+			case FormatComponentKind::Unknown:
+				break;
+			}
+		}
+		return;
+	}
+
+	switch (format)
+	{
 	case DXGI_FORMAT_R32G8X24_TYPELESS:
 	case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
 	case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
 	case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
-		return fprintf(fd, "%.9g, %d", f[0], u8[4]);
+		fprintf(fd, "%.9g, %d", *reinterpret_cast<const float *>(buf), buf[4]);
+		return;
 
 	case DXGI_FORMAT_R24G8_TYPELESS:
 	case DXGI_FORMAT_D24_UNORM_S8_UINT:
 	case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
 	case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
-		return fprintf(fd, "%.9g, %d", unorm24(u32[0] & 0xffffff), u8[3]);
-
-		// Future work: Unusual field sizes:
-		// case DXGI_FORMAT_R10G10B10A2_TYPELESS:
-		// case DXGI_FORMAT_R10G10B10A2_UNORM:
-		// case DXGI_FORMAT_R10G10B10A2_UINT:
-		// case DXGI_FORMAT_R11G11B10_FLOAT:
-		// case DXGI_FORMAT_R1_UNORM:
-		// case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
-		// case DXGI_FORMAT_B5G6R5_UNORM:
-		// case DXGI_FORMAT_B5G5R5A1_UNORM:
-		// case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM:
+		fprintf(fd, "%.9g, %d", unorm24(*reinterpret_cast<const uint32_t *>(buf) & 0xffffff), buf[3]);
+		return;
+	default:
+		break;
 	}
 
-	for (i = 0; i < dxgi_format_size(format); i++)
+	for (unsigned i = 0; i < dxgi_format_size(format); i++)
 		fprintf(fd, "%02x", buf[i]);
-	return static_cast<int>(i * 2);
 }
 
 static void dump_vb_elem(FILE *fd, uint8_t *buf, const D3D11_INPUT_ELEMENT_DESC *layout_desc,
@@ -1571,15 +1521,27 @@ void FrameAnalysisContext::dedupe_buf_filename_ib_txt(const wchar_t *bin_filenam
 		FALogErr(L"Failed to create index buffer filename\n");
 }
 
+template <typename IndexT>
+static void dump_ib_values(FILE *fd, const void *data, UINT size, UINT offset, UINT first, UINT count, int grouping)
+{
+	const auto *buf = static_cast<const IndexT *>(data);
+	const UINT start = offset / sizeof(IndexT) + first;
+	UINT end = size / sizeof(IndexT);
+	if (count)
+		end = min(end, start + count);
+
+	for (UINT i = start; i < end; i++)
+	{
+		fputc((i - start) % grouping == 0 ? '\n' : ' ', fd);
+		fprintf(fd, "%u", static_cast<unsigned>(buf[i]));
+	}
+	fputc('\n', fd);
+}
+
 void FrameAnalysisContext::DumpIBTxt(wchar_t *filename, D3D11_MAPPED_SUBRESOURCE *map, UINT size, DXGI_FORMAT format,
                                      UINT offset, UINT first, UINT count, D3D11_PRIMITIVE_TOPOLOGY topology)
 {
 	FILE *fd = nullptr;
-	auto *buf16 = (uint16_t *)map->pData;
-	auto *buf32 = (uint32_t *)map->pData;
-	UINT start;
-	UINT end;
-	UINT i;
 	errno_t err;
 	int grouping = 1;
 
@@ -1614,39 +1576,11 @@ void FrameAnalysisContext::DumpIBTxt(wchar_t *filename, D3D11_MAPPED_SUBRESOURCE
 	{
 	case DXGI_FORMAT_R16_UINT:
 		fprintf(fd, "format: DXGI_FORMAT_R16_UINT\n");
-
-		start = offset / 2 + first;
-		end = size / 2;
-		if (count)
-			end = min(end, start + count);
-
-		for (i = start; i < end; i++)
-		{
-			if ((i - start) % grouping == 0)
-				fprintf(fd, "\n");
-			else
-				fprintf(fd, " ");
-			fprintf(fd, "%u", buf16[i]);
-		}
-		fprintf(fd, "\n");
+		dump_ib_values<uint16_t>(fd, map->pData, size, offset, first, count, grouping);
 		break;
 	case DXGI_FORMAT_R32_UINT:
 		fprintf(fd, "format: DXGI_FORMAT_R32_UINT\n");
-
-		start = offset / 4 + first;
-		end = size / 4;
-		if (count)
-			end = min(end, start + count);
-
-		for (i = start; i < end; i++)
-		{
-			if ((i - start) % grouping == 0)
-				fprintf(fd, "\n");
-			else
-				fprintf(fd, " ");
-			fprintf(fd, "%u", buf32[i]);
-		}
-		fprintf(fd, "\n");
+		dump_ib_values<uint32_t>(fd, map->pData, size, offset, first, count, grouping);
 		break;
 	default:
 		// Illegal format for an index buffer
@@ -1735,14 +1669,11 @@ void FrameAnalysisContext::dump_deferred_resources(ID3D11CommandList *command_li
 
 	EnterCriticalSectionPretty(&G->mCriticalSection);
 
-	try
+	if (auto buf_it = frame_analysis_deferred_buffer_lists.find(command_list);
+	    buf_it != frame_analysis_deferred_buffer_lists.end())
 	{
-		deferred_buffers = std::move(frame_analysis_deferred_buffer_lists.at(command_list));
-		frame_analysis_deferred_buffer_lists.erase(command_list);
-	}
-	catch (const std::out_of_range &)
-	{
-		deferred_buffers.reset();
+		deferred_buffers = std::move(buf_it->second);
+		frame_analysis_deferred_buffer_lists.erase(buf_it);
 	}
 	if (deferred_buffers)
 	{
@@ -1760,14 +1691,11 @@ void FrameAnalysisContext::dump_deferred_resources(ID3D11CommandList *command_li
 		}
 	}
 
-	try
+	if (auto tex_it = frame_analysis_deferred_tex2d_lists.find(command_list);
+	    tex_it != frame_analysis_deferred_tex2d_lists.end())
 	{
-		deferred_tex2d = std::move(frame_analysis_deferred_tex2d_lists.at(command_list));
-		frame_analysis_deferred_tex2d_lists.erase(command_list);
-	}
-	catch (const std::out_of_range &)
-	{
-		deferred_tex2d.reset();
+		deferred_tex2d = std::move(tex_it->second);
+		frame_analysis_deferred_tex2d_lists.erase(tex_it);
 	}
 	if (deferred_tex2d)
 	{
@@ -1810,28 +1738,30 @@ void FrameAnalysisContext::finish_deferred_resources(ID3D11CommandList *command_
 	LeaveCriticalSection(&G->mCriticalSection);
 }
 
+template <typename IndexT>
+static UINT scan_max_index(const void *data, UINT byte_width, UINT ib_off_for_vb, const DrawCallInfo *call_info)
+{
+	const auto *buf = static_cast<const IndexT *>(data);
+	const UINT ib_start = ib_off_for_vb / sizeof(IndexT) + call_info->FirstIndex;
+	UINT ib_end = byte_width / sizeof(IndexT);
+	if (call_info->IndexCount)
+		ib_end = min(ib_end, ib_start + call_info->IndexCount);
+
+	UINT max_vertex = 0;
+	for (UINT i = ib_start; i < ib_end; i++)
+		max_vertex = max(max_vertex, static_cast<UINT>(buf[i]));
+	return max_vertex + 1;
+}
+
 void FrameAnalysisContext::determine_vb_count(UINT *count, ID3D11Buffer *staged_ib_for_vb, DrawCallInfo *call_info,
                                               UINT ib_off_for_vb, DXGI_FORMAT ib_fmt)
 {
 	D3D11_MAPPED_SUBRESOURCE ib_map;
-	UINT i;
-	UINT ib_start;
-	UINT ib_end;
-	UINT max_vertex = 0;
 	D3D11_BUFFER_DESC ib_desc;
-	uint16_t *buf16;
-	uint32_t *buf32;
 	HRESULT hr;
 
-	// If an indexed draw call is in use, we don't explicitly know how many
-	// vertices we will need to dump from the vertex buffer, so we used to
-	// dump every vertex from the offset/first to the end of the buffer.
-	// This worked, but resulted in many quite large text files with lots
-	// of overlap for games that used larger vertex buffers to cover many
-	// objects (e.g. Witcher 3). This function scans over the staged index
-	// buffer from the draw call to find the largest vertex it refers to
-	// determine how many vertices we will need to dump.
-
+	// If an indexed draw call is in use, scan the staged index buffer from the
+	// draw call to find the largest referenced vertex so text dumps stay small.
 	if (!staged_ib_for_vb || !call_info || call_info->IndexCount == 0)
 		return;
 
@@ -1842,32 +1772,15 @@ void FrameAnalysisContext::determine_vb_count(UINT *count, ID3D11Buffer *staged_
 		return;
 	}
 
-	buf16 = (uint16_t *)ib_map.pData;
-	buf32 = (uint32_t *)ib_map.pData;
-
 	staged_ib_for_vb->GetDesc(&ib_desc);
 
 	switch (ib_fmt)
 	{
 	case DXGI_FORMAT_R16_UINT:
-		ib_start = ib_off_for_vb / 2 + call_info->FirstIndex;
-		ib_end = ib_desc.ByteWidth / 2;
-		if (call_info->IndexCount)
-			ib_end = min(ib_end, ib_start + call_info->IndexCount);
-
-		for (i = ib_start; i < ib_end; i++)
-			max_vertex = max(max_vertex, buf16[i]);
-		*count = max_vertex + 1;
+		*count = scan_max_index<uint16_t>(ib_map.pData, ib_desc.ByteWidth, ib_off_for_vb, call_info);
 		break;
 	case DXGI_FORMAT_R32_UINT:
-		ib_start = ib_off_for_vb / 4 + call_info->FirstIndex;
-		ib_end = ib_desc.ByteWidth / 4;
-		if (call_info->IndexCount)
-			ib_end = min(ib_end, ib_start + call_info->IndexCount);
-
-		for (i = ib_start; i < ib_end; i++)
-			max_vertex = max(max_vertex, buf32[i]);
-		*count = max_vertex + 1;
+		*count = scan_max_index<uint32_t>(ib_map.pData, ib_desc.ByteWidth, ib_off_for_vb, call_info);
 		break;
 	}
 
@@ -2114,7 +2027,8 @@ void FrameAnalysisContext::get_deduped_dir(wchar_t *path, size_t size)
 	{
 		if (!GetModuleFileName(migoto_handle, path, (DWORD)size))
 			return;
-		wcsrchr(path, L'\\')[1] = 0;
+		if (wchar_t *slash = wcsrchr(path, L'\\'))
+			slash[1] = 0;
 		wcscat_s(path, size, L"FrameAnalysisDeduped");
 	}
 	else
@@ -2125,13 +2039,50 @@ void FrameAnalysisContext::get_deduped_dir(wchar_t *path, size_t size)
 	CreateDirectoryEnsuringAccess(path);
 }
 
+void FrameAnalysisContext::AppendResourceHashToFilename(wchar_t *&pos, size_t &rem, ID3D11Resource *handle,
+                                                        uint32_t override_hash)
+{
+	uint32_t hash = 0;
+	uint32_t orig_hash = 0;
+
+	EnterCriticalSectionPretty(&G->mResourcesLock);
+	if (const auto res_it = G->mResources.find(handle); res_it != G->mResources.end())
+	{
+		// If override_hash is provided (e.g. region hash for VB/IB), use it as
+		// the display hash so dumped filenames match the hunting overlay.
+		hash = override_hash ? override_hash : res_it->second.hash;
+		orig_hash = res_it->second.orig_hash;
+	}
+	LeaveCriticalSection(&G->mResourcesLock);
+
+	if (!hash)
+		return;
+
+	if (const auto info_it = G->mResourceInfo.find(orig_hash);
+	    info_it != G->mResourceInfo.end() && info_it->second.hash_contaminated)
+	{
+		const ResourceHashInfo &info = info_it->second;
+		StringCchPrintfExW(pos, rem, &pos, &rem, 0, L"=!");
+		if (!info.map_contamination.empty())
+			StringCchPrintfExW(pos, rem, &pos, &rem, 0, L"M");
+		if (!info.update_contamination.empty())
+			StringCchPrintfExW(pos, rem, &pos, &rem, 0, L"U");
+		if (!info.copy_contamination.empty())
+			StringCchPrintfExW(pos, rem, &pos, &rem, 0, L"C");
+		if (!info.region_contamination.empty())
+			StringCchPrintfExW(pos, rem, &pos, &rem, 0, L"S");
+		StringCchPrintfExW(pos, rem, &pos, &rem, 0, L"!");
+	}
+
+	StringCchPrintfExW(pos, rem, &pos, &rem, 0, L"=%08x", hash);
+	if (hash != orig_hash)
+		StringCchPrintfExW(pos, rem, &pos, &rem, 0, L"(%08x)", orig_hash);
+}
+
 HRESULT FrameAnalysisContext::FrameAnalysisFilename(wchar_t *filename, size_t size, bool compute, const wchar_t *reg,
                                                     char shader_type, int idx, ID3D11Resource *handle,
                                                     uint32_t override_hash)
 {
-	struct ResourceHashInfo *info;
-	uint32_t hash;
-	uint32_t orig_hash;
 	wchar_t *pos;
 	size_t rem;
 	HRESULT hr;
@@ -2170,60 +2121,8 @@ HRESULT FrameAnalysisContext::FrameAnalysisFilename(wchar_t *filename, size_t si
 		StringCchPrintfExW(pos, rem, &pos, &rem, 0, L"%06i", draw_call);
 	}
 
-	EnterCriticalSectionPretty(&G->mResourcesLock);
-	try
-	{
-		// If override_hash is provided (e.g. region hash for VB/IB,
-		// use it as the display hash so the dumped filename
-		// matches exactly what the hunting overlay shows and what must be
-		// placed in the ini [TextureOverride] hash. Fall back to the
-		// resource's stored base hash when no override is given.
-		if (override_hash)
-		{
-			hash = override_hash;
-			orig_hash = G->mResources.at(handle).orig_hash;
-		}
-		else
-		{
-			hash = G->mResources.at(handle).hash;
-			orig_hash = G->mResources.at(handle).orig_hash;
-		}
-	}
-	catch (const std::out_of_range &)
-	{
-		hash = orig_hash = 0;
-	}
-	LeaveCriticalSection(&G->mResourcesLock);
+	AppendResourceHashToFilename(pos, rem, handle, override_hash);
 
-	if (hash)
-	{
-		try
-		{
-			info = &G->mResourceInfo.at(orig_hash);
-			if (info->hash_contaminated)
-			{
-				StringCchPrintfExW(pos, rem, &pos, &rem, 0, L"=!");
-				if (!info->map_contamination.empty())
-					StringCchPrintfExW(pos, rem, &pos, &rem, 0, L"M");
-				if (!info->update_contamination.empty())
-					StringCchPrintfExW(pos, rem, &pos, &rem, 0, L"U");
-				if (!info->copy_contamination.empty())
-					StringCchPrintfExW(pos, rem, &pos, &rem, 0, L"C");
-				if (!info->region_contamination.empty())
-					StringCchPrintfExW(pos, rem, &pos, &rem, 0, L"S");
-				StringCchPrintfExW(pos, rem, &pos, &rem, 0, L"!");
-			}
-		}
-		catch (const std::out_of_range &)
-		{
-			info = nullptr;
-		}
-
-		StringCchPrintfExW(pos, rem, &pos, &rem, 0, L"=%08x", hash);
-
-		if (hash != orig_hash)
-			StringCchPrintfExW(pos, rem, &pos, &rem, 0, L"(%08x)", orig_hash);
-	}
 	if (analyse_options & FrameAnalysisOptions::FILENAME_HANDLE)
 		StringCchPrintfExW(pos, rem, &pos, &rem, 0, L"@%p", handle);
 
@@ -2259,9 +2158,6 @@ HRESULT FrameAnalysisContext::FrameAnalysisFilename(wchar_t *filename, size_t si
 HRESULT FrameAnalysisContext::FrameAnalysisFilenameResource(wchar_t *filename, size_t size, const wchar_t *type,
                                                             ID3D11Resource *handle, bool force_filename_handle)
 {
-	struct ResourceHashInfo *info;
-	uint32_t hash;
-	uint32_t orig_hash;
 	wchar_t *pos;
 	size_t rem;
 	HRESULT hr;
@@ -2282,47 +2178,7 @@ HRESULT FrameAnalysisContext::FrameAnalysisFilenameResource(wchar_t *filename, s
 
 	StringCchPrintfExW(pos, rem, &pos, &rem, 0, L"%s", type);
 
-	EnterCriticalSectionPretty(&G->mResourcesLock);
-	try
-	{
-		hash = G->mResources.at(handle).hash;
-		orig_hash = G->mResources.at(handle).orig_hash;
-	}
-	catch (const std::out_of_range &)
-	{
-		hash = orig_hash = 0;
-	}
-	LeaveCriticalSection(&G->mResourcesLock);
-
-	if (hash)
-	{
-		try
-		{
-			info = &G->mResourceInfo.at(orig_hash);
-			if (info->hash_contaminated)
-			{
-				StringCchPrintfExW(pos, rem, &pos, &rem, 0, L"=!");
-				if (!info->map_contamination.empty())
-					StringCchPrintfExW(pos, rem, &pos, &rem, 0, L"M");
-				if (!info->update_contamination.empty())
-					StringCchPrintfExW(pos, rem, &pos, &rem, 0, L"U");
-				if (!info->copy_contamination.empty())
-					StringCchPrintfExW(pos, rem, &pos, &rem, 0, L"C");
-				if (!info->region_contamination.empty())
-					StringCchPrintfExW(pos, rem, &pos, &rem, 0, L"S");
-				StringCchPrintfExW(pos, rem, &pos, &rem, 0, L"!");
-			}
-		}
-		catch (const std::out_of_range &)
-		{
-			info = nullptr;
-		}
-
-		StringCchPrintfExW(pos, rem, &pos, &rem, 0, L"=%08x", hash);
-
-		if (hash != orig_hash)
-			StringCchPrintfExW(pos, rem, &pos, &rem, 0, L"(%08x)", orig_hash);
-	}
+	AppendResourceHashToFilename(pos, rem, handle, 0);
 
 	// Always do this for update/unmap resource dumps since hashes are likely to clash:
 	if (force_filename_handle || (analyse_options & FrameAnalysisOptions::FILENAME_HANDLE))
@@ -2577,19 +2433,21 @@ void FrameAnalysisContext::_DumpCBs(char shader_type, bool compute,
                                     ID3D11Buffer *buffers[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT])
 {
 	wchar_t filename[MAX_PATH];
-	HRESULT hr;
-	UINT i;
 
-	for (i = 0; i < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT && G->analyse_frame; i++)
+	for (UINT i = 0; i < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT; i++)
 	{
 		if (!buffers[i])
 			continue;
 
-		hr = FrameAnalysisFilename(filename, MAX_PATH, compute, L"cb", shader_type, static_cast<int>(i), buffers[i]);
-		if (SUCCEEDED(hr))
+		if (G->analyse_frame)
 		{
-			DumpResource(buffers[i], filename, FrameAnalysisOptions::DUMP_CB, static_cast<int>(i), DXGI_FORMAT_UNKNOWN,
-			             0, 0);
+			const HRESULT hr =
+			    FrameAnalysisFilename(filename, MAX_PATH, compute, L"cb", shader_type, static_cast<int>(i), buffers[i]);
+			if (SUCCEEDED(hr))
+			{
+				DumpResource(buffers[i], filename, FrameAnalysisOptions::DUMP_CB, static_cast<int>(i),
+				             DXGI_FORMAT_UNKNOWN, 0, 0);
+			}
 		}
 
 		buffers[i]->Release();
@@ -2599,45 +2457,41 @@ void FrameAnalysisContext::_DumpCBs(char shader_type, bool compute,
 void FrameAnalysisContext::_DumpTextures(char shader_type, bool compute,
                                          ID3D11ShaderResourceView *views[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT])
 {
-	ID3D11Resource *resource;
-	D3D11_SHADER_RESOURCE_VIEW_DESC view_desc;
 	wchar_t filename[MAX_PATH];
-	HRESULT hr;
-	UINT i;
 
-	for (i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT && G->analyse_frame; i++)
+	for (UINT i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; i++)
 	{
 		if (!views[i])
 			continue;
 
-		if (G->IniParamsReg >= 0 && i == static_cast<UINT>(G->IniParamsReg))
+		if (G->analyse_frame)
 		{
-			FALogInfo(L"Skipped 3DMigoto resource in slot %Cs-t%i\n", shader_type, i);
-			continue;
+			if (G->IniParamsReg >= 0 && i == static_cast<UINT>(G->IniParamsReg))
+			{
+				FALogInfo(L"Skipped 3DMigoto resource in slot %Cs-t%i\n", shader_type, i);
+			}
+			else
+			{
+				ID3D11Resource *resource = nullptr;
+				views[i]->GetResource(&resource);
+				if (resource)
+				{
+					D3D11_SHADER_RESOURCE_VIEW_DESC view_desc;
+					views[i]->GetDesc(&view_desc);
+
+					const HRESULT hr = FrameAnalysisFilename(filename, MAX_PATH, compute, L"t", shader_type,
+					                                         static_cast<int>(i), resource);
+					if (SUCCEEDED(hr))
+					{
+						DumpResource(resource, filename, FrameAnalysisOptions::DUMP_SRV, static_cast<int>(i),
+						             view_desc.Format, 0, 0);
+					}
+
+					resource->Release();
+				}
+			}
 		}
 
-		views[i]->GetResource(&resource);
-		if (!resource)
-		{
-			views[i]->Release();
-			continue;
-		}
-
-		views[i]->GetDesc(&view_desc);
-
-		// Future work: process description to get offset, strides & size for
-		// buffer & bufferex type SRVs and pass down to dump routines,
-		// although I have no idea how to determine which of the
-		// entries in the two D3D11_BUFFER_SRV unions will be valid.
-
-		hr = FrameAnalysisFilename(filename, MAX_PATH, compute, L"t", shader_type, static_cast<int>(i), resource);
-		if (SUCCEEDED(hr))
-		{
-			DumpResource(resource, filename, FrameAnalysisOptions::DUMP_SRV, static_cast<int>(i), view_desc.Format, 0,
-			             0);
-		}
-
-		resource->Release();
 		views[i]->Release();
 	}
 }
@@ -2704,7 +2558,7 @@ void FrameAnalysisContext::DumpMesh(DrawCallInfo *call_info)
 	// dump to keep the text files small. This is not applicable when only
 	// dumping vertex buffers as binary, since we always dump the entire
 	// buffer in that case.
-	if (dump_vbs && (analyse_options & FrameAnalysisOptions::FMT_BUF_TXT) && call_info->IndexCount)
+	if (dump_vbs && (analyse_options & FrameAnalysisOptions::FMT_BUF_TXT) && call_info && call_info->IndexCount)
 		dump_ibs = true;
 
 	if (dump_ibs)
@@ -2883,42 +2737,37 @@ void FrameAnalysisContext::DumpTextures(bool compute)
 
 void FrameAnalysisContext::DumpRenderTargets()
 {
-	UINT i;
-	ID3D11RenderTargetView *rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
-	ID3D11Resource *resource;
-	D3D11_RENDER_TARGET_VIEW_DESC view_desc;
+	ID3D11RenderTargetView *rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
 	wchar_t filename[MAX_PATH];
-	HRESULT hr;
 
 	GetPassThroughOrigContext1()->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, nullptr);
 
-	for (i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT && G->analyse_frame; ++i)
+	for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
 	{
 		if (!rtvs[i])
 			continue;
 
-		rtvs[i]->GetResource(&resource);
-		if (!resource)
+		if (G->analyse_frame)
 		{
-			rtvs[i]->Release();
-			continue;
+			ID3D11Resource *resource = nullptr;
+			rtvs[i]->GetResource(&resource);
+			if (resource)
+			{
+				D3D11_RENDER_TARGET_VIEW_DESC view_desc;
+				rtvs[i]->GetDesc(&view_desc);
+
+				const HRESULT hr =
+				    FrameAnalysisFilename(filename, MAX_PATH, false, L"o", 0, static_cast<int>(i), resource);
+				if (SUCCEEDED(hr))
+				{
+					DumpResource(resource, filename, FrameAnalysisOptions::DUMP_RT, static_cast<int>(i),
+					             view_desc.Format, 0, 0);
+				}
+
+				resource->Release();
+			}
 		}
 
-		rtvs[i]->GetDesc(&view_desc);
-
-		// Future work: process description to get offset, strides & size for
-		// buffer type RTVs and pass down to dump routines, although I
-		// have no idea how to determine which of the entries in the
-		// two D3D11_BUFFER_RTV unions will be valid.
-
-		hr = FrameAnalysisFilename(filename, MAX_PATH, false, L"o", 0, static_cast<int>(i), resource);
-		if (SUCCEEDED(hr))
-		{
-			DumpResource(resource, filename, FrameAnalysisOptions::DUMP_RT, static_cast<int>(i), view_desc.Format, 0,
-			             0);
-		}
-
-		resource->Release();
 		rtvs[i]->Release();
 	}
 }
@@ -3008,57 +2857,38 @@ void FrameAnalysisContext::DumpUAVs(bool compute)
 	}
 }
 
-void FrameAnalysisContext::FrameAnalysisClearRT(ID3D11RenderTargetView *target)
+bool FrameAnalysisContext::ShouldClearAnalysisView(ID3D11View *view)
 {
-	FLOAT colour[4] = {0, 0, 0, 0};
-	ID3D11Resource *resource = nullptr;
-
-	// Known limitation: Do this before each draw call instead of when render targets
-	// are assigned to fix assigned render targets not being cleared, and
-	// work better with frame analysis triggers
-
 	if (!(G->cur_analyse_options & FrameAnalysisOptions::CLEAR_RT))
-		return;
+		return false;
 
 	// Use the address of the resource rather than the view to determine if
 	// we have seen it before so we don't clear a render target that is
 	// simply used as several different types of views:
-	target->GetResource(&resource);
+	ID3D11Resource *resource = nullptr;
+	view->GetResource(&resource);
 	if (!resource)
-		return;
+		return false;
 	resource->Release(); // Don't need the object, only the address
 
-	if (G->frame_analysis_seen_rts.count(resource))
-		return;
-	G->frame_analysis_seen_rts.insert(resource);
+	return G->frame_analysis_seen_rts.insert(resource).second;
+}
 
+void FrameAnalysisContext::FrameAnalysisClearRT(ID3D11RenderTargetView *target)
+{
+	if (!ShouldClearAnalysisView(target))
+		return;
+
+	static constexpr FLOAT colour[4] = {0, 0, 0, 0};
 	GetPassThroughOrigContext1()->ClearRenderTargetView(target, colour);
 }
 
 void FrameAnalysisContext::FrameAnalysisClearUAV(ID3D11UnorderedAccessView *uav)
 {
-	UINT values[4] = {0, 0, 0, 0};
-	ID3D11Resource *resource = nullptr;
-
-	// Known limitation: Do this before each draw/dispatch call instead of when UAVs
-	// are assigned to fix assigned render targets not being cleared, and
-	// work better with frame analysis triggers
-
-	if (!(G->cur_analyse_options & FrameAnalysisOptions::CLEAR_RT))
+	if (!ShouldClearAnalysisView(uav))
 		return;
 
-	// Use the address of the resource rather than the view to determine if
-	// we have seen it before so we don't clear a render target that is
-	// simply used as several different types of views:
-	uav->GetResource(&resource);
-	if (!resource)
-		return;
-	resource->Release(); // Don't need the object, only the address
-
-	if (G->frame_analysis_seen_rts.count(resource))
-		return;
-	G->frame_analysis_seen_rts.insert(resource);
-
+	static constexpr UINT values[4] = {0, 0, 0, 0};
 	GetPassThroughOrigContext1()->ClearUnorderedAccessViewUint(uav, values);
 }
 
@@ -3299,14 +3129,62 @@ void FrameAnalysisContext::FrameAnalysisDump(ID3D11Resource *resource, FrameAnal
 
 // -----------------------------------------------------------------------------------------------
 
-ULONG STDMETHODCALLTYPE FrameAnalysisContext::AddRef(void)
+void FrameAnalysisContext::LogStageBuffers(const char *name, UINT start, UINT num, ID3D11Buffer *const *buffers)
 {
-	return HackerContext::AddRef();
+	FrameAnalysisLog("%s(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n", name, start, num, buffers);
+	FrameAnalysisLogResourceArray(start, num, reinterpret_cast<ID3D11Resource *const *>(buffers));
 }
 
-STDMETHODIMP_(ULONG) FrameAnalysisContext::Release(THIS)
+void FrameAnalysisContext::LogStageBuffers1(const char *name, UINT start, UINT num, ID3D11Buffer *const *buffers,
+                                            const UINT *first, const UINT *counts, bool log_offsets)
 {
-	return HackerContext::Release();
+	FrameAnalysisLog(
+	    "%s(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, pNumConstants:0x%p)\n", name,
+	    start, num, buffers, first, counts);
+	if (log_offsets)
+		FrameAnalysisLogConstantBufferArray(start, num, reinterpret_cast<ID3D11Resource *const *>(buffers), first,
+		                                    counts);
+	else
+		FrameAnalysisLogResourceArray(start, num, reinterpret_cast<ID3D11Resource *const *>(buffers));
+}
+
+void FrameAnalysisContext::LogStageViews(const char *name, UINT start, UINT num, ID3D11ShaderResourceView *const *views)
+{
+	FrameAnalysisLog("%s(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n", name, start, num, views);
+	FrameAnalysisLogViewArray(start, num, reinterpret_cast<ID3D11View *const *>(views));
+}
+
+void FrameAnalysisContext::LogStageSamplers(const char *name, UINT start, UINT num, ID3D11SamplerState *const *samplers)
+{
+	FrameAnalysisLog("%s(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n", name, start, num, samplers);
+	FrameAnalysisLogMiscArray(start, num, reinterpret_cast<void *const *>(samplers));
+}
+
+void FrameAnalysisContext::LogStageSetShader(const char *name, const char *param, ID3D11DeviceChild *shader,
+                                             ID3D11ClassInstance *const *instances, UINT num_instances)
+{
+	FrameAnalysisLogNoNL("%s(%s:0x%p, ppClassInstances:0x%p, NumClassInstances:%u)", name, param, shader, instances,
+	                     num_instances);
+	FrameAnalysisLogShaderHash(shader);
+}
+
+void FrameAnalysisContext::LogStageGetShader(const char *name, const char *param, ID3D11DeviceChild *const *shader,
+                                             ID3D11ClassInstance **instances, UINT *num_instances)
+{
+	FrameAnalysisLogNoNL("%s(%s:0x%p, ppClassInstances:0x%p, pNumClassInstances:0x%p)", name, param, shader, instances,
+	                     num_instances);
+	if (shader)
+		FrameAnalysisLogShaderHash(*shader);
+	else
+		FrameAnalysisLog("\n");
+}
+
+void FrameAnalysisContext::FinishDrawOrDispatch(bool compute, DrawCallInfo *call_info)
+{
+	if (G->analyse_frame)
+		FrameAnalysisAfterDraw(compute, call_info);
+	oneshot_valid = false;
+	non_draw_call_dump_counter = 0;
 }
 
 HRESULT STDMETHODCALLTYPE FrameAnalysisContext::QueryInterface(
@@ -3326,91 +3204,122 @@ HRESULT STDMETHODCALLTYPE FrameAnalysisContext::QueryInterface(
 	return HackerContext::QueryInterface(riid, ppvObject);
 }
 
-STDMETHODIMP_(void)
-FrameAnalysisContext::GetDevice(THIS_
-                                    /* [annotation] */
-                                    __out ID3D11Device **ppDevice)
-{
-	return HackerContext::GetDevice(ppDevice);
-}
+// Per-stage shader, constant-buffer, SRV, and sampler overrides share logging helpers
+// and skip all formatting work via ShouldLogFrameAnalysis() when inactive.
+#define DEFINE_FA_STAGE_METHODS(Stage, ShaderInterface, SetParam, GetParam)                                            \
+	STDMETHODIMP_(void)                                                                                                \
+	FrameAnalysisContext::Stage##SetConstantBuffers(THIS_ UINT StartSlot, UINT NumBuffers,                             \
+	                                                ID3D11Buffer *const *ppConstantBuffers)                            \
+	{                                                                                                                  \
+		if (ShouldLogFrameAnalysis(frame_analysis_log))                                                                \
+			LogStageBuffers(#Stage "SetConstantBuffers", StartSlot, NumBuffers, ppConstantBuffers);                    \
+		HackerContext::Stage##SetConstantBuffers(StartSlot, NumBuffers, ppConstantBuffers);                            \
+	}                                                                                                                  \
+	STDMETHODIMP_(void)                                                                                                \
+	FrameAnalysisContext::Stage##GetConstantBuffers(THIS_ UINT StartSlot, UINT NumBuffers,                             \
+	                                                ID3D11Buffer **ppConstantBuffers)                                  \
+	{                                                                                                                  \
+		HackerContext::Stage##GetConstantBuffers(StartSlot, NumBuffers, ppConstantBuffers);                            \
+		if (ShouldLogFrameAnalysis(frame_analysis_log))                                                                \
+			LogStageBuffers(#Stage "GetConstantBuffers", StartSlot, NumBuffers, ppConstantBuffers);                    \
+	}                                                                                                                  \
+	void STDMETHODCALLTYPE FrameAnalysisContext::Stage##SetConstantBuffers1(                                           \
+	    UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppConstantBuffers, const UINT *pFirstConstant,           \
+	    const UINT *pNumConstants)                                                                                     \
+	{                                                                                                                  \
+		if (ShouldLogFrameAnalysis(frame_analysis_log))                                                                \
+			LogStageBuffers1(#Stage "SetConstantBuffers1", StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant,   \
+			                 pNumConstants, true);                                                                     \
+		HackerContext::Stage##SetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant,            \
+		                                          pNumConstants);                                                      \
+	}                                                                                                                  \
+	void STDMETHODCALLTYPE FrameAnalysisContext::Stage##GetConstantBuffers1(                                           \
+	    UINT StartSlot, UINT NumBuffers, ID3D11Buffer **ppConstantBuffers, UINT *pFirstConstant, UINT *pNumConstants)  \
+	{                                                                                                                  \
+		HackerContext::Stage##GetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant,            \
+		                                          pNumConstants);                                                      \
+		if (ShouldLogFrameAnalysis(frame_analysis_log))                                                                \
+			LogStageBuffers1(#Stage "GetConstantBuffers1", StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant,   \
+			                 pNumConstants, false);                                                                    \
+	}                                                                                                                  \
+	STDMETHODIMP_(void)                                                                                                \
+	FrameAnalysisContext::Stage##SetShaderResources(THIS_ UINT StartSlot, UINT NumViews,                               \
+	                                                ID3D11ShaderResourceView *const *ppShaderResourceViews)            \
+	{                                                                                                                  \
+		if (ShouldLogFrameAnalysis(frame_analysis_log))                                                                \
+			LogStageViews(#Stage "SetShaderResources", StartSlot, NumViews, ppShaderResourceViews);                    \
+		HackerContext::Stage##SetShaderResources(StartSlot, NumViews, ppShaderResourceViews);                          \
+	}                                                                                                                  \
+	STDMETHODIMP_(void)                                                                                                \
+	FrameAnalysisContext::Stage##GetShaderResources(THIS_ UINT StartSlot, UINT NumViews,                               \
+	                                                ID3D11ShaderResourceView **ppShaderResourceViews)                  \
+	{                                                                                                                  \
+		HackerContext::Stage##GetShaderResources(StartSlot, NumViews, ppShaderResourceViews);                          \
+		if (ShouldLogFrameAnalysis(frame_analysis_log))                                                                \
+			LogStageViews(#Stage "GetShaderResources", StartSlot, NumViews, ppShaderResourceViews);                    \
+	}                                                                                                                  \
+	STDMETHODIMP_(void)                                                                                                \
+	FrameAnalysisContext::Stage##SetSamplers(THIS_ UINT StartSlot, UINT NumSamplers,                                   \
+	                                         ID3D11SamplerState *const *ppSamplers)                                    \
+	{                                                                                                                  \
+		if (ShouldLogFrameAnalysis(frame_analysis_log))                                                                \
+			LogStageSamplers(#Stage "SetSamplers", StartSlot, NumSamplers, ppSamplers);                                \
+		HackerContext::Stage##SetSamplers(StartSlot, NumSamplers, ppSamplers);                                         \
+	}                                                                                                                  \
+	STDMETHODIMP_(void)                                                                                                \
+	FrameAnalysisContext::Stage##GetSamplers(THIS_ UINT StartSlot, UINT NumSamplers, ID3D11SamplerState **ppSamplers)  \
+	{                                                                                                                  \
+		HackerContext::Stage##GetSamplers(StartSlot, NumSamplers, ppSamplers);                                         \
+		if (ShouldLogFrameAnalysis(frame_analysis_log))                                                                \
+			LogStageSamplers(#Stage "GetSamplers", StartSlot, NumSamplers, ppSamplers);                                \
+	}                                                                                                                  \
+	STDMETHODIMP_(void)                                                                                                \
+	FrameAnalysisContext::Stage##SetShader(THIS_ ShaderInterface *pShader,                                             \
+	                                       ID3D11ClassInstance *const *ppClassInstances, UINT NumClassInstances)       \
+	{                                                                                                                  \
+		if (ShouldLogFrameAnalysis(frame_analysis_log))                                                                \
+			LogStageSetShader(#Stage "SetShader", SetParam, pShader, ppClassInstances, NumClassInstances);             \
+		HackerContext::Stage##SetShader(pShader, ppClassInstances, NumClassInstances);                                 \
+	}                                                                                                                  \
+	STDMETHODIMP_(void)                                                                                                \
+	FrameAnalysisContext::Stage##GetShader(THIS_ ShaderInterface **ppShader, ID3D11ClassInstance **ppClassInstances,   \
+	                                       UINT *pNumClassInstances)                                                   \
+	{                                                                                                                  \
+		HackerContext::Stage##GetShader(ppShader, ppClassInstances, pNumClassInstances);                               \
+		if (ShouldLogFrameAnalysis(frame_analysis_log))                                                                \
+			LogStageGetShader(#Stage "GetShader", GetParam, reinterpret_cast<ID3D11DeviceChild *const *>(ppShader),    \
+			                  ppClassInstances, pNumClassInstances);                                                   \
+	}
 
-STDMETHODIMP FrameAnalysisContext::GetPrivateData(THIS_
-                                                      /* [annotation] */
-                                                      __in REFGUID guid,
-                                                  /* [annotation] */
-                                                  __inout UINT *pDataSize,
-                                                  /* [annotation] */
-                                                  __out_bcount_opt(*pDataSize) void *pData)
-{
-	return HackerContext::GetPrivateData(guid, pDataSize, pData);
-}
+DEFINE_FA_STAGE_METHODS(VS, ID3D11VertexShader, "pVertexShader", "ppVertexShader")
+DEFINE_FA_STAGE_METHODS(HS, ID3D11HullShader, "pHullShader", "ppHullShader")
+DEFINE_FA_STAGE_METHODS(DS, ID3D11DomainShader, "pDomainShader", "ppDomainShader")
+DEFINE_FA_STAGE_METHODS(GS, ID3D11GeometryShader, "pShader", "ppGeometryShader")
+DEFINE_FA_STAGE_METHODS(PS, ID3D11PixelShader, "pPixelShader", "ppPixelShader")
+DEFINE_FA_STAGE_METHODS(CS, ID3D11ComputeShader, "pComputeShader", "ppComputeShader")
 
-STDMETHODIMP FrameAnalysisContext::SetPrivateData(THIS_
-                                                      /* [annotation] */
-                                                      __in REFGUID guid,
-                                                  /* [annotation] */
-                                                  __in UINT DataSize,
-                                                  /* [annotation] */
-                                                  __in_bcount_opt(DataSize) const void *pData)
-{
-	return HackerContext::SetPrivateData(guid, DataSize, pData);
-}
+#undef DEFINE_FA_STAGE_METHODS
 
-STDMETHODIMP FrameAnalysisContext::SetPrivateDataInterface(THIS_
-                                                               /* [annotation] */
-                                                               __in REFGUID guid,
-                                                           /* [annotation] */
-                                                           __in_opt const IUnknown *pData)
+STDMETHODIMP FrameAnalysisContext::Map(THIS_ ID3D11Resource *pResource, UINT Subresource, D3D11_MAP MapType,
+                                       UINT MapFlags, D3D11_MAPPED_SUBRESOURCE *pMappedResource)
 {
-	return HackerContext::SetPrivateDataInterface(guid, pData);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::VSSetConstantBuffers(THIS_
-                                               /* [annotation] */
-                                               __in_range(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1)
-                                                   UINT StartSlot,
-                                           /* [annotation] */
-                                           __in_range(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - StartSlot)
-                                               UINT NumBuffers,
-                                           /* [annotation] */
-                                           __in_ecount(NumBuffers) ID3D11Buffer *const *ppConstantBuffers)
-{
-	FrameAnalysisLog("VSSetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n", StartSlot,
-	                 NumBuffers, ppConstantBuffers);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
-
-	HackerContext::VSSetConstantBuffers(StartSlot, NumBuffers, ppConstantBuffers);
-}
-
-STDMETHODIMP FrameAnalysisContext::Map(THIS_
-                                           /* [annotation] */
-                                           __in ID3D11Resource *pResource,
-                                       /* [annotation] */
-                                       __in UINT Subresource,
-                                       /* [annotation] */
-                                       __in D3D11_MAP MapType,
-                                       /* [annotation] */
-                                       __in UINT MapFlags,
-                                       /* [annotation] */
-                                       __out D3D11_MAPPED_SUBRESOURCE *pMappedResource)
-{
-	FrameAnalysisLogNoNL("Map(pResource:0x%p, Subresource:%u, MapType:%u, MapFlags:%u, pMappedResource:0x%p)",
-	                     pResource, Subresource, MapType, MapFlags, pMappedResource);
-	FrameAnalysisLogResourceHash(pResource);
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLogNoNL("Map(pResource:0x%p, Subresource:%u, MapType:%u, MapFlags:%u, pMappedResource:0x%p)",
+		                     pResource, Subresource, MapType, MapFlags, pMappedResource);
+		FrameAnalysisLogResourceHash(pResource);
+	}
 
 	return HackerContext::Map(pResource, Subresource, MapType, MapFlags, pMappedResource);
 }
 
-STDMETHODIMP_(void)
-FrameAnalysisContext::Unmap(THIS_
-                                /* [annotation] */
-                                __in ID3D11Resource *pResource,
-                            /* [annotation] */
-                            __in UINT Subresource)
+STDMETHODIMP_(void) FrameAnalysisContext::Unmap(THIS_ ID3D11Resource *pResource, UINT Subresource)
 {
-	FrameAnalysisLogNoNL("Unmap(pResource:0x%p, Subresource:%u)", pResource, Subresource);
-	FrameAnalysisLogResourceHash(pResource);
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLogNoNL("Unmap(pResource:0x%p, Subresource:%u)", pResource, Subresource);
+		FrameAnalysisLogResourceHash(pResource);
+	}
 
 	HackerContext::Unmap(pResource, Subresource);
 
@@ -3418,1652 +3327,112 @@ FrameAnalysisContext::Unmap(THIS_
 		FrameAnalysisAfterUnmap(pResource);
 }
 
-STDMETHODIMP_(void)
-FrameAnalysisContext::PSSetConstantBuffers(THIS_
-                                               /* [annotation] */
-                                               __in_range(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1)
-                                                   UINT StartSlot,
-                                           /* [annotation] */
-                                           __in_range(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - StartSlot)
-                                               UINT NumBuffers,
-                                           /* [annotation] */
-                                           __in_ecount(NumBuffers) ID3D11Buffer *const *ppConstantBuffers)
+STDMETHODIMP_(void) FrameAnalysisContext::IASetInputLayout(THIS_ ID3D11InputLayout *pInputLayout)
 {
-	FrameAnalysisLog("PSSetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n", StartSlot,
-	                 NumBuffers, ppConstantBuffers);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
-
-	HackerContext::PSSetConstantBuffers(StartSlot, NumBuffers, ppConstantBuffers);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::IASetInputLayout(THIS_
-                                           /* [annotation] */
-                                           __in_opt ID3D11InputLayout *pInputLayout)
-{
-	FrameAnalysisLog("IASetInputLayout(pInputLayout:0x%p)\n", pInputLayout);
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+		FrameAnalysisLog("IASetInputLayout(pInputLayout:0x%p)\n", pInputLayout);
 
 	HackerContext::IASetInputLayout(pInputLayout);
 }
 
 STDMETHODIMP_(void)
-FrameAnalysisContext::IASetVertexBuffers(THIS_
-                                             /* [annotation] */
-                                             __in_range(0, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT - 1)
-                                                 UINT StartSlot,
-                                         /* [annotation] */
-                                         __in_range(0, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT - StartSlot)
-                                             UINT NumBuffers,
-                                         /* [annotation] */
-                                         __in_ecount(NumBuffers) ID3D11Buffer *const *ppVertexBuffers,
-                                         /* [annotation] */
-                                         __in_ecount(NumBuffers) const UINT *pStrides,
-                                         /* [annotation] */
-                                         __in_ecount(NumBuffers) const UINT *pOffsets)
+FrameAnalysisContext::IASetVertexBuffers(THIS_ UINT StartSlot, UINT NumBuffers, ID3D11Buffer *const *ppVertexBuffers,
+                                         const UINT *pStrides, const UINT *pOffsets)
 {
-	FrameAnalysisLog(
-	    "IASetVertexBuffers(StartSlot:%u, NumBuffers:%u, ppVertexBuffers:0x%p, pStrides:0x%p, pOffsets:0x%p)\n",
-	    StartSlot, NumBuffers, ppVertexBuffers, pStrides, pOffsets);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppVertexBuffers);
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLog(
+		    "IASetVertexBuffers(StartSlot:%u, NumBuffers:%u, ppVertexBuffers:0x%p, pStrides:0x%p, pOffsets:0x%p)\n",
+		    StartSlot, NumBuffers, ppVertexBuffers, pStrides, pOffsets);
+		FrameAnalysisLogResourceArray(StartSlot, NumBuffers,
+		                              reinterpret_cast<ID3D11Resource *const *>(ppVertexBuffers));
+	}
 
 	HackerContext::IASetVertexBuffers(StartSlot, NumBuffers, ppVertexBuffers, pStrides, pOffsets);
 }
 
 STDMETHODIMP_(void)
-FrameAnalysisContext::GSSetConstantBuffers(THIS_
-                                               /* [annotation] */
-                                               __in_range(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1)
-                                                   UINT StartSlot,
-                                           /* [annotation] */
-                                           __in_range(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - StartSlot)
-                                               UINT NumBuffers,
-                                           /* [annotation] */
-                                           __in_ecount(NumBuffers) ID3D11Buffer *const *ppConstantBuffers)
+FrameAnalysisContext::IASetIndexBuffer(THIS_ ID3D11Buffer *pIndexBuffer, DXGI_FORMAT Format, UINT Offset)
 {
-	FrameAnalysisLog("GSSetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n", StartSlot,
-	                 NumBuffers, ppConstantBuffers);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
-
-	HackerContext::GSSetConstantBuffers(StartSlot, NumBuffers, ppConstantBuffers);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::GSSetShader(THIS_
-                                      /* [annotation] */
-                                      __in_opt ID3D11GeometryShader *pShader,
-                                  /* [annotation] */
-                                  __in_ecount_opt(NumClassInstances) ID3D11ClassInstance *const *ppClassInstances,
-                                  UINT NumClassInstances)
-{
-	HackerContext::GSSetShader(pShader, ppClassInstances, NumClassInstances);
-
-	FrameAnalysisLogNoNL("GSSetShader(pShader:0x%p, ppClassInstances:0x%p, NumClassInstances:%u)", pShader,
-	                     ppClassInstances, NumClassInstances);
-	FrameAnalysisLogShaderHash<ID3D11GeometryShader>(pShader);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::IASetPrimitiveTopology(THIS_
-                                                 /* [annotation] */
-                                                 __in D3D11_PRIMITIVE_TOPOLOGY Topology)
-{
-	FrameAnalysisLog("IASetPrimitiveTopology(Topology:%u)\n", Topology);
-
-	HackerContext::IASetPrimitiveTopology(Topology);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::VSSetSamplers(THIS_
-                                        /* [annotation] */
-                                        __in_range(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - 1) UINT StartSlot,
-                                    /* [annotation] */
-                                    __in_range(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - StartSlot) UINT NumSamplers,
-                                    /* [annotation] */
-                                    __in_ecount(NumSamplers) ID3D11SamplerState *const *ppSamplers)
-{
-	FrameAnalysisLog("VSSetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n", StartSlot, NumSamplers,
-	                 ppSamplers);
-	FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
-
-	HackerContext::VSSetSamplers(StartSlot, NumSamplers, ppSamplers);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::PSSetSamplers(THIS_
-                                        /* [annotation] */
-                                        __in_range(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - 1) UINT StartSlot,
-                                    /* [annotation] */
-                                    __in_range(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - StartSlot) UINT NumSamplers,
-                                    /* [annotation] */
-                                    __in_ecount(NumSamplers) ID3D11SamplerState *const *ppSamplers)
-{
-	FrameAnalysisLog("PSSetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n", StartSlot, NumSamplers,
-	                 ppSamplers);
-	FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
-
-	HackerContext::PSSetSamplers(StartSlot, NumSamplers, ppSamplers);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::Begin(THIS_
-                                /* [annotation] */
-                                __in ID3D11Asynchronous *pAsync)
-{
-	FrameAnalysisLogNoNL("Begin(pAsync:0x%p)", pAsync);
-	FrameAnalysisLogAsyncQuery(pAsync);
-
-	HackerContext::Begin(pAsync);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::End(THIS_
-                              /* [annotation] */
-                              __in ID3D11Asynchronous *pAsync)
-{
-	FrameAnalysisLogNoNL("End(pAsync:0x%p)", pAsync);
-	FrameAnalysisLogAsyncQuery(pAsync);
-
-	HackerContext::End(pAsync);
-}
-
-STDMETHODIMP FrameAnalysisContext::GetData(THIS_
-                                               /* [annotation] */
-                                               __in ID3D11Asynchronous *pAsync,
-                                           /* [annotation] */
-                                           __out_bcount_opt(DataSize) void *pData,
-                                           /* [annotation] */
-                                           __in UINT DataSize,
-                                           /* [annotation] */
-                                           __in UINT GetDataFlags)
-{
-	HRESULT ret = HackerContext::GetData(pAsync, pData, DataSize, GetDataFlags);
-
-	FrameAnalysisLogNoNL("GetData(pAsync:0x%p, pData:0x%p, DataSize:%u, GetDataFlags:%u) = %u", pAsync, pData, DataSize,
-	                     GetDataFlags, ret);
-	FrameAnalysisLogAsyncQuery(pAsync);
-	if (SUCCEEDED(ret))
-		FrameAnalysisLogData(pData, DataSize);
-
-	return ret;
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::SetPredication(THIS_
-                                         /* [annotation] */
-                                         __in_opt ID3D11Predicate *pPredicate,
-                                     /* [annotation] */
-                                     __in BOOL PredicateValue)
-{
-	FrameAnalysisLogNoNL("SetPredication(pPredicate:0x%p, PredicateValue:%s)", pPredicate,
-	                     PredicateValue ? "true" : "false");
-	FrameAnalysisLogAsyncQuery(pPredicate);
-
-	return HackerContext::SetPredication(pPredicate, PredicateValue);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::GSSetShaderResources(THIS_
-                                               /* [annotation] */
-                                               __in_range(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - 1)
-                                                   UINT StartSlot,
-                                           /* [annotation] */
-                                           __in_range(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - StartSlot)
-                                               UINT NumViews,
-                                           /* [annotation] */
-                                           __in_ecount(NumViews) ID3D11ShaderResourceView *const *ppShaderResourceViews)
-{
-	FrameAnalysisLog("GSSetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n", StartSlot,
-	                 NumViews, ppShaderResourceViews);
-	FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
-
-	HackerContext::GSSetShaderResources(StartSlot, NumViews, ppShaderResourceViews);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::GSSetSamplers(THIS_
-                                        /* [annotation] */
-                                        __in_range(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - 1) UINT StartSlot,
-                                    /* [annotation] */
-                                    __in_range(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - StartSlot) UINT NumSamplers,
-                                    /* [annotation] */
-                                    __in_ecount(NumSamplers) ID3D11SamplerState *const *ppSamplers)
-{
-	FrameAnalysisLog("GSSetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n", StartSlot, NumSamplers,
-	                 ppSamplers);
-	FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
-
-	HackerContext::GSSetSamplers(StartSlot, NumSamplers, ppSamplers);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::OMSetBlendState(THIS_
-                                          /* [annotation] */
-                                          __in_opt ID3D11BlendState *pBlendState,
-                                      /* [annotation] */
-                                      __in_opt const FLOAT BlendFactor[4],
-                                      /* [annotation] */
-                                      __in UINT SampleMask)
-{
-	FrameAnalysisLog("OMSetBlendState(pBlendState:0x%p, BlendFactor:0x%p, SampleMask:%u)\n", pBlendState, BlendFactor,
-	                 SampleMask); // Beware dereferencing optional BlendFactor
-
-	HackerContext::OMSetBlendState(pBlendState, BlendFactor, SampleMask);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::OMSetDepthStencilState(THIS_
-                                                 /* [annotation] */
-                                                 __in_opt ID3D11DepthStencilState *pDepthStencilState,
-                                             /* [annotation] */
-                                             __in UINT StencilRef)
-{
-	FrameAnalysisLog("OMSetDepthStencilState(pDepthStencilState:0x%p, StencilRef:%u)\n", pDepthStencilState,
-	                 StencilRef);
-
-	HackerContext::OMSetDepthStencilState(pDepthStencilState, StencilRef);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::SOSetTargets(THIS_
-                                       /* [annotation] */
-                                       __in_range(0, D3D11_SO_BUFFER_SLOT_COUNT) UINT NumBuffers,
-                                   /* [annotation] */
-                                   __in_ecount_opt(NumBuffers) ID3D11Buffer *const *ppSOTargets,
-                                   /* [annotation] */
-                                   __in_ecount_opt(NumBuffers) const UINT *pOffsets)
-{
-	FrameAnalysisLog("SOSetTargets(NumBuffers:%u, ppSOTargets:0x%p, pOffsets:0x%p)\n", NumBuffers, ppSOTargets,
-	                 pOffsets);
-	FrameAnalysisLogResourceArray(0, NumBuffers, (ID3D11Resource *const *)ppSOTargets);
-
-	HackerContext::SOSetTargets(NumBuffers, ppSOTargets, pOffsets);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::Dispatch(THIS_
-                                   /* [annotation] */
-                                   __in UINT ThreadGroupCountX,
-                               /* [annotation] */
-                               __in UINT ThreadGroupCountY,
-                               /* [annotation] */
-                               __in UINT ThreadGroupCountZ)
-{
-	FrameAnalysisLog("Dispatch(ThreadGroupCountX:%u, ThreadGroupCountY:%u, ThreadGroupCountZ:%u)\n", ThreadGroupCountX,
-	                 ThreadGroupCountY, ThreadGroupCountZ);
-
-	HackerContext::Dispatch(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
-
-	if (G->analyse_frame)
-		FrameAnalysisAfterDraw(true, nullptr);
-	oneshot_valid = false;
-	non_draw_call_dump_counter = 0;
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::DispatchIndirect(THIS_
-                                           /* [annotation] */
-                                           __in ID3D11Buffer *pBufferForArgs,
-                                       /* [annotation] */
-                                       __in UINT AlignedByteOffsetForArgs)
-{
-	FrameAnalysisLogNoNL("DispatchIndirect(pBufferForArgs:0x%p, AlignedByteOffsetForArgs:%u)", pBufferForArgs,
-	                     AlignedByteOffsetForArgs);
-	FrameAnalysisLogResourceHash(pBufferForArgs);
-
-	HackerContext::DispatchIndirect(pBufferForArgs, AlignedByteOffsetForArgs);
-
-	if (G->analyse_frame)
-		FrameAnalysisAfterDraw(true, nullptr);
-	oneshot_valid = false;
-	non_draw_call_dump_counter = 0;
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::RSSetState(THIS_
-                                     /* [annotation] */
-                                     __in_opt ID3D11RasterizerState *pRasterizerState)
-{
-	FrameAnalysisLog("RSSetState(pRasterizerState:0x%p)\n", pRasterizerState);
-
-	HackerContext::RSSetState(pRasterizerState);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::RSSetViewports(THIS_
-                                         /* [annotation] */
-                                         __in_range(0, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE)
-                                             UINT NumViewports,
-                                     /* [annotation] */
-                                     __in_ecount_opt(NumViewports) const D3D11_VIEWPORT *pViewports)
-{
-	FrameAnalysisLog("RSSetViewports(NumViewports:%u, pViewports:0x%p)\n", NumViewports, pViewports);
-
-	HackerContext::RSSetViewports(NumViewports, pViewports);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::RSSetScissorRects(THIS_
-                                            /* [annotation] */
-                                            __in_range(0, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE)
-                                                UINT NumRects,
-                                        /* [annotation] */
-                                        __in_ecount_opt(NumRects) const D3D11_RECT *pRects)
-{
-	FrameAnalysisLog("RSSetScissorRects(NumRects:%u, pRects:0x%p)\n", NumRects, pRects);
-
-	HackerContext::RSSetScissorRects(NumRects, pRects);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::CopySubresourceRegion(THIS_
-                                                /* [annotation] */
-                                                __in ID3D11Resource *pDstResource,
-                                            /* [annotation] */
-                                            __in UINT DstSubresource,
-                                            /* [annotation] */
-                                            __in UINT DstX,
-                                            /* [annotation] */
-                                            __in UINT DstY,
-                                            /* [annotation] */
-                                            __in UINT DstZ,
-                                            /* [annotation] */
-                                            __in ID3D11Resource *pSrcResource,
-                                            /* [annotation] */
-                                            __in UINT SrcSubresource,
-                                            /* [annotation] */
-                                            __in_opt const D3D11_BOX *pSrcBox)
-{
-	FrameAnalysisLog("CopySubresourceRegion(pDstResource:0x%p, DstSubresource:%u, DstX:%u, DstY:%u, DstZ:%u, "
-	                 "pSrcResource:0x%p, SrcSubresource:%u, pSrcBox:0x%p)\n",
-	                 pDstResource, DstSubresource, DstX, DstY, DstZ, pSrcResource, SrcSubresource, pSrcBox);
-	FrameAnalysisLogResource(-1, "Src", pSrcResource);
-	FrameAnalysisLogResource(-1, "Dst", pDstResource);
-
-	HackerContext::CopySubresourceRegion(pDstResource, DstSubresource, DstX, DstY, DstZ, pSrcResource, SrcSubresource,
-	                                     pSrcBox);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::CopyResource(THIS_
-                                       /* [annotation] */
-                                       __in ID3D11Resource *pDstResource,
-                                   /* [annotation] */
-                                   __in ID3D11Resource *pSrcResource)
-{
-	FrameAnalysisLog("CopyResource(pDstResource:0x%p, pSrcResource:0x%p)\n", pDstResource, pSrcResource);
-	FrameAnalysisLogResource(-1, "Src", pSrcResource);
-	FrameAnalysisLogResource(-1, "Dst", pDstResource);
-
-	HackerContext::CopyResource(pDstResource, pSrcResource);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::UpdateSubresource(THIS_
-                                            /* [annotation] */
-                                            __in ID3D11Resource *pDstResource,
-                                        /* [annotation] */
-                                        __in UINT DstSubresource,
-                                        /* [annotation] */
-                                        __in_opt const D3D11_BOX *pDstBox,
-                                        /* [annotation] */
-                                        __in const void *pSrcData,
-                                        /* [annotation] */
-                                        __in UINT SrcRowPitch,
-                                        /* [annotation] */
-                                        __in UINT SrcDepthPitch)
-{
-	FrameAnalysisLogNoNL("UpdateSubresource(pDstResource:0x%p, DstSubresource:%u, pDstBox:0x%p, pSrcData:0x%p, "
-	                     "SrcRowPitch:%u, SrcDepthPitch:%u)",
-	                     pDstResource, DstSubresource, pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch);
-	FrameAnalysisLogResourceHash(pDstResource);
-
-	HackerContext::UpdateSubresource(pDstResource, DstSubresource, pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch);
-
-	if (G->analyse_frame)
-		FrameAnalysisAfterUpdate(pDstResource);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::CopyStructureCount(THIS_
-                                             /* [annotation] */
-                                             __in ID3D11Buffer *pDstBuffer,
-                                         /* [annotation] */
-                                         __in UINT DstAlignedByteOffset,
-                                         /* [annotation] */
-                                         __in ID3D11UnorderedAccessView *pSrcView)
-{
-	FrameAnalysisLog("CopyStructureCount(pDstBuffer:0x%p, DstAlignedByteOffset:%u, pSrcView:0x%p)\n", pDstBuffer,
-	                 DstAlignedByteOffset, pSrcView);
-	FrameAnalysisLogView(-1, "Src", (ID3D11View *)pSrcView);
-	FrameAnalysisLogResource(-1, "Dst", pDstBuffer);
-
-	HackerContext::CopyStructureCount(pDstBuffer, DstAlignedByteOffset, pSrcView);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::ClearUnorderedAccessViewUint(THIS_
-                                                       /* [annotation] */
-                                                       __in ID3D11UnorderedAccessView *pUnorderedAccessView,
-                                                   /* [annotation] */
-                                                   __in const UINT Values[4])
-{
-	FrameAnalysisLog("ClearUnorderedAccessViewUint(pUnorderedAccessView:0x%p, Values:0x%p)\n", pUnorderedAccessView,
-	                 Values);
-	FrameAnalysisLogView(-1, "", pUnorderedAccessView);
-
-	HackerContext::ClearUnorderedAccessViewUint(pUnorderedAccessView, Values);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::ClearUnorderedAccessViewFloat(THIS_
-                                                        /* [annotation] */
-                                                        __in ID3D11UnorderedAccessView *pUnorderedAccessView,
-                                                    /* [annotation] */
-                                                    __in const FLOAT Values[4])
-{
-	FrameAnalysisLog("ClearUnorderedAccessViewFloat(pUnorderedAccessView:0x%p, Values:0x%p)\n", pUnorderedAccessView,
-	                 Values);
-	FrameAnalysisLogView(-1, "", pUnorderedAccessView);
-
-	HackerContext::ClearUnorderedAccessViewFloat(pUnorderedAccessView, Values);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::ClearDepthStencilView(THIS_
-                                                /* [annotation] */
-                                                __in ID3D11DepthStencilView *pDepthStencilView,
-                                            /* [annotation] */
-                                            __in UINT ClearFlags,
-                                            /* [annotation] */
-                                            __in FLOAT Depth,
-                                            /* [annotation] */
-                                            __in UINT8 Stencil)
-{
-	FrameAnalysisLog("ClearDepthStencilView(pDepthStencilView:0x%p, ClearFlags:%u, Depth:%f, Stencil:%u)\n",
-	                 pDepthStencilView, ClearFlags, Depth, Stencil);
-	FrameAnalysisLogView(-1, "", pDepthStencilView);
-
-	HackerContext::ClearDepthStencilView(pDepthStencilView, ClearFlags, Depth, Stencil);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::GenerateMips(THIS_
-                                       /* [annotation] */
-                                       __in ID3D11ShaderResourceView *pShaderResourceView)
-{
-	FrameAnalysisLog("GenerateMips(pShaderResourceView:0x%p)\n", pShaderResourceView);
-	FrameAnalysisLogView(-1, "", pShaderResourceView);
-
-	HackerContext::GenerateMips(pShaderResourceView);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::SetResourceMinLOD(THIS_
-                                            /* [annotation] */
-                                            __in ID3D11Resource *pResource,
-                                        FLOAT MinLOD)
-{
-	FrameAnalysisLogNoNL("SetResourceMinLOD(pResource:0x%p)", pResource);
-	FrameAnalysisLogResourceHash(pResource);
-
-	HackerContext::SetResourceMinLOD(pResource, MinLOD);
-}
-
-STDMETHODIMP_(FLOAT)
-FrameAnalysisContext::GetResourceMinLOD(THIS_
-                                            /* [annotation] */
-                                            __in ID3D11Resource *pResource)
-{
-	FLOAT ret = HackerContext::GetResourceMinLOD(pResource);
-
-	FrameAnalysisLogNoNL("GetResourceMinLOD(pResource:0x%p) = %f", pResource, ret);
-	FrameAnalysisLogResourceHash(pResource);
-	return ret;
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::ResolveSubresource(THIS_
-                                             /* [annotation] */
-                                             __in ID3D11Resource *pDstResource,
-                                         /* [annotation] */
-                                         __in UINT DstSubresource,
-                                         /* [annotation] */
-                                         __in ID3D11Resource *pSrcResource,
-                                         /* [annotation] */
-                                         __in UINT SrcSubresource,
-                                         /* [annotation] */
-                                         __in DXGI_FORMAT Format)
-{
-	FrameAnalysisLog(
-	    "ResolveSubresource(pDstResource:0x%p, DstSubresource:%u, pSrcResource:0x%p, SrcSubresource:%u, Format:%u)\n",
-	    pDstResource, DstSubresource, pSrcResource, SrcSubresource, Format);
-	FrameAnalysisLogResource(-1, "Src", pSrcResource);
-	FrameAnalysisLogResource(-1, "Dst", pDstResource);
-
-	HackerContext::ResolveSubresource(pDstResource, DstSubresource, pSrcResource, SrcSubresource, Format);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::ExecuteCommandList(THIS_
-                                             /* [annotation] */
-                                             __in ID3D11CommandList *pCommandList,
-                                         BOOL RestoreContextState)
-{
-	FrameAnalysisLog("ExecuteCommandList(pCommandList:0x%p, RestoreContextState:%s)\n", pCommandList,
-	                 RestoreContextState ? "true" : "false");
-
-	HackerContext::ExecuteCommandList(pCommandList, RestoreContextState);
-
-	dump_deferred_resources(pCommandList);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::HSSetShaderResources(THIS_
-                                               /* [annotation] */
-                                               __in_range(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - 1)
-                                                   UINT StartSlot,
-                                           /* [annotation] */
-                                           __in_range(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - StartSlot)
-                                               UINT NumViews,
-                                           /* [annotation] */
-                                           __in_ecount(NumViews) ID3D11ShaderResourceView *const *ppShaderResourceViews)
-{
-	FrameAnalysisLog("HSSetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n", StartSlot,
-	                 NumViews, ppShaderResourceViews);
-	FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
-
-	HackerContext::HSSetShaderResources(StartSlot, NumViews, ppShaderResourceViews);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::HSSetShader(THIS_
-                                      /* [annotation] */
-                                      __in_opt ID3D11HullShader *pHullShader,
-                                  /* [annotation] */
-                                  __in_ecount_opt(NumClassInstances) ID3D11ClassInstance *const *ppClassInstances,
-                                  UINT NumClassInstances)
-{
-	FrameAnalysisLogNoNL("HSSetShader(pHullShader:0x%p, ppClassInstances:0x%p, NumClassInstances:%u)", pHullShader,
-	                     ppClassInstances, NumClassInstances);
-	FrameAnalysisLogShaderHash<ID3D11HullShader>(pHullShader);
-
-	HackerContext::HSSetShader(pHullShader, ppClassInstances, NumClassInstances);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::HSSetSamplers(THIS_
-                                        /* [annotation] */
-                                        __in_range(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - 1) UINT StartSlot,
-                                    /* [annotation] */
-                                    __in_range(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - StartSlot) UINT NumSamplers,
-                                    /* [annotation] */
-                                    __in_ecount(NumSamplers) ID3D11SamplerState *const *ppSamplers)
-{
-	FrameAnalysisLog("HSSetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n", StartSlot, NumSamplers,
-	                 ppSamplers);
-	FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
-
-	HackerContext::HSSetSamplers(StartSlot, NumSamplers, ppSamplers);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::HSSetConstantBuffers(THIS_
-                                               /* [annotation] */
-                                               __in_range(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1)
-                                                   UINT StartSlot,
-                                           /* [annotation] */
-                                           __in_range(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - StartSlot)
-                                               UINT NumBuffers,
-                                           /* [annotation] */
-                                           __in_ecount(NumBuffers) ID3D11Buffer *const *ppConstantBuffers)
-{
-	FrameAnalysisLog("HSSetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n", StartSlot,
-	                 NumBuffers, ppConstantBuffers);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
-
-	HackerContext::HSSetConstantBuffers(StartSlot, NumBuffers, ppConstantBuffers);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::DSSetShaderResources(THIS_
-                                               /* [annotation] */
-                                               __in_range(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - 1)
-                                                   UINT StartSlot,
-                                           /* [annotation] */
-                                           __in_range(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - StartSlot)
-                                               UINT NumViews,
-                                           /* [annotation] */
-                                           __in_ecount(NumViews) ID3D11ShaderResourceView *const *ppShaderResourceViews)
-{
-	FrameAnalysisLog("DSSetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n", StartSlot,
-	                 NumViews, ppShaderResourceViews);
-	FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
-
-	HackerContext::DSSetShaderResources(StartSlot, NumViews, ppShaderResourceViews);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::DSSetShader(THIS_
-                                      /* [annotation] */
-                                      __in_opt ID3D11DomainShader *pDomainShader,
-                                  /* [annotation] */
-                                  __in_ecount_opt(NumClassInstances) ID3D11ClassInstance *const *ppClassInstances,
-                                  UINT NumClassInstances)
-{
-	FrameAnalysisLogNoNL("DSSetShader(pDomainShader:0x%p, ppClassInstances:0x%p, NumClassInstances:%u)", pDomainShader,
-	                     ppClassInstances, NumClassInstances);
-	FrameAnalysisLogShaderHash<ID3D11DomainShader>(pDomainShader);
-
-	HackerContext::DSSetShader(pDomainShader, ppClassInstances, NumClassInstances);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::DSSetSamplers(THIS_
-                                        /* [annotation] */
-                                        __in_range(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - 1) UINT StartSlot,
-                                    /* [annotation] */
-                                    __in_range(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - StartSlot) UINT NumSamplers,
-                                    /* [annotation] */
-                                    __in_ecount(NumSamplers) ID3D11SamplerState *const *ppSamplers)
-{
-	FrameAnalysisLog("DSSetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n", StartSlot, NumSamplers,
-	                 ppSamplers);
-	FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
-
-	HackerContext::DSSetSamplers(StartSlot, NumSamplers, ppSamplers);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::DSSetConstantBuffers(THIS_
-                                               /* [annotation] */
-                                               __in_range(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1)
-                                                   UINT StartSlot,
-                                           /* [annotation] */
-                                           __in_range(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - StartSlot)
-                                               UINT NumBuffers,
-                                           /* [annotation] */
-                                           __in_ecount(NumBuffers) ID3D11Buffer *const *ppConstantBuffers)
-{
-	FrameAnalysisLog("DSSetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n", StartSlot,
-	                 NumBuffers, ppConstantBuffers);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
-
-	HackerContext::DSSetConstantBuffers(StartSlot, NumBuffers, ppConstantBuffers);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::CSSetShaderResources(THIS_
-                                               /* [annotation] */
-                                               __in_range(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - 1)
-                                                   UINT StartSlot,
-                                           /* [annotation] */
-                                           __in_range(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - StartSlot)
-                                               UINT NumViews,
-                                           /* [annotation] */
-                                           __in_ecount(NumViews) ID3D11ShaderResourceView *const *ppShaderResourceViews)
-{
-	FrameAnalysisLog("CSSetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n", StartSlot,
-	                 NumViews, ppShaderResourceViews);
-	FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
-
-	HackerContext::CSSetShaderResources(StartSlot, NumViews, ppShaderResourceViews);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::CSSetUnorderedAccessViews(THIS_
-                                                    /* [annotation] */
-                                                    __in_range(0, D3D11_PS_CS_UAV_REGISTER_COUNT - 1) UINT StartSlot,
-                                                /* [annotation] */
-                                                __in_range(0, D3D11_PS_CS_UAV_REGISTER_COUNT - StartSlot) UINT NumUAVs,
-                                                /* [annotation] */
-                                                __in_ecount(NumUAVs)
-                                                    ID3D11UnorderedAccessView *const *ppUnorderedAccessViews,
-                                                /* [annotation] */
-                                                __in_ecount(NumUAVs) const UINT *pUAVInitialCounts)
-{
-	FrameAnalysisLog(
-	    "CSSetUnorderedAccessViews(StartSlot:%u, NumUAVs:%u, ppUnorderedAccessViews:0x%p, pUAVInitialCounts:0x%p)\n",
-	    StartSlot, NumUAVs, ppUnorderedAccessViews, pUAVInitialCounts);
-	FrameAnalysisLogViewArray(StartSlot, NumUAVs, (ID3D11View *const *)ppUnorderedAccessViews);
-
-	HackerContext::CSSetUnorderedAccessViews(StartSlot, NumUAVs, ppUnorderedAccessViews, pUAVInitialCounts);
-
-	if (G->analyse_frame && ppUnorderedAccessViews)
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
 	{
-		for (UINT i = 0; i < NumUAVs; ++i)
-		{
-			if (ppUnorderedAccessViews[i])
-				FrameAnalysisClearUAV(ppUnorderedAccessViews[i]);
-		}
+		FrameAnalysisLogNoNL("IASetIndexBuffer(pIndexBuffer:0x%p, Format:%u, Offset:%u)", pIndexBuffer, Format, Offset);
+		FrameAnalysisLogResourceHash(pIndexBuffer);
 	}
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::CSSetShader(THIS_
-                                      /* [annotation] */
-                                      __in_opt ID3D11ComputeShader *pComputeShader,
-                                  /* [annotation] */
-                                  __in_ecount_opt(NumClassInstances) ID3D11ClassInstance *const *ppClassInstances,
-                                  UINT NumClassInstances)
-{
-	FrameAnalysisLogNoNL("CSSetShader(pComputeShader:0x%p, ppClassInstances:0x%p, NumClassInstances:%u)",
-	                     pComputeShader, ppClassInstances, NumClassInstances);
-	FrameAnalysisLogShaderHash<ID3D11ComputeShader>(pComputeShader);
-
-	HackerContext::CSSetShader(pComputeShader, ppClassInstances, NumClassInstances);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::CSSetSamplers(THIS_
-                                        /* [annotation] */
-                                        __in_range(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - 1) UINT StartSlot,
-                                    /* [annotation] */
-                                    __in_range(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - StartSlot) UINT NumSamplers,
-                                    /* [annotation] */
-                                    __in_ecount(NumSamplers) ID3D11SamplerState *const *ppSamplers)
-{
-	FrameAnalysisLog("CSSetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n", StartSlot, NumSamplers,
-	                 ppSamplers);
-	FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
-
-	HackerContext::CSSetSamplers(StartSlot, NumSamplers, ppSamplers);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::CSSetConstantBuffers(THIS_
-                                               /* [annotation] */
-                                               __in_range(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1)
-                                                   UINT StartSlot,
-                                           /* [annotation] */
-                                           __in_range(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - StartSlot)
-                                               UINT NumBuffers,
-                                           /* [annotation] */
-                                           __in_ecount(NumBuffers) ID3D11Buffer *const *ppConstantBuffers)
-{
-	FrameAnalysisLog("CSSetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n", StartSlot,
-	                 NumBuffers, ppConstantBuffers);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
-
-	HackerContext::CSSetConstantBuffers(StartSlot, NumBuffers, ppConstantBuffers);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::VSGetConstantBuffers(THIS_
-                                               /* [annotation] */
-                                               __in_range(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1)
-                                                   UINT StartSlot,
-                                           /* [annotation] */
-                                           __in_range(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - StartSlot)
-                                               UINT NumBuffers,
-                                           /* [annotation] */
-                                           __out_ecount(NumBuffers) ID3D11Buffer **ppConstantBuffers)
-{
-	HackerContext::VSGetConstantBuffers(StartSlot, NumBuffers, ppConstantBuffers);
-
-	FrameAnalysisLog("VSGetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n", StartSlot,
-	                 NumBuffers, ppConstantBuffers);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::PSGetShaderResources(THIS_
-                                               /* [annotation] */
-                                               __in_range(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - 1)
-                                                   UINT StartSlot,
-                                           /* [annotation] */
-                                           __in_range(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - StartSlot)
-                                               UINT NumViews,
-                                           /* [annotation] */
-                                           __out_ecount(NumViews) ID3D11ShaderResourceView **ppShaderResourceViews)
-{
-	HackerContext::PSGetShaderResources(StartSlot, NumViews, ppShaderResourceViews);
-
-	FrameAnalysisLog("PSGetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n", StartSlot,
-	                 NumViews, ppShaderResourceViews);
-	FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::PSGetShader(THIS_
-                                      /* [annotation] */
-                                      __out ID3D11PixelShader **ppPixelShader,
-                                  /* [annotation] */
-                                  __out_ecount_opt(*pNumClassInstances) ID3D11ClassInstance **ppClassInstances,
-                                  /* [annotation] */
-                                  __inout_opt UINT *pNumClassInstances)
-{
-	HackerContext::PSGetShader(ppPixelShader, ppClassInstances, pNumClassInstances);
-
-	FrameAnalysisLogNoNL("PSGetShader(ppPixelShader:0x%p, ppClassInstances:0x%p, pNumClassInstances:0x%p)",
-	                     ppPixelShader, ppClassInstances, pNumClassInstances);
-	if (ppPixelShader)
-		FrameAnalysisLogShaderHash<ID3D11PixelShader>(*ppPixelShader);
-	else
-		FrameAnalysisLog("\n");
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::PSGetSamplers(THIS_
-                                        /* [annotation] */
-                                        __in_range(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - 1) UINT StartSlot,
-                                    /* [annotation] */
-                                    __in_range(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - StartSlot) UINT NumSamplers,
-                                    /* [annotation] */
-                                    __out_ecount(NumSamplers) ID3D11SamplerState **ppSamplers)
-{
-	HackerContext::PSGetSamplers(StartSlot, NumSamplers, ppSamplers);
-
-	FrameAnalysisLog("PSGetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n", StartSlot, NumSamplers,
-	                 ppSamplers);
-	FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::VSGetShader(THIS_
-                                      /* [annotation] */
-                                      __out ID3D11VertexShader **ppVertexShader,
-                                  /* [annotation] */
-                                  __out_ecount_opt(*pNumClassInstances) ID3D11ClassInstance **ppClassInstances,
-                                  /* [annotation] */
-                                  __inout_opt UINT *pNumClassInstances)
-{
-	HackerContext::VSGetShader(ppVertexShader, ppClassInstances, pNumClassInstances);
-
-	FrameAnalysisLogNoNL("VSGetShader(ppVertexShader:0x%p, ppClassInstances:0x%p, pNumClassInstances:0x%p)",
-	                     ppVertexShader, ppClassInstances, pNumClassInstances);
-	if (ppVertexShader)
-		FrameAnalysisLogShaderHash<ID3D11VertexShader>(*ppVertexShader);
-	else
-		FrameAnalysisLog("\n");
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::PSGetConstantBuffers(THIS_
-                                               /* [annotation] */
-                                               __in_range(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1)
-                                                   UINT StartSlot,
-                                           /* [annotation] */
-                                           __in_range(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - StartSlot)
-                                               UINT NumBuffers,
-                                           /* [annotation] */
-                                           __out_ecount(NumBuffers) ID3D11Buffer **ppConstantBuffers)
-{
-	HackerContext::PSGetConstantBuffers(StartSlot, NumBuffers, ppConstantBuffers);
-
-	FrameAnalysisLog("PSGetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n", StartSlot,
-	                 NumBuffers, ppConstantBuffers);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::IAGetInputLayout(THIS_
-                                           /* [annotation] */
-                                           __out ID3D11InputLayout **ppInputLayout)
-{
-	HackerContext::IAGetInputLayout(ppInputLayout);
-
-	FrameAnalysisLog("IAGetInputLayout(ppInputLayout:0x%p)\n", ppInputLayout);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::IAGetVertexBuffers(THIS_
-                                             /* [annotation] */
-                                             __in_range(0, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT - 1)
-                                                 UINT StartSlot,
-                                         /* [annotation] */
-                                         __in_range(0, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT - StartSlot)
-                                             UINT NumBuffers,
-                                         /* [annotation] */
-                                         __out_ecount_opt(NumBuffers) ID3D11Buffer **ppVertexBuffers,
-                                         /* [annotation] */
-                                         __out_ecount_opt(NumBuffers) UINT *pStrides,
-                                         /* [annotation] */
-                                         __out_ecount_opt(NumBuffers) UINT *pOffsets)
-{
-	HackerContext::IAGetVertexBuffers(StartSlot, NumBuffers, ppVertexBuffers, pStrides, pOffsets);
-
-	FrameAnalysisLog(
-	    "IAGetVertexBuffers(StartSlot:%u, NumBuffers:%u, ppVertexBuffers:0x%p, pStrides:0x%p, pOffsets:0x%p)\n",
-	    StartSlot, NumBuffers, ppVertexBuffers, pStrides, pOffsets);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppVertexBuffers);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::IAGetIndexBuffer(THIS_
-                                           /* [annotation] */
-                                           __out_opt ID3D11Buffer **pIndexBuffer,
-                                       /* [annotation] */
-                                       __out_opt DXGI_FORMAT *Format,
-                                       /* [annotation] */
-                                       __out_opt UINT *Offset)
-{
-	HackerContext::IAGetIndexBuffer(pIndexBuffer, Format, Offset);
-
-	FrameAnalysisLog("IAGetIndexBuffer(pIndexBuffer:0x%p, Format:0x%p, Offset:0x%p)\n", pIndexBuffer, Format, Offset);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::GSGetConstantBuffers(THIS_
-                                               /* [annotation] */
-                                               __in_range(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1)
-                                                   UINT StartSlot,
-                                           /* [annotation] */
-                                           __in_range(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - StartSlot)
-                                               UINT NumBuffers,
-                                           /* [annotation] */
-                                           __out_ecount(NumBuffers) ID3D11Buffer **ppConstantBuffers)
-{
-	HackerContext::GSGetConstantBuffers(StartSlot, NumBuffers, ppConstantBuffers);
-
-	FrameAnalysisLog("GSGetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n", StartSlot,
-	                 NumBuffers, ppConstantBuffers);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::GSGetShader(THIS_
-                                      /* [annotation] */
-                                      __out ID3D11GeometryShader **ppGeometryShader,
-                                  /* [annotation] */
-                                  __out_ecount_opt(*pNumClassInstances) ID3D11ClassInstance **ppClassInstances,
-                                  /* [annotation] */
-                                  __inout_opt UINT *pNumClassInstances)
-{
-	HackerContext::GSGetShader(ppGeometryShader, ppClassInstances, pNumClassInstances);
-
-	FrameAnalysisLogNoNL("GSGetShader(ppGeometryShader:0x%p, ppClassInstances:0x%p, pNumClassInstances:0x%p)",
-	                     ppGeometryShader, ppClassInstances, pNumClassInstances);
-	if (ppGeometryShader)
-		FrameAnalysisLogShaderHash<ID3D11GeometryShader>(*ppGeometryShader);
-	else
-		FrameAnalysisLog("\n");
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::IAGetPrimitiveTopology(THIS_
-                                                 /* [annotation] */
-                                                 __out D3D11_PRIMITIVE_TOPOLOGY *pTopology)
-{
-	HackerContext::IAGetPrimitiveTopology(pTopology);
-
-	FrameAnalysisLog("IAGetPrimitiveTopology(pTopology:0x%p)\n", pTopology);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::VSGetShaderResources(THIS_
-                                               /* [annotation] */
-                                               __in_range(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - 1)
-                                                   UINT StartSlot,
-                                           /* [annotation] */
-                                           __in_range(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - StartSlot)
-                                               UINT NumViews,
-                                           /* [annotation] */
-                                           __out_ecount(NumViews) ID3D11ShaderResourceView **ppShaderResourceViews)
-{
-	HackerContext::VSGetShaderResources(StartSlot, NumViews, ppShaderResourceViews);
-
-	FrameAnalysisLog("VSGetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n", StartSlot,
-	                 NumViews, ppShaderResourceViews);
-	FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::VSGetSamplers(THIS_
-                                        /* [annotation] */
-                                        __in_range(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - 1) UINT StartSlot,
-                                    /* [annotation] */
-                                    __in_range(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - StartSlot) UINT NumSamplers,
-                                    /* [annotation] */
-                                    __out_ecount(NumSamplers) ID3D11SamplerState **ppSamplers)
-{
-	HackerContext::VSGetSamplers(StartSlot, NumSamplers, ppSamplers);
-
-	FrameAnalysisLog("VSGetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n", StartSlot, NumSamplers,
-	                 ppSamplers);
-	FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::GetPredication(THIS_
-                                         /* [annotation] */
-                                         __out_opt ID3D11Predicate **ppPredicate,
-                                     /* [annotation] */
-                                     __out_opt BOOL *pPredicateValue)
-{
-	HackerContext::GetPredication(ppPredicate, pPredicateValue);
-
-	FrameAnalysisLogNoNL("GetPredication(ppPredicate:0x%p, pPredicateValue:0x%p)", ppPredicate, pPredicateValue);
-	FrameAnalysisLogAsyncQuery(ppPredicate ? *ppPredicate : nullptr);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::GSGetShaderResources(THIS_
-                                               /* [annotation] */
-                                               __in_range(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - 1)
-                                                   UINT StartSlot,
-                                           /* [annotation] */
-                                           __in_range(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - StartSlot)
-                                               UINT NumViews,
-                                           /* [annotation] */
-                                           __out_ecount(NumViews) ID3D11ShaderResourceView **ppShaderResourceViews)
-{
-	HackerContext::GSGetShaderResources(StartSlot, NumViews, ppShaderResourceViews);
-
-	FrameAnalysisLog("GSGetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n", StartSlot,
-	                 NumViews, ppShaderResourceViews);
-	FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::GSGetSamplers(THIS_
-                                        /* [annotation] */
-                                        __in_range(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - 1) UINT StartSlot,
-                                    /* [annotation] */
-                                    __in_range(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - StartSlot) UINT NumSamplers,
-                                    /* [annotation] */
-                                    __out_ecount(NumSamplers) ID3D11SamplerState **ppSamplers)
-{
-	HackerContext::GSGetSamplers(StartSlot, NumSamplers, ppSamplers);
-
-	FrameAnalysisLog("GSGetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n", StartSlot, NumSamplers,
-	                 ppSamplers);
-	FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::OMGetRenderTargets(THIS_
-                                             /* [annotation] */
-                                             __in_range(0, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT) UINT NumViews,
-                                         /* [annotation] */
-                                         __out_ecount_opt(NumViews) ID3D11RenderTargetView **ppRenderTargetViews,
-                                         /* [annotation] */
-                                         __out_opt ID3D11DepthStencilView **ppDepthStencilView)
-{
-	HackerContext::OMGetRenderTargets(NumViews, ppRenderTargetViews, ppDepthStencilView);
-
-	FrameAnalysisLog("OMGetRenderTargets(NumViews:%u, ppRenderTargetViews:0x%p, ppDepthStencilView:0x%p)\n", NumViews,
-	                 ppRenderTargetViews, ppDepthStencilView);
-	FrameAnalysisLogViewArray(0, NumViews, (ID3D11View *const *)ppRenderTargetViews);
-	if (ppDepthStencilView)
-		FrameAnalysisLogView(-1, "D", *ppDepthStencilView);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::OMGetRenderTargetsAndUnorderedAccessViews(
-    THIS_
-        /* [annotation] */
-        __in_range(0, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT) UINT NumRTVs,
-    /* [annotation] */
-    __out_ecount_opt(NumRTVs) ID3D11RenderTargetView **ppRenderTargetViews,
-    /* [annotation] */
-    __out_opt ID3D11DepthStencilView **ppDepthStencilView,
-    /* [annotation] */
-    __in_range(0, D3D11_PS_CS_UAV_REGISTER_COUNT - 1) UINT UAVStartSlot,
-    /* [annotation] */
-    __in_range(0, D3D11_PS_CS_UAV_REGISTER_COUNT - UAVStartSlot) UINT NumUAVs,
-    /* [annotation] */
-    __out_ecount_opt(NumUAVs) ID3D11UnorderedAccessView **ppUnorderedAccessViews)
-{
-	HackerContext::OMGetRenderTargetsAndUnorderedAccessViews(NumRTVs, ppRenderTargetViews, ppDepthStencilView,
-	                                                         UAVStartSlot, NumUAVs, ppUnorderedAccessViews);
-
-	FrameAnalysisLog("OMGetRenderTargetsAndUnorderedAccessViews(NumRTVs:%i, ppRenderTargetViews:0x%p, "
-	                 "ppDepthStencilView:0x%p, UAVStartSlot:%i, NumUAVs:%u, ppUnorderedAccessViews:0x%p)\n",
-	                 NumRTVs, ppRenderTargetViews, ppDepthStencilView, UAVStartSlot, NumUAVs, ppUnorderedAccessViews);
-	FrameAnalysisLogViewArray(0, NumRTVs, (ID3D11View *const *)ppRenderTargetViews);
-	if (ppDepthStencilView)
-		FrameAnalysisLogView(-1, "D", *ppDepthStencilView);
-	FrameAnalysisLogViewArray(UAVStartSlot, NumUAVs, (ID3D11View *const *)ppUnorderedAccessViews);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::OMGetBlendState(THIS_
-                                          /* [annotation] */
-                                          __out_opt ID3D11BlendState **ppBlendState,
-                                      /* [annotation] */
-                                      __out_opt FLOAT BlendFactor[4],
-                                      /* [annotation] */
-                                      __out_opt UINT *pSampleMask)
-{
-	HackerContext::OMGetBlendState(ppBlendState, BlendFactor, pSampleMask);
-
-	FrameAnalysisLog("OMGetBlendState(ppBlendState:0x%p, BlendFactor:0x%p, pSampleMask:0x%p)\n", ppBlendState,
-	                 BlendFactor, pSampleMask);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::OMGetDepthStencilState(THIS_
-                                                 /* [annotation] */
-                                                 __out_opt ID3D11DepthStencilState **ppDepthStencilState,
-                                             /* [annotation] */
-                                             __out_opt UINT *pStencilRef)
-{
-	HackerContext::OMGetDepthStencilState(ppDepthStencilState, pStencilRef);
-
-	FrameAnalysisLog("OMGetDepthStencilState(ppDepthStencilState:0x%p, pStencilRef:0x%p)\n", ppDepthStencilState,
-	                 pStencilRef);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::SOGetTargets(THIS_
-                                       /* [annotation] */
-                                       __in_range(0, D3D11_SO_BUFFER_SLOT_COUNT) UINT NumBuffers,
-                                   /* [annotation] */
-                                   __out_ecount(NumBuffers) ID3D11Buffer **ppSOTargets)
-{
-	HackerContext::SOGetTargets(NumBuffers, ppSOTargets);
-
-	FrameAnalysisLog("SOGetTargets(NumBuffers:%u, ppSOTargets:0x%p)\n", NumBuffers, ppSOTargets);
-	FrameAnalysisLogResourceArray(0, NumBuffers, (ID3D11Resource *const *)ppSOTargets);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::RSGetState(THIS_
-                                     /* [annotation] */
-                                     __out ID3D11RasterizerState **ppRasterizerState)
-{
-	HackerContext::RSGetState(ppRasterizerState);
-
-	FrameAnalysisLog("RSGetState(ppRasterizerState:0x%p)\n", ppRasterizerState);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::RSGetViewports(
-    THIS_
-        /* [annotation] */
-        __inout /*_range(0, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE )*/ UINT *pNumViewports,
-    /* [annotation] */
-    __out_ecount_opt(*pNumViewports) D3D11_VIEWPORT *pViewports)
-{
-	HackerContext::RSGetViewports(pNumViewports, pViewports);
-
-	FrameAnalysisLog("RSGetViewports(pNumViewports:0x%p, pViewports:0x%p)\n", pNumViewports, pViewports);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::RSGetScissorRects(
-    THIS_
-        /* [annotation] */
-        __inout /*_range(0, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE )*/ UINT *pNumRects,
-    /* [annotation] */
-    __out_ecount_opt(*pNumRects) D3D11_RECT *pRects)
-{
-	HackerContext::RSGetScissorRects(pNumRects, pRects);
-
-	FrameAnalysisLog("RSGetScissorRects(pNumRects:0x%p, pRects:0x%p)\n", pNumRects, pRects);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::HSGetShaderResources(THIS_
-                                               /* [annotation] */
-                                               __in_range(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - 1)
-                                                   UINT StartSlot,
-                                           /* [annotation] */
-                                           __in_range(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - StartSlot)
-                                               UINT NumViews,
-                                           /* [annotation] */
-                                           __out_ecount(NumViews) ID3D11ShaderResourceView **ppShaderResourceViews)
-{
-	HackerContext::HSGetShaderResources(StartSlot, NumViews, ppShaderResourceViews);
-
-	FrameAnalysisLog("HSGetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n", StartSlot,
-	                 NumViews, ppShaderResourceViews);
-	FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::HSGetShader(THIS_
-                                      /* [annotation] */
-                                      __out ID3D11HullShader **ppHullShader,
-                                  /* [annotation] */
-                                  __out_ecount_opt(*pNumClassInstances) ID3D11ClassInstance **ppClassInstances,
-                                  /* [annotation] */
-                                  __inout_opt UINT *pNumClassInstances)
-{
-	HackerContext::HSGetShader(ppHullShader, ppClassInstances, pNumClassInstances);
-
-	FrameAnalysisLogNoNL("HSGetShader(ppHullShader:0x%p, ppClassInstances:0x%p, pNumClassInstances:0x%p)", ppHullShader,
-	                     ppClassInstances, pNumClassInstances);
-	if (ppHullShader)
-		FrameAnalysisLogShaderHash<ID3D11HullShader>(*ppHullShader);
-	else
-		FrameAnalysisLog("\n");
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::HSGetSamplers(THIS_
-                                        /* [annotation] */
-                                        __in_range(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - 1) UINT StartSlot,
-                                    /* [annotation] */
-                                    __in_range(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - StartSlot) UINT NumSamplers,
-                                    /* [annotation] */
-                                    __out_ecount(NumSamplers) ID3D11SamplerState **ppSamplers)
-{
-	HackerContext::HSGetSamplers(StartSlot, NumSamplers, ppSamplers);
-
-	FrameAnalysisLog("HSGetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n", StartSlot, NumSamplers,
-	                 ppSamplers);
-	FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::HSGetConstantBuffers(THIS_
-                                               /* [annotation] */
-                                               __in_range(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1)
-                                                   UINT StartSlot,
-                                           /* [annotation] */
-                                           __in_range(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - StartSlot)
-                                               UINT NumBuffers,
-                                           /* [annotation] */
-                                           __out_ecount(NumBuffers) ID3D11Buffer **ppConstantBuffers)
-{
-	HackerContext::HSGetConstantBuffers(StartSlot, NumBuffers, ppConstantBuffers);
-
-	FrameAnalysisLog("HSGetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n", StartSlot,
-	                 NumBuffers, ppConstantBuffers);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::DSGetShaderResources(THIS_
-                                               /* [annotation] */
-                                               __in_range(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - 1)
-                                                   UINT StartSlot,
-                                           /* [annotation] */
-                                           __in_range(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - StartSlot)
-                                               UINT NumViews,
-                                           /* [annotation] */
-                                           __out_ecount(NumViews) ID3D11ShaderResourceView **ppShaderResourceViews)
-{
-	HackerContext::DSGetShaderResources(StartSlot, NumViews, ppShaderResourceViews);
-
-	FrameAnalysisLog("DSGetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n", StartSlot,
-	                 NumViews, ppShaderResourceViews);
-	FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::DSGetShader(THIS_
-                                      /* [annotation] */
-                                      __out ID3D11DomainShader **ppDomainShader,
-                                  /* [annotation] */
-                                  __out_ecount_opt(*pNumClassInstances) ID3D11ClassInstance **ppClassInstances,
-                                  /* [annotation] */
-                                  __inout_opt UINT *pNumClassInstances)
-{
-	HackerContext::DSGetShader(ppDomainShader, ppClassInstances, pNumClassInstances);
-
-	FrameAnalysisLogNoNL("DSGetShader(ppDomainShader:0x%p, ppClassInstances:0x%p, pNumClassInstances:0x%p)",
-	                     ppDomainShader, ppClassInstances, pNumClassInstances);
-	if (ppDomainShader)
-		FrameAnalysisLogShaderHash<ID3D11DomainShader>(*ppDomainShader);
-	else
-		FrameAnalysisLog("\n");
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::DSGetSamplers(THIS_
-                                        /* [annotation] */
-                                        __in_range(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - 1) UINT StartSlot,
-                                    /* [annotation] */
-                                    __in_range(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - StartSlot) UINT NumSamplers,
-                                    /* [annotation] */
-                                    __out_ecount(NumSamplers) ID3D11SamplerState **ppSamplers)
-{
-	HackerContext::DSGetSamplers(StartSlot, NumSamplers, ppSamplers);
-
-	FrameAnalysisLog("DSGetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n", StartSlot, NumSamplers,
-	                 ppSamplers);
-	FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::DSGetConstantBuffers(THIS_
-                                               /* [annotation] */
-                                               __in_range(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1)
-                                                   UINT StartSlot,
-                                           /* [annotation] */
-                                           __in_range(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - StartSlot)
-                                               UINT NumBuffers,
-                                           /* [annotation] */
-                                           __out_ecount(NumBuffers) ID3D11Buffer **ppConstantBuffers)
-{
-	HackerContext::DSGetConstantBuffers(StartSlot, NumBuffers, ppConstantBuffers);
-
-	FrameAnalysisLog("DSGetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n", StartSlot,
-	                 NumBuffers, ppConstantBuffers);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::CSGetShaderResources(THIS_
-                                               /* [annotation] */
-                                               __in_range(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - 1)
-                                                   UINT StartSlot,
-                                           /* [annotation] */
-                                           __in_range(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - StartSlot)
-                                               UINT NumViews,
-                                           /* [annotation] */
-                                           __out_ecount(NumViews) ID3D11ShaderResourceView **ppShaderResourceViews)
-{
-	HackerContext::CSGetShaderResources(StartSlot, NumViews, ppShaderResourceViews);
-
-	FrameAnalysisLog("CSGetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n", StartSlot,
-	                 NumViews, ppShaderResourceViews);
-	FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::CSGetUnorderedAccessViews(THIS_
-                                                    /* [annotation] */
-                                                    __in_range(0, D3D11_PS_CS_UAV_REGISTER_COUNT - 1) UINT StartSlot,
-                                                /* [annotation] */
-                                                __in_range(0, D3D11_PS_CS_UAV_REGISTER_COUNT - StartSlot) UINT NumUAVs,
-                                                /* [annotation] */
-                                                __out_ecount(NumUAVs)
-                                                    ID3D11UnorderedAccessView **ppUnorderedAccessViews)
-{
-	HackerContext::CSGetUnorderedAccessViews(StartSlot, NumUAVs, ppUnorderedAccessViews);
-
-	FrameAnalysisLog("CSGetUnorderedAccessViews(StartSlot:%u, NumUAVs:%u, ppUnorderedAccessViews:0x%p)\n", StartSlot,
-	                 NumUAVs, ppUnorderedAccessViews);
-	FrameAnalysisLogViewArray(StartSlot, NumUAVs, (ID3D11View *const *)ppUnorderedAccessViews);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::CSGetShader(THIS_
-                                      /* [annotation] */
-                                      __out ID3D11ComputeShader **ppComputeShader,
-                                  /* [annotation] */
-                                  __out_ecount_opt(*pNumClassInstances) ID3D11ClassInstance **ppClassInstances,
-                                  /* [annotation] */
-                                  __inout_opt UINT *pNumClassInstances)
-{
-	HackerContext::CSGetShader(ppComputeShader, ppClassInstances, pNumClassInstances);
-
-	FrameAnalysisLogNoNL("CSGetShader(ppComputeShader:0x%p, ppClassInstances:0x%p, pNumClassInstances:0x%p)",
-	                     ppComputeShader, ppClassInstances, pNumClassInstances);
-	if (ppComputeShader)
-		FrameAnalysisLogShaderHash<ID3D11ComputeShader>(*ppComputeShader);
-	else
-		FrameAnalysisLog("\n");
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::CSGetSamplers(THIS_
-                                        /* [annotation] */
-                                        __in_range(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - 1) UINT StartSlot,
-                                    /* [annotation] */
-                                    __in_range(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT - StartSlot) UINT NumSamplers,
-                                    /* [annotation] */
-                                    __out_ecount(NumSamplers) ID3D11SamplerState **ppSamplers)
-{
-	HackerContext::CSGetSamplers(StartSlot, NumSamplers, ppSamplers);
-
-	FrameAnalysisLog("CSGetSamplers(StartSlot:%u, NumSamplers:%u, ppSamplers:0x%p)\n", StartSlot, NumSamplers,
-	                 ppSamplers);
-	FrameAnalysisLogMiscArray(StartSlot, NumSamplers, (void *const *)ppSamplers);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::CSGetConstantBuffers(THIS_
-                                               /* [annotation] */
-                                               __in_range(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1)
-                                                   UINT StartSlot,
-                                           /* [annotation] */
-                                           __in_range(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - StartSlot)
-                                               UINT NumBuffers,
-                                           /* [annotation] */
-                                           __out_ecount(NumBuffers) ID3D11Buffer **ppConstantBuffers)
-{
-	HackerContext::CSGetConstantBuffers(StartSlot, NumBuffers, ppConstantBuffers);
-
-	FrameAnalysisLog("CSGetConstantBuffers(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p)\n", StartSlot,
-	                 NumBuffers, ppConstantBuffers);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
-}
-
-STDMETHODIMP_(void) FrameAnalysisContext::ClearState(THIS)
-{
-	FrameAnalysisLog("ClearState()\n");
-
-	HackerContext::ClearState();
-}
-
-STDMETHODIMP_(void) FrameAnalysisContext::Flush(THIS)
-{
-	FrameAnalysisLog("Flush()\n");
-
-	HackerContext::Flush();
-}
-
-STDMETHODIMP_(D3D11_DEVICE_CONTEXT_TYPE) FrameAnalysisContext::GetType(THIS)
-{
-	D3D11_DEVICE_CONTEXT_TYPE ret = HackerContext::GetType();
-
-	FrameAnalysisLog("GetType() = %u\n", ret);
-	return ret;
-}
-
-STDMETHODIMP_(UINT) FrameAnalysisContext::GetContextFlags(THIS)
-{
-	UINT ret = HackerContext::GetContextFlags();
-
-	FrameAnalysisLog("GetContextFlags() = %u\n", ret);
-	return ret;
-}
-
-STDMETHODIMP FrameAnalysisContext::FinishCommandList(THIS_ BOOL RestoreDeferredContextState,
-                                                     /* [annotation] */
-                                                     __out_opt ID3D11CommandList **ppCommandList)
-{
-	HRESULT ret = HackerContext::FinishCommandList(RestoreDeferredContextState, ppCommandList);
-
-	FrameAnalysisLog("FinishCommandList(ppCommandList:0x%p -> 0x%p) = %u\n", ppCommandList,
-	                 ppCommandList ? *ppCommandList : nullptr, ret);
-
-	if (ppCommandList)
-		finish_deferred_resources(*ppCommandList);
-
-	return ret;
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::VSSetShader(THIS_
-                                      /* [annotation] */
-                                      __in_opt ID3D11VertexShader *pVertexShader,
-                                  /* [annotation] */
-                                  __in_ecount_opt(NumClassInstances) ID3D11ClassInstance *const *ppClassInstances,
-                                  UINT NumClassInstances)
-{
-	FrameAnalysisLogNoNL("VSSetShader(pVertexShader:0x%p, ppClassInstances:0x%p, NumClassInstances:%u)", pVertexShader,
-	                     ppClassInstances, NumClassInstances);
-	FrameAnalysisLogShaderHash<ID3D11VertexShader>(pVertexShader);
-
-	HackerContext::VSSetShader(pVertexShader, ppClassInstances, NumClassInstances);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::PSSetShaderResources(THIS_
-                                               /* [annotation] */
-                                               __in_range(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - 1)
-                                                   UINT StartSlot,
-                                           /* [annotation] */
-                                           __in_range(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - StartSlot)
-                                               UINT NumViews,
-                                           /* [annotation] */
-                                           __in_ecount(NumViews) ID3D11ShaderResourceView *const *ppShaderResourceViews)
-{
-	FrameAnalysisLog("PSSetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n", StartSlot,
-	                 NumViews, ppShaderResourceViews);
-	FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
-
-	HackerContext::PSSetShaderResources(StartSlot, NumViews, ppShaderResourceViews);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::PSSetShader(THIS_
-                                      /* [annotation] */
-                                      __in_opt ID3D11PixelShader *pPixelShader,
-                                  /* [annotation] */
-                                  __in_ecount_opt(NumClassInstances) ID3D11ClassInstance *const *ppClassInstances,
-                                  UINT NumClassInstances)
-{
-	FrameAnalysisLogNoNL("PSSetShader(pPixelShader:0x%p, ppClassInstances:0x%p, NumClassInstances:%u)", pPixelShader,
-	                     ppClassInstances, NumClassInstances);
-	FrameAnalysisLogShaderHash<ID3D11PixelShader>(pPixelShader);
-
-	HackerContext::PSSetShader(pPixelShader, ppClassInstances, NumClassInstances);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::DrawIndexed(THIS_
-                                      /* [annotation] */
-                                      __in UINT IndexCount,
-                                  /* [annotation] */
-                                  __in UINT StartIndexLocation,
-                                  /* [annotation] */
-                                  __in INT BaseVertexLocation)
-{
-	FrameAnalysisLog("DrawIndexed(IndexCount:%u, StartIndexLocation:%u, BaseVertexLocation:%u)\n", IndexCount,
-	                 StartIndexLocation, BaseVertexLocation);
-
-	HackerContext::DrawIndexed(IndexCount, StartIndexLocation, BaseVertexLocation);
-
-	if (G->analyse_frame)
-	{
-		DrawCallInfo call_info(DrawCall::DrawIndexed, 0, IndexCount, 0, BaseVertexLocation, StartIndexLocation, 0,
-		                       nullptr, 0);
-		FrameAnalysisAfterDraw(false, &call_info);
-	}
-	oneshot_valid = false;
-	non_draw_call_dump_counter = 0;
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::Draw(THIS_
-                               /* [annotation] */
-                               __in UINT VertexCount,
-                           /* [annotation] */
-                           __in UINT StartVertexLocation)
-{
-	FrameAnalysisLog("Draw(VertexCount:%u, StartVertexLocation:%u)\n", VertexCount, StartVertexLocation);
-
-	HackerContext::Draw(VertexCount, StartVertexLocation);
-
-	if (G->analyse_frame)
-	{
-		DrawCallInfo call_info(DrawCall::Draw, VertexCount, 0, 0, StartVertexLocation, 0, 0, nullptr, 0);
-		FrameAnalysisAfterDraw(false, &call_info);
-	}
-	oneshot_valid = false;
-	non_draw_call_dump_counter = 0;
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::IASetIndexBuffer(THIS_
-                                           /* [annotation] */
-                                           __in_opt ID3D11Buffer *pIndexBuffer,
-                                       /* [annotation] */
-                                       __in DXGI_FORMAT Format,
-                                       /* [annotation] */
-                                       __in UINT Offset)
-{
-	FrameAnalysisLogNoNL("IASetIndexBuffer(pIndexBuffer:0x%p, Format:%u, Offset:%u)", pIndexBuffer, Format, Offset);
-	FrameAnalysisLogResourceHash(pIndexBuffer);
 
 	HackerContext::IASetIndexBuffer(pIndexBuffer, Format, Offset);
 }
 
-STDMETHODIMP_(void)
-FrameAnalysisContext::DrawIndexedInstanced(THIS_
-                                               /* [annotation] */
-                                               __in UINT IndexCountPerInstance,
-                                           /* [annotation] */
-                                           __in UINT InstanceCount,
-                                           /* [annotation] */
-                                           __in UINT StartIndexLocation,
-                                           /* [annotation] */
-                                           __in INT BaseVertexLocation,
-                                           /* [annotation] */
-                                           __in UINT StartInstanceLocation)
+STDMETHODIMP_(void) FrameAnalysisContext::IASetPrimitiveTopology(THIS_ D3D11_PRIMITIVE_TOPOLOGY Topology)
 {
-	FrameAnalysisLog("DrawIndexedInstanced(IndexCountPerInstance:%u, InstanceCount:%u, StartIndexLocation:%u, "
-	                 "BaseVertexLocation:%i, StartInstanceLocation:%u)\n",
-	                 IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation,
-	                 StartInstanceLocation);
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+		FrameAnalysisLog("IASetPrimitiveTopology(Topology:%u)\n", Topology);
 
-	HackerContext::DrawIndexedInstanced(IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation,
-	                                    StartInstanceLocation);
+	HackerContext::IASetPrimitiveTopology(Topology);
+}
 
-	if (G->analyse_frame)
+STDMETHODIMP_(void) FrameAnalysisContext::Begin(THIS_ ID3D11Asynchronous *pAsync)
+{
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
 	{
-		DrawCallInfo call_info(DrawCall::DrawIndexedInstanced, 0, IndexCountPerInstance, InstanceCount,
-		                       BaseVertexLocation, StartIndexLocation, StartInstanceLocation, nullptr, 0);
-		FrameAnalysisAfterDraw(false, &call_info);
+		FrameAnalysisLogNoNL("Begin(pAsync:0x%p)", pAsync);
+		FrameAnalysisLogAsyncQuery(pAsync);
 	}
-	oneshot_valid = false;
-	non_draw_call_dump_counter = 0;
+
+	HackerContext::Begin(pAsync);
 }
 
-STDMETHODIMP_(void)
-FrameAnalysisContext::DrawInstanced(THIS_
-                                        /* [annotation] */
-                                        __in UINT VertexCountPerInstance,
-                                    /* [annotation] */
-                                    __in UINT InstanceCount,
-                                    /* [annotation] */
-                                    __in UINT StartVertexLocation,
-                                    /* [annotation] */
-                                    __in UINT StartInstanceLocation)
+STDMETHODIMP_(void) FrameAnalysisContext::End(THIS_ ID3D11Asynchronous *pAsync)
 {
-	FrameAnalysisLog("DrawInstanced(VertexCountPerInstance:%u, InstanceCount:%u, StartVertexLocation:%u, "
-	                 "StartInstanceLocation:%u)\n",
-	                 VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
-
-	HackerContext::DrawInstanced(VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
-
-	if (G->analyse_frame)
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
 	{
-		DrawCallInfo call_info(DrawCall::DrawInstanced, VertexCountPerInstance, 0, InstanceCount, StartVertexLocation,
-		                       0, StartInstanceLocation, nullptr, 0);
-		FrameAnalysisAfterDraw(false, &call_info);
+		FrameAnalysisLogNoNL("End(pAsync:0x%p)", pAsync);
+		FrameAnalysisLogAsyncQuery(pAsync);
 	}
-	oneshot_valid = false;
-	non_draw_call_dump_counter = 0;
+
+	HackerContext::End(pAsync);
+}
+
+STDMETHODIMP FrameAnalysisContext::GetData(THIS_ ID3D11Asynchronous *pAsync, void *pData, UINT DataSize,
+                                           UINT GetDataFlags)
+{
+	HRESULT ret = HackerContext::GetData(pAsync, pData, DataSize, GetDataFlags);
+
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLogNoNL("GetData(pAsync:0x%p, pData:0x%p, DataSize:%u, GetDataFlags:%u) = %u", pAsync, pData,
+		                     DataSize, GetDataFlags, ret);
+		FrameAnalysisLogAsyncQuery(pAsync);
+		if (SUCCEEDED(ret))
+			FrameAnalysisLogData(pData, DataSize);
+	}
+
+	return ret;
+}
+
+STDMETHODIMP_(void) FrameAnalysisContext::SetPredication(THIS_ ID3D11Predicate *pPredicate, BOOL PredicateValue)
+{
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLogNoNL("SetPredication(pPredicate:0x%p, PredicateValue:%s)", pPredicate,
+		                     PredicateValue ? "true" : "false");
+		FrameAnalysisLogAsyncQuery(pPredicate);
+	}
+
+	HackerContext::SetPredication(pPredicate, PredicateValue);
 }
 
 STDMETHODIMP_(void)
-FrameAnalysisContext::VSSetShaderResources(THIS_
-                                               /* [annotation] */
-                                               __in_range(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - 1)
-                                                   UINT StartSlot,
-                                           /* [annotation] */
-                                           __in_range(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - StartSlot)
-                                               UINT NumViews,
-                                           /* [annotation] */
-                                           __in_ecount(NumViews) ID3D11ShaderResourceView *const *ppShaderResourceViews)
+FrameAnalysisContext::OMSetRenderTargets(THIS_ UINT NumViews, ID3D11RenderTargetView *const *ppRenderTargetViews,
+                                         ID3D11DepthStencilView *pDepthStencilView)
 {
-	FrameAnalysisLog("VSSetShaderResources(StartSlot:%u, NumViews:%u, ppShaderResourceViews:0x%p)\n", StartSlot,
-	                 NumViews, ppShaderResourceViews);
-	FrameAnalysisLogViewArray(StartSlot, NumViews, (ID3D11View *const *)ppShaderResourceViews);
-
-	HackerContext::VSSetShaderResources(StartSlot, NumViews, ppShaderResourceViews);
-}
-
-STDMETHODIMP_(void)
-FrameAnalysisContext::OMSetRenderTargets(THIS_
-                                             /* [annotation] */
-                                             __in_range(0, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT) UINT NumViews,
-                                         /* [annotation] */
-                                         __in_ecount_opt(NumViews) ID3D11RenderTargetView *const *ppRenderTargetViews,
-                                         /* [annotation] */
-                                         __in_opt ID3D11DepthStencilView *pDepthStencilView)
-{
-	FrameAnalysisLog("OMSetRenderTargets(NumViews:%u, ppRenderTargetViews:0x%p, pDepthStencilView:0x%p)\n", NumViews,
-	                 ppRenderTargetViews, pDepthStencilView);
-	FrameAnalysisLogViewArray(0, NumViews, (ID3D11View *const *)ppRenderTargetViews);
-	FrameAnalysisLogView(-1, "D", pDepthStencilView);
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLog("OMSetRenderTargets(NumViews:%u, ppRenderTargetViews:0x%p, pDepthStencilView:0x%p)\n",
+		                 NumViews, ppRenderTargetViews, pDepthStencilView);
+		FrameAnalysisLogViewArray(0, NumViews, reinterpret_cast<ID3D11View *const *>(ppRenderTargetViews));
+		FrameAnalysisLogView(-1, "D", pDepthStencilView);
+	}
 
 	HackerContext::OMSetRenderTargets(NumViews, ppRenderTargetViews, pDepthStencilView);
 
@@ -5079,30 +3448,21 @@ FrameAnalysisContext::OMSetRenderTargets(THIS_
 
 STDMETHODIMP_(void)
 FrameAnalysisContext::OMSetRenderTargetsAndUnorderedAccessViews(
-    THIS_
-        /* [annotation] */
-        __in UINT NumRTVs,
-    /* [annotation] */
-    __in_ecount_opt(NumRTVs) ID3D11RenderTargetView *const *ppRenderTargetViews,
-    /* [annotation] */
-    __in_opt ID3D11DepthStencilView *pDepthStencilView,
-    /* [annotation] */
-    __in_range(0, D3D11_PS_CS_UAV_REGISTER_COUNT - 1) UINT UAVStartSlot,
-    /* [annotation] */
-    __in UINT NumUAVs,
-    /* [annotation] */
-    __in_ecount_opt(NumUAVs) ID3D11UnorderedAccessView *const *ppUnorderedAccessViews,
-    /* [annotation] */
-    __in_ecount_opt(NumUAVs) const UINT *pUAVInitialCounts)
+    THIS_ UINT NumRTVs, ID3D11RenderTargetView *const *ppRenderTargetViews, ID3D11DepthStencilView *pDepthStencilView,
+    UINT UAVStartSlot, UINT NumUAVs, ID3D11UnorderedAccessView *const *ppUnorderedAccessViews,
+    const UINT *pUAVInitialCounts)
 {
-	FrameAnalysisLog(
-	    "OMSetRenderTargetsAndUnorderedAccessViews(NumRTVs:%i, ppRenderTargetViews:0x%p, pDepthStencilView:0x%p, "
-	    "UAVStartSlot:%i, NumUAVs:%u, ppUnorderedAccessViews:0x%p, pUAVInitialCounts:0x%p)\n",
-	    NumRTVs, ppRenderTargetViews, pDepthStencilView, UAVStartSlot, NumUAVs, ppUnorderedAccessViews,
-	    pUAVInitialCounts);
-	FrameAnalysisLogViewArray(0, NumRTVs, (ID3D11View *const *)ppRenderTargetViews);
-	FrameAnalysisLogView(-1, "D", pDepthStencilView);
-	FrameAnalysisLogViewArray(UAVStartSlot, NumUAVs, (ID3D11View *const *)ppUnorderedAccessViews);
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLog(
+		    "OMSetRenderTargetsAndUnorderedAccessViews(NumRTVs:%i, ppRenderTargetViews:0x%p, pDepthStencilView:0x%p, "
+		    "UAVStartSlot:%i, NumUAVs:%u, ppUnorderedAccessViews:0x%p, pUAVInitialCounts:0x%p)\n",
+		    NumRTVs, ppRenderTargetViews, pDepthStencilView, UAVStartSlot, NumUAVs, ppUnorderedAccessViews,
+		    pUAVInitialCounts);
+		FrameAnalysisLogViewArray(0, NumRTVs, reinterpret_cast<ID3D11View *const *>(ppRenderTargetViews));
+		FrameAnalysisLogView(-1, "D", pDepthStencilView);
+		FrameAnalysisLogViewArray(UAVStartSlot, NumUAVs, reinterpret_cast<ID3D11View *const *>(ppUnorderedAccessViews));
+	}
 
 	HackerContext::OMSetRenderTargetsAndUnorderedAccessViews(NumRTVs, ppRenderTargetViews, pDepthStencilView,
 	                                                         UAVStartSlot, NumUAVs, ppUnorderedAccessViews,
@@ -5110,15 +3470,12 @@ FrameAnalysisContext::OMSetRenderTargetsAndUnorderedAccessViews(
 
 	if (G->analyse_frame)
 	{
-		if (NumRTVs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
+		if (NumRTVs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL && ppRenderTargetViews)
 		{
-			if (ppRenderTargetViews)
+			for (UINT i = 0; i < NumRTVs; ++i)
 			{
-				for (UINT i = 0; i < NumRTVs; ++i)
-				{
-					if (ppRenderTargetViews[i])
-						FrameAnalysisClearRT(ppRenderTargetViews[i]);
-				}
+				if (ppRenderTargetViews[i])
+					FrameAnalysisClearRT(ppRenderTargetViews[i]);
 			}
 		}
 
@@ -5133,434 +3490,699 @@ FrameAnalysisContext::OMSetRenderTargetsAndUnorderedAccessViews(
 	}
 }
 
+STDMETHODIMP_(void)
+FrameAnalysisContext::OMSetBlendState(THIS_ ID3D11BlendState *pBlendState, const FLOAT BlendFactor[4], UINT SampleMask)
+{
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+		FrameAnalysisLog("OMSetBlendState(pBlendState:0x%p, BlendFactor:0x%p, SampleMask:%u)\n", pBlendState,
+		                 BlendFactor, SampleMask); // Beware dereferencing optional BlendFactor
+
+	HackerContext::OMSetBlendState(pBlendState, BlendFactor, SampleMask);
+}
+
+STDMETHODIMP_(void)
+FrameAnalysisContext::OMSetDepthStencilState(THIS_ ID3D11DepthStencilState *pDepthStencilState, UINT StencilRef)
+{
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+		FrameAnalysisLog("OMSetDepthStencilState(pDepthStencilState:0x%p, StencilRef:%u)\n", pDepthStencilState,
+		                 StencilRef);
+
+	HackerContext::OMSetDepthStencilState(pDepthStencilState, StencilRef);
+}
+
+STDMETHODIMP_(void)
+FrameAnalysisContext::SOSetTargets(THIS_ UINT NumBuffers, ID3D11Buffer *const *ppSOTargets, const UINT *pOffsets)
+{
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLog("SOSetTargets(NumBuffers:%u, ppSOTargets:0x%p, pOffsets:0x%p)\n", NumBuffers, ppSOTargets,
+		                 pOffsets);
+		FrameAnalysisLogResourceArray(0, NumBuffers, reinterpret_cast<ID3D11Resource *const *>(ppSOTargets));
+	}
+
+	HackerContext::SOSetTargets(NumBuffers, ppSOTargets, pOffsets);
+}
+
+STDMETHODIMP_(void)
+FrameAnalysisContext::DrawIndexed(THIS_ UINT IndexCount, UINT StartIndexLocation, INT BaseVertexLocation)
+{
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+		FrameAnalysisLog("DrawIndexed(IndexCount:%u, StartIndexLocation:%u, BaseVertexLocation:%u)\n", IndexCount,
+		                 StartIndexLocation, BaseVertexLocation);
+
+	HackerContext::DrawIndexed(IndexCount, StartIndexLocation, BaseVertexLocation);
+
+	DrawCallInfo call_info(DrawCall::DrawIndexed, 0, IndexCount, 0, BaseVertexLocation, StartIndexLocation, 0, nullptr,
+	                       0);
+	FinishDrawOrDispatch(false, &call_info);
+}
+
+STDMETHODIMP_(void) FrameAnalysisContext::Draw(THIS_ UINT VertexCount, UINT StartVertexLocation)
+{
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+		FrameAnalysisLog("Draw(VertexCount:%u, StartVertexLocation:%u)\n", VertexCount, StartVertexLocation);
+
+	HackerContext::Draw(VertexCount, StartVertexLocation);
+
+	DrawCallInfo call_info(DrawCall::Draw, VertexCount, 0, 0, StartVertexLocation, 0, 0, nullptr, 0);
+	FinishDrawOrDispatch(false, &call_info);
+}
+
+STDMETHODIMP_(void)
+FrameAnalysisContext::DrawIndexedInstanced(THIS_ UINT IndexCountPerInstance, UINT InstanceCount,
+                                           UINT StartIndexLocation, INT BaseVertexLocation, UINT StartInstanceLocation)
+{
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+		FrameAnalysisLog("DrawIndexedInstanced(IndexCountPerInstance:%u, InstanceCount:%u, StartIndexLocation:%u, "
+		                 "BaseVertexLocation:%i, StartInstanceLocation:%u)\n",
+		                 IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation,
+		                 StartInstanceLocation);
+
+	HackerContext::DrawIndexedInstanced(IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation,
+	                                    StartInstanceLocation);
+
+	DrawCallInfo call_info(DrawCall::DrawIndexedInstanced, 0, IndexCountPerInstance, InstanceCount, BaseVertexLocation,
+	                       StartIndexLocation, StartInstanceLocation, nullptr, 0);
+	FinishDrawOrDispatch(false, &call_info);
+}
+
+STDMETHODIMP_(void)
+FrameAnalysisContext::DrawInstanced(THIS_ UINT VertexCountPerInstance, UINT InstanceCount, UINT StartVertexLocation,
+                                    UINT StartInstanceLocation)
+{
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+		FrameAnalysisLog("DrawInstanced(VertexCountPerInstance:%u, InstanceCount:%u, StartVertexLocation:%u, "
+		                 "StartInstanceLocation:%u)\n",
+		                 VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
+
+	HackerContext::DrawInstanced(VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
+
+	DrawCallInfo call_info(DrawCall::DrawInstanced, VertexCountPerInstance, 0, InstanceCount, StartVertexLocation, 0,
+	                       StartInstanceLocation, nullptr, 0);
+	FinishDrawOrDispatch(false, &call_info);
+}
+
 STDMETHODIMP_(void) FrameAnalysisContext::DrawAuto(THIS)
 {
-	FrameAnalysisLog("DrawAuto()\n");
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+		FrameAnalysisLog("DrawAuto()\n");
 
 	HackerContext::DrawAuto();
 
-	if (G->analyse_frame)
-	{
-		DrawCallInfo call_info(DrawCall::DrawAuto, 0, 0, 0, 0, 0, 0, nullptr, 0);
-		FrameAnalysisAfterDraw(false, &call_info);
-	}
-	oneshot_valid = false;
-	non_draw_call_dump_counter = 0;
+	DrawCallInfo call_info(DrawCall::DrawAuto, 0, 0, 0, 0, 0, 0, nullptr, 0);
+	FinishDrawOrDispatch(false, &call_info);
 }
 
 STDMETHODIMP_(void)
-FrameAnalysisContext::DrawIndexedInstancedIndirect(THIS_
-                                                       /* [annotation] */
-                                                       __in ID3D11Buffer *pBufferForArgs,
-                                                   /* [annotation] */
-                                                   __in UINT AlignedByteOffsetForArgs)
+FrameAnalysisContext::DrawIndexedInstancedIndirect(THIS_ ID3D11Buffer *pBufferForArgs, UINT AlignedByteOffsetForArgs)
 {
-	FrameAnalysisLogNoNL("DrawIndexedInstancedIndirect(pBufferForArgs:0x%p, AlignedByteOffsetForArgs:%u)",
-	                     pBufferForArgs, AlignedByteOffsetForArgs);
-	FrameAnalysisLogResourceHash(pBufferForArgs);
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLogNoNL("DrawIndexedInstancedIndirect(pBufferForArgs:0x%p, AlignedByteOffsetForArgs:%u)",
+		                     pBufferForArgs, AlignedByteOffsetForArgs);
+		FrameAnalysisLogResourceHash(pBufferForArgs);
+	}
 
 	HackerContext::DrawIndexedInstancedIndirect(pBufferForArgs, AlignedByteOffsetForArgs);
 
-	if (G->analyse_frame)
-	{
-		DrawCallInfo call_info(DrawCall::DrawIndexedInstancedIndirect, 0, 0, 0, 0, 0, 0, &pBufferForArgs,
-		                       AlignedByteOffsetForArgs);
-		FrameAnalysisAfterDraw(false, &call_info);
-	}
-	oneshot_valid = false;
-	non_draw_call_dump_counter = 0;
+	DrawCallInfo call_info(DrawCall::DrawIndexedInstancedIndirect, 0, 0, 0, 0, 0, 0, &pBufferForArgs,
+	                       AlignedByteOffsetForArgs);
+	FinishDrawOrDispatch(false, &call_info);
 }
 
 STDMETHODIMP_(void)
-FrameAnalysisContext::DrawInstancedIndirect(THIS_
-                                                /* [annotation] */
-                                                __in ID3D11Buffer *pBufferForArgs,
-                                            /* [annotation] */
-                                            __in UINT AlignedByteOffsetForArgs)
+FrameAnalysisContext::DrawInstancedIndirect(THIS_ ID3D11Buffer *pBufferForArgs, UINT AlignedByteOffsetForArgs)
 {
-	FrameAnalysisLogNoNL("DrawInstancedIndirect(pBufferForArgs:0x%p, AlignedByteOffsetForArgs:%u)", pBufferForArgs,
-	                     AlignedByteOffsetForArgs);
-	FrameAnalysisLogResourceHash(pBufferForArgs);
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLogNoNL("DrawInstancedIndirect(pBufferForArgs:0x%p, AlignedByteOffsetForArgs:%u)", pBufferForArgs,
+		                     AlignedByteOffsetForArgs);
+		FrameAnalysisLogResourceHash(pBufferForArgs);
+	}
 
 	HackerContext::DrawInstancedIndirect(pBufferForArgs, AlignedByteOffsetForArgs);
 
-	if (G->analyse_frame)
-	{
-		DrawCallInfo call_info(DrawCall::DrawInstancedIndirect, 0, 0, 0, 0, 0, 0, &pBufferForArgs,
-		                       AlignedByteOffsetForArgs);
-		FrameAnalysisAfterDraw(false, &call_info);
-	}
-	oneshot_valid = false;
-	non_draw_call_dump_counter = 0;
+	DrawCallInfo call_info(DrawCall::DrawInstancedIndirect, 0, 0, 0, 0, 0, 0, &pBufferForArgs,
+	                       AlignedByteOffsetForArgs);
+	FinishDrawOrDispatch(false, &call_info);
 }
 
 STDMETHODIMP_(void)
-FrameAnalysisContext::ClearRenderTargetView(THIS_
-                                                /* [annotation] */
-                                                __in ID3D11RenderTargetView *pRenderTargetView,
-                                            /* [annotation] */
-                                            __in const FLOAT ColorRGBA[4])
+FrameAnalysisContext::Dispatch(THIS_ UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ)
 {
-	FrameAnalysisLog("ClearRenderTargetView(pRenderTargetView:0x%p, ColorRGBA:0x%p)\n", pRenderTargetView, ColorRGBA);
-	FrameAnalysisLogView(-1, "", pRenderTargetView);
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+		FrameAnalysisLog("Dispatch(ThreadGroupCountX:%u, ThreadGroupCountY:%u, ThreadGroupCountZ:%u)\n",
+		                 ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
+
+	HackerContext::Dispatch(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
+
+	FinishDrawOrDispatch(true, nullptr);
+}
+
+STDMETHODIMP_(void)
+FrameAnalysisContext::DispatchIndirect(THIS_ ID3D11Buffer *pBufferForArgs, UINT AlignedByteOffsetForArgs)
+{
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLogNoNL("DispatchIndirect(pBufferForArgs:0x%p, AlignedByteOffsetForArgs:%u)", pBufferForArgs,
+		                     AlignedByteOffsetForArgs);
+		FrameAnalysisLogResourceHash(pBufferForArgs);
+	}
+
+	HackerContext::DispatchIndirect(pBufferForArgs, AlignedByteOffsetForArgs);
+
+	FinishDrawOrDispatch(true, nullptr);
+}
+
+STDMETHODIMP_(void) FrameAnalysisContext::RSSetState(THIS_ ID3D11RasterizerState *pRasterizerState)
+{
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+		FrameAnalysisLog("RSSetState(pRasterizerState:0x%p)\n", pRasterizerState);
+
+	HackerContext::RSSetState(pRasterizerState);
+}
+
+STDMETHODIMP_(void)
+FrameAnalysisContext::RSSetViewports(THIS_ UINT NumViewports, const D3D11_VIEWPORT *pViewports)
+{
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+		FrameAnalysisLog("RSSetViewports(NumViewports:%u, pViewports:0x%p)\n", NumViewports, pViewports);
+
+	HackerContext::RSSetViewports(NumViewports, pViewports);
+}
+
+STDMETHODIMP_(void)
+FrameAnalysisContext::RSSetScissorRects(THIS_ UINT NumRects, const D3D11_RECT *pRects)
+{
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+		FrameAnalysisLog("RSSetScissorRects(NumRects:%u, pRects:0x%p)\n", NumRects, pRects);
+
+	HackerContext::RSSetScissorRects(NumRects, pRects);
+}
+
+STDMETHODIMP_(void)
+FrameAnalysisContext::CopySubresourceRegion(THIS_ ID3D11Resource *pDstResource, UINT DstSubresource, UINT DstX,
+                                            UINT DstY, UINT DstZ, ID3D11Resource *pSrcResource, UINT SrcSubresource,
+                                            const D3D11_BOX *pSrcBox)
+{
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLog("CopySubresourceRegion(pDstResource:0x%p, DstSubresource:%u, DstX:%u, DstY:%u, DstZ:%u, "
+		                 "pSrcResource:0x%p, SrcSubresource:%u, pSrcBox:0x%p)\n",
+		                 pDstResource, DstSubresource, DstX, DstY, DstZ, pSrcResource, SrcSubresource, pSrcBox);
+		FrameAnalysisLogResource(-1, "Src", pSrcResource);
+		FrameAnalysisLogResource(-1, "Dst", pDstResource);
+	}
+
+	HackerContext::CopySubresourceRegion(pDstResource, DstSubresource, DstX, DstY, DstZ, pSrcResource, SrcSubresource,
+	                                     pSrcBox);
+}
+
+STDMETHODIMP_(void)
+FrameAnalysisContext::CopyResource(THIS_ ID3D11Resource *pDstResource, ID3D11Resource *pSrcResource)
+{
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLog("CopyResource(pDstResource:0x%p, pSrcResource:0x%p)\n", pDstResource, pSrcResource);
+		FrameAnalysisLogResource(-1, "Src", pSrcResource);
+		FrameAnalysisLogResource(-1, "Dst", pDstResource);
+	}
+
+	HackerContext::CopyResource(pDstResource, pSrcResource);
+}
+
+STDMETHODIMP_(void)
+FrameAnalysisContext::UpdateSubresource(THIS_ ID3D11Resource *pDstResource, UINT DstSubresource,
+                                        const D3D11_BOX *pDstBox, const void *pSrcData, UINT SrcRowPitch,
+                                        UINT SrcDepthPitch)
+{
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLogNoNL("UpdateSubresource(pDstResource:0x%p, DstSubresource:%u, pDstBox:0x%p, pSrcData:0x%p, "
+		                     "SrcRowPitch:%u, SrcDepthPitch:%u)",
+		                     pDstResource, DstSubresource, pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch);
+		FrameAnalysisLogResourceHash(pDstResource);
+	}
+
+	HackerContext::UpdateSubresource(pDstResource, DstSubresource, pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch);
+
+	if (G->analyse_frame)
+		FrameAnalysisAfterUpdate(pDstResource);
+}
+
+STDMETHODIMP_(void)
+FrameAnalysisContext::CopyStructureCount(THIS_ ID3D11Buffer *pDstBuffer, UINT DstAlignedByteOffset,
+                                         ID3D11UnorderedAccessView *pSrcView)
+{
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLog("CopyStructureCount(pDstBuffer:0x%p, DstAlignedByteOffset:%u, pSrcView:0x%p)\n", pDstBuffer,
+		                 DstAlignedByteOffset, pSrcView);
+		FrameAnalysisLogView(-1, "Src", pSrcView);
+		FrameAnalysisLogResource(-1, "Dst", pDstBuffer);
+	}
+
+	HackerContext::CopyStructureCount(pDstBuffer, DstAlignedByteOffset, pSrcView);
+}
+
+STDMETHODIMP_(void)
+FrameAnalysisContext::ClearRenderTargetView(THIS_ ID3D11RenderTargetView *pRenderTargetView, const FLOAT ColorRGBA[4])
+{
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLog("ClearRenderTargetView(pRenderTargetView:0x%p, ColorRGBA:0x%p)\n", pRenderTargetView,
+		                 ColorRGBA);
+		FrameAnalysisLogView(-1, "", pRenderTargetView);
+	}
 
 	HackerContext::ClearRenderTargetView(pRenderTargetView, ColorRGBA);
 }
 
-void STDMETHODCALLTYPE FrameAnalysisContext::CopySubresourceRegion1(
-    /* [annotation] */
-    _In_ ID3D11Resource *pDstResource,
-    /* [annotation] */
-    _In_ UINT DstSubresource,
-    /* [annotation] */
-    _In_ UINT DstX,
-    /* [annotation] */
-    _In_ UINT DstY,
-    /* [annotation] */
-    _In_ UINT DstZ,
-    /* [annotation] */
-    _In_ ID3D11Resource *pSrcResource,
-    /* [annotation] */
-    _In_ UINT SrcSubresource,
-    /* [annotation] */
-    _In_opt_ const D3D11_BOX *pSrcBox,
-    /* [annotation] */
-    _In_ UINT CopyFlags)
+STDMETHODIMP_(void)
+FrameAnalysisContext::ClearUnorderedAccessViewUint(THIS_ ID3D11UnorderedAccessView *pUnorderedAccessView,
+                                                   const UINT Values[4])
 {
-	FrameAnalysisLog("CopySubresourceRegion1(pDstResource:0x%p, DstSubresource:%u, DstX:%u, DstY:%u, DstZ:%u, "
-	                 "pSrcResource:0x%p, SrcSubresource:%u, pSrcBox:0x%p, CopyFlags:%u)\n",
-	                 pDstResource, DstSubresource, DstX, DstY, DstZ, pSrcResource, SrcSubresource, pSrcBox, CopyFlags);
-	FrameAnalysisLogResource(-1, "Src", pSrcResource);
-	FrameAnalysisLogResource(-1, "Dst", pDstResource);
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLog("ClearUnorderedAccessViewUint(pUnorderedAccessView:0x%p, Values:0x%p)\n", pUnorderedAccessView,
+		                 Values);
+		FrameAnalysisLogView(-1, "", pUnorderedAccessView);
+	}
+
+	HackerContext::ClearUnorderedAccessViewUint(pUnorderedAccessView, Values);
+}
+
+STDMETHODIMP_(void)
+FrameAnalysisContext::ClearUnorderedAccessViewFloat(THIS_ ID3D11UnorderedAccessView *pUnorderedAccessView,
+                                                    const FLOAT Values[4])
+{
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLog("ClearUnorderedAccessViewFloat(pUnorderedAccessView:0x%p, Values:0x%p)\n",
+		                 pUnorderedAccessView, Values);
+		FrameAnalysisLogView(-1, "", pUnorderedAccessView);
+	}
+
+	HackerContext::ClearUnorderedAccessViewFloat(pUnorderedAccessView, Values);
+}
+
+STDMETHODIMP_(void)
+FrameAnalysisContext::ClearDepthStencilView(THIS_ ID3D11DepthStencilView *pDepthStencilView, UINT ClearFlags,
+                                            FLOAT Depth, UINT8 Stencil)
+{
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLog("ClearDepthStencilView(pDepthStencilView:0x%p, ClearFlags:%u, Depth:%f, Stencil:%u)\n",
+		                 pDepthStencilView, ClearFlags, Depth, Stencil);
+		FrameAnalysisLogView(-1, "", pDepthStencilView);
+	}
+
+	HackerContext::ClearDepthStencilView(pDepthStencilView, ClearFlags, Depth, Stencil);
+}
+
+STDMETHODIMP_(void) FrameAnalysisContext::GenerateMips(THIS_ ID3D11ShaderResourceView *pShaderResourceView)
+{
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLog("GenerateMips(pShaderResourceView:0x%p)\n", pShaderResourceView);
+		FrameAnalysisLogView(-1, "", pShaderResourceView);
+	}
+
+	HackerContext::GenerateMips(pShaderResourceView);
+}
+
+STDMETHODIMP_(void) FrameAnalysisContext::SetResourceMinLOD(THIS_ ID3D11Resource *pResource, FLOAT MinLOD)
+{
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLogNoNL("SetResourceMinLOD(pResource:0x%p)", pResource);
+		FrameAnalysisLogResourceHash(pResource);
+	}
+
+	HackerContext::SetResourceMinLOD(pResource, MinLOD);
+}
+
+STDMETHODIMP_(FLOAT) FrameAnalysisContext::GetResourceMinLOD(THIS_ ID3D11Resource *pResource)
+{
+	FLOAT ret = HackerContext::GetResourceMinLOD(pResource);
+
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLogNoNL("GetResourceMinLOD(pResource:0x%p) = %f", pResource, ret);
+		FrameAnalysisLogResourceHash(pResource);
+	}
+	return ret;
+}
+
+STDMETHODIMP_(void)
+FrameAnalysisContext::ResolveSubresource(THIS_ ID3D11Resource *pDstResource, UINT DstSubresource,
+                                         ID3D11Resource *pSrcResource, UINT SrcSubresource, DXGI_FORMAT Format)
+{
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLog("ResolveSubresource(pDstResource:0x%p, DstSubresource:%u, pSrcResource:0x%p, "
+		                 "SrcSubresource:%u, Format:%u)\n",
+		                 pDstResource, DstSubresource, pSrcResource, SrcSubresource, Format);
+		FrameAnalysisLogResource(-1, "Src", pSrcResource);
+		FrameAnalysisLogResource(-1, "Dst", pDstResource);
+	}
+
+	HackerContext::ResolveSubresource(pDstResource, DstSubresource, pSrcResource, SrcSubresource, Format);
+}
+
+STDMETHODIMP_(void)
+FrameAnalysisContext::ExecuteCommandList(THIS_ ID3D11CommandList *pCommandList, BOOL RestoreContextState)
+{
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+		FrameAnalysisLog("ExecuteCommandList(pCommandList:0x%p, RestoreContextState:%s)\n", pCommandList,
+		                 RestoreContextState ? "true" : "false");
+
+	HackerContext::ExecuteCommandList(pCommandList, RestoreContextState);
+
+	dump_deferred_resources(pCommandList);
+}
+
+STDMETHODIMP_(void)
+FrameAnalysisContext::CSSetUnorderedAccessViews(THIS_ UINT StartSlot, UINT NumUAVs,
+                                                ID3D11UnorderedAccessView *const *ppUnorderedAccessViews,
+                                                const UINT *pUAVInitialCounts)
+{
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLog("CSSetUnorderedAccessViews(StartSlot:%u, NumUAVs:%u, ppUnorderedAccessViews:0x%p, "
+		                 "pUAVInitialCounts:0x%p)\n",
+		                 StartSlot, NumUAVs, ppUnorderedAccessViews, pUAVInitialCounts);
+		FrameAnalysisLogViewArray(StartSlot, NumUAVs, reinterpret_cast<ID3D11View *const *>(ppUnorderedAccessViews));
+	}
+
+	HackerContext::CSSetUnorderedAccessViews(StartSlot, NumUAVs, ppUnorderedAccessViews, pUAVInitialCounts);
+
+	if (G->analyse_frame && ppUnorderedAccessViews)
+	{
+		for (UINT i = 0; i < NumUAVs; ++i)
+		{
+			if (ppUnorderedAccessViews[i])
+				FrameAnalysisClearUAV(ppUnorderedAccessViews[i]);
+		}
+	}
+}
+
+STDMETHODIMP_(void) FrameAnalysisContext::IAGetInputLayout(THIS_ ID3D11InputLayout **ppInputLayout)
+{
+	HackerContext::IAGetInputLayout(ppInputLayout);
+
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+		FrameAnalysisLog("IAGetInputLayout(ppInputLayout:0x%p)\n", ppInputLayout);
+}
+
+STDMETHODIMP_(void)
+FrameAnalysisContext::IAGetVertexBuffers(THIS_ UINT StartSlot, UINT NumBuffers, ID3D11Buffer **ppVertexBuffers,
+                                         UINT *pStrides, UINT *pOffsets)
+{
+	HackerContext::IAGetVertexBuffers(StartSlot, NumBuffers, ppVertexBuffers, pStrides, pOffsets);
+
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLog(
+		    "IAGetVertexBuffers(StartSlot:%u, NumBuffers:%u, ppVertexBuffers:0x%p, pStrides:0x%p, pOffsets:0x%p)\n",
+		    StartSlot, NumBuffers, ppVertexBuffers, pStrides, pOffsets);
+		FrameAnalysisLogResourceArray(StartSlot, NumBuffers,
+		                              reinterpret_cast<ID3D11Resource *const *>(ppVertexBuffers));
+	}
+}
+
+STDMETHODIMP_(void)
+FrameAnalysisContext::IAGetIndexBuffer(THIS_ ID3D11Buffer **pIndexBuffer, DXGI_FORMAT *Format, UINT *Offset)
+{
+	HackerContext::IAGetIndexBuffer(pIndexBuffer, Format, Offset);
+
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+		FrameAnalysisLog("IAGetIndexBuffer(pIndexBuffer:0x%p, Format:0x%p, Offset:0x%p)\n", pIndexBuffer, Format,
+		                 Offset);
+}
+
+STDMETHODIMP_(void) FrameAnalysisContext::IAGetPrimitiveTopology(THIS_ D3D11_PRIMITIVE_TOPOLOGY *pTopology)
+{
+	HackerContext::IAGetPrimitiveTopology(pTopology);
+
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+		FrameAnalysisLog("IAGetPrimitiveTopology(pTopology:0x%p)\n", pTopology);
+}
+
+STDMETHODIMP_(void) FrameAnalysisContext::GetPredication(THIS_ ID3D11Predicate **ppPredicate, BOOL *pPredicateValue)
+{
+	HackerContext::GetPredication(ppPredicate, pPredicateValue);
+
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLogNoNL("GetPredication(ppPredicate:0x%p, pPredicateValue:0x%p)", ppPredicate, pPredicateValue);
+		FrameAnalysisLogAsyncQuery(ppPredicate ? *ppPredicate : nullptr);
+	}
+}
+
+STDMETHODIMP_(void)
+FrameAnalysisContext::OMGetRenderTargets(THIS_ UINT NumViews, ID3D11RenderTargetView **ppRenderTargetViews,
+                                         ID3D11DepthStencilView **ppDepthStencilView)
+{
+	HackerContext::OMGetRenderTargets(NumViews, ppRenderTargetViews, ppDepthStencilView);
+
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLog("OMGetRenderTargets(NumViews:%u, ppRenderTargetViews:0x%p, ppDepthStencilView:0x%p)\n",
+		                 NumViews, ppRenderTargetViews, ppDepthStencilView);
+		FrameAnalysisLogViewArray(0, NumViews, reinterpret_cast<ID3D11View *const *>(ppRenderTargetViews));
+		if (ppDepthStencilView)
+			FrameAnalysisLogView(-1, "D", *ppDepthStencilView);
+	}
+}
+
+STDMETHODIMP_(void)
+FrameAnalysisContext::OMGetRenderTargetsAndUnorderedAccessViews(THIS_ UINT NumRTVs,
+                                                                ID3D11RenderTargetView **ppRenderTargetViews,
+                                                                ID3D11DepthStencilView **ppDepthStencilView,
+                                                                UINT UAVStartSlot, UINT NumUAVs,
+                                                                ID3D11UnorderedAccessView **ppUnorderedAccessViews)
+{
+	HackerContext::OMGetRenderTargetsAndUnorderedAccessViews(NumRTVs, ppRenderTargetViews, ppDepthStencilView,
+	                                                         UAVStartSlot, NumUAVs, ppUnorderedAccessViews);
+
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLog("OMGetRenderTargetsAndUnorderedAccessViews(NumRTVs:%i, ppRenderTargetViews:0x%p, "
+		                 "ppDepthStencilView:0x%p, UAVStartSlot:%i, NumUAVs:%u, ppUnorderedAccessViews:0x%p)\n",
+		                 NumRTVs, ppRenderTargetViews, ppDepthStencilView, UAVStartSlot, NumUAVs,
+		                 ppUnorderedAccessViews);
+		FrameAnalysisLogViewArray(0, NumRTVs, reinterpret_cast<ID3D11View *const *>(ppRenderTargetViews));
+		if (ppDepthStencilView)
+			FrameAnalysisLogView(-1, "D", *ppDepthStencilView);
+		FrameAnalysisLogViewArray(UAVStartSlot, NumUAVs, reinterpret_cast<ID3D11View *const *>(ppUnorderedAccessViews));
+	}
+}
+
+STDMETHODIMP_(void)
+FrameAnalysisContext::OMGetBlendState(THIS_ ID3D11BlendState **ppBlendState, FLOAT BlendFactor[4], UINT *pSampleMask)
+{
+	HackerContext::OMGetBlendState(ppBlendState, BlendFactor, pSampleMask);
+
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+		FrameAnalysisLog("OMGetBlendState(ppBlendState:0x%p, BlendFactor:0x%p, pSampleMask:0x%p)\n", ppBlendState,
+		                 BlendFactor, pSampleMask);
+}
+
+STDMETHODIMP_(void)
+FrameAnalysisContext::OMGetDepthStencilState(THIS_ ID3D11DepthStencilState **ppDepthStencilState, UINT *pStencilRef)
+{
+	HackerContext::OMGetDepthStencilState(ppDepthStencilState, pStencilRef);
+
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+		FrameAnalysisLog("OMGetDepthStencilState(ppDepthStencilState:0x%p, pStencilRef:0x%p)\n", ppDepthStencilState,
+		                 pStencilRef);
+}
+
+STDMETHODIMP_(void) FrameAnalysisContext::SOGetTargets(THIS_ UINT NumBuffers, ID3D11Buffer **ppSOTargets)
+{
+	HackerContext::SOGetTargets(NumBuffers, ppSOTargets);
+
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLog("SOGetTargets(NumBuffers:%u, ppSOTargets:0x%p)\n", NumBuffers, ppSOTargets);
+		FrameAnalysisLogResourceArray(0, NumBuffers, reinterpret_cast<ID3D11Resource *const *>(ppSOTargets));
+	}
+}
+
+STDMETHODIMP_(void) FrameAnalysisContext::RSGetState(THIS_ ID3D11RasterizerState **ppRasterizerState)
+{
+	HackerContext::RSGetState(ppRasterizerState);
+
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+		FrameAnalysisLog("RSGetState(ppRasterizerState:0x%p)\n", ppRasterizerState);
+}
+
+STDMETHODIMP_(void) FrameAnalysisContext::RSGetViewports(THIS_ UINT *pNumViewports, D3D11_VIEWPORT *pViewports)
+{
+	HackerContext::RSGetViewports(pNumViewports, pViewports);
+
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+		FrameAnalysisLog("RSGetViewports(pNumViewports:0x%p, pViewports:0x%p)\n", pNumViewports, pViewports);
+}
+
+STDMETHODIMP_(void) FrameAnalysisContext::RSGetScissorRects(THIS_ UINT *pNumRects, D3D11_RECT *pRects)
+{
+	HackerContext::RSGetScissorRects(pNumRects, pRects);
+
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+		FrameAnalysisLog("RSGetScissorRects(pNumRects:0x%p, pRects:0x%p)\n", pNumRects, pRects);
+}
+
+STDMETHODIMP_(void)
+FrameAnalysisContext::CSGetUnorderedAccessViews(THIS_ UINT StartSlot, UINT NumUAVs,
+                                                ID3D11UnorderedAccessView **ppUnorderedAccessViews)
+{
+	HackerContext::CSGetUnorderedAccessViews(StartSlot, NumUAVs, ppUnorderedAccessViews);
+
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLog("CSGetUnorderedAccessViews(StartSlot:%u, NumUAVs:%u, ppUnorderedAccessViews:0x%p)\n",
+		                 StartSlot, NumUAVs, ppUnorderedAccessViews);
+		FrameAnalysisLogViewArray(StartSlot, NumUAVs, reinterpret_cast<ID3D11View *const *>(ppUnorderedAccessViews));
+	}
+}
+
+STDMETHODIMP_(void) FrameAnalysisContext::ClearState(THIS)
+{
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+		FrameAnalysisLog("ClearState()\n");
+
+	HackerContext::ClearState();
+}
+
+STDMETHODIMP_(void) FrameAnalysisContext::Flush(THIS)
+{
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+		FrameAnalysisLog("Flush()\n");
+
+	HackerContext::Flush();
+}
+
+STDMETHODIMP_(D3D11_DEVICE_CONTEXT_TYPE) FrameAnalysisContext::GetType(THIS)
+{
+	D3D11_DEVICE_CONTEXT_TYPE ret = HackerContext::GetType();
+
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+		FrameAnalysisLog("GetType() = %u\n", ret);
+	return ret;
+}
+
+STDMETHODIMP_(UINT) FrameAnalysisContext::GetContextFlags(THIS)
+{
+	UINT ret = HackerContext::GetContextFlags();
+
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+		FrameAnalysisLog("GetContextFlags() = %u\n", ret);
+	return ret;
+}
+
+STDMETHODIMP FrameAnalysisContext::FinishCommandList(THIS_ BOOL RestoreDeferredContextState,
+                                                     ID3D11CommandList **ppCommandList)
+{
+	HRESULT ret = HackerContext::FinishCommandList(RestoreDeferredContextState, ppCommandList);
+
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+		FrameAnalysisLog("FinishCommandList(ppCommandList:0x%p -> 0x%p) = %u\n", ppCommandList,
+		                 ppCommandList ? *ppCommandList : nullptr, ret);
+
+	if (ppCommandList)
+		finish_deferred_resources(*ppCommandList);
+
+	return ret;
+}
+
+void STDMETHODCALLTYPE FrameAnalysisContext::CopySubresourceRegion1(ID3D11Resource *pDstResource, UINT DstSubresource,
+                                                                    UINT DstX, UINT DstY, UINT DstZ,
+                                                                    ID3D11Resource *pSrcResource, UINT SrcSubresource,
+                                                                    const D3D11_BOX *pSrcBox, UINT CopyFlags)
+{
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLog("CopySubresourceRegion1(pDstResource:0x%p, DstSubresource:%u, DstX:%u, DstY:%u, DstZ:%u, "
+		                 "pSrcResource:0x%p, SrcSubresource:%u, pSrcBox:0x%p, CopyFlags:%u)\n",
+		                 pDstResource, DstSubresource, DstX, DstY, DstZ, pSrcResource, SrcSubresource, pSrcBox,
+		                 CopyFlags);
+		FrameAnalysisLogResource(-1, "Src", pSrcResource);
+		FrameAnalysisLogResource(-1, "Dst", pDstResource);
+	}
 
 	HackerContext::CopySubresourceRegion1(pDstResource, DstSubresource, DstX, DstY, DstZ, pSrcResource, SrcSubresource,
 	                                      pSrcBox, CopyFlags);
 }
 
-void STDMETHODCALLTYPE FrameAnalysisContext::UpdateSubresource1(
-    /* [annotation] */
-    _In_ ID3D11Resource *pDstResource,
-    /* [annotation] */
-    _In_ UINT DstSubresource,
-    /* [annotation] */
-    _In_opt_ const D3D11_BOX *pDstBox,
-    /* [annotation] */
-    _In_ const void *pSrcData,
-    /* [annotation] */
-    _In_ UINT SrcRowPitch,
-    /* [annotation] */
-    _In_ UINT SrcDepthPitch,
-    /* [annotation] */
-    _In_ UINT CopyFlags)
+void STDMETHODCALLTYPE FrameAnalysisContext::UpdateSubresource1(ID3D11Resource *pDstResource, UINT DstSubresource,
+                                                                const D3D11_BOX *pDstBox, const void *pSrcData,
+                                                                UINT SrcRowPitch, UINT SrcDepthPitch, UINT CopyFlags)
 {
-	FrameAnalysisLogNoNL("UpdateSubresource1(pDstResource:0x%p, DstSubresource:%u, pDstBox:0x%p, pSrcData:0x%p, "
-	                     "SrcRowPitch:%u, SrcDepthPitch:%u, CopyFlags:%u)",
-	                     pDstResource, DstSubresource, pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch, CopyFlags);
-	FrameAnalysisLogResourceHash(pDstResource);
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLogNoNL("UpdateSubresource1(pDstResource:0x%p, DstSubresource:%u, pDstBox:0x%p, pSrcData:0x%p, "
+		                     "SrcRowPitch:%u, SrcDepthPitch:%u, CopyFlags:%u)",
+		                     pDstResource, DstSubresource, pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch, CopyFlags);
+		FrameAnalysisLogResourceHash(pDstResource);
+	}
 
 	HackerContext::UpdateSubresource1(pDstResource, DstSubresource, pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch,
 	                                  CopyFlags);
 }
 
-void STDMETHODCALLTYPE FrameAnalysisContext::DiscardResource(
-    /* [annotation] */
-    _In_ ID3D11Resource *pResource)
+void STDMETHODCALLTYPE FrameAnalysisContext::DiscardResource(ID3D11Resource *pResource)
 {
-	FrameAnalysisLogNoNL("DiscardResource(pResource:0x%p)", pResource);
-	FrameAnalysisLogResourceHash(pResource);
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLogNoNL("DiscardResource(pResource:0x%p)", pResource);
+		FrameAnalysisLogResourceHash(pResource);
+	}
 
 	HackerContext::DiscardResource(pResource);
 }
 
-void STDMETHODCALLTYPE FrameAnalysisContext::DiscardView(
-    /* [annotation] */
-    _In_ ID3D11View *pResourceView)
+void STDMETHODCALLTYPE FrameAnalysisContext::DiscardView(ID3D11View *pResourceView)
 {
-	FrameAnalysisLog("DiscardView(pResourceView:0x%p)\n", pResourceView);
-	FrameAnalysisLogView(-1, "", pResourceView);
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLog("DiscardView(pResourceView:0x%p)\n", pResourceView);
+		FrameAnalysisLogView(-1, "", pResourceView);
+	}
 
 	HackerContext::DiscardView(pResourceView);
 }
 
-void STDMETHODCALLTYPE FrameAnalysisContext::VSSetConstantBuffers1(
-    /* [annotation] */
-    _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1) UINT StartSlot,
-    /* [annotation] */
-    _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - StartSlot) UINT NumBuffers,
-    /* [annotation] */
-    _In_reads_opt_(NumBuffers) ID3D11Buffer *const *ppConstantBuffers,
-    /* [annotation] */
-    _In_reads_opt_(NumBuffers) const UINT *pFirstConstant,
-    /* [annotation] */
-    _In_reads_opt_(NumBuffers) const UINT *pNumConstants)
+void STDMETHODCALLTYPE FrameAnalysisContext::SwapDeviceContextState(ID3DDeviceContextState *pState,
+                                                                    ID3DDeviceContextState **ppPreviousState)
 {
-	FrameAnalysisLog("VSSetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, "
-	                 "pNumConstants:0x%p)\n",
-	                 StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-	FrameAnalysisLogConstantBufferArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers,
-	                                    pFirstConstant, pNumConstants);
-
-	HackerContext::VSSetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-}
-
-void STDMETHODCALLTYPE FrameAnalysisContext::HSSetConstantBuffers1(
-    /* [annotation] */
-    _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1) UINT StartSlot,
-    /* [annotation] */
-    _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - StartSlot) UINT NumBuffers,
-    /* [annotation] */
-    _In_reads_opt_(NumBuffers) ID3D11Buffer *const *ppConstantBuffers,
-    /* [annotation] */
-    _In_reads_opt_(NumBuffers) const UINT *pFirstConstant,
-    /* [annotation] */
-    _In_reads_opt_(NumBuffers) const UINT *pNumConstants)
-{
-	FrameAnalysisLog("HSSetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, "
-	                 "pNumConstants:0x%p)\n",
-	                 StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-	FrameAnalysisLogConstantBufferArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers,
-	                                    pFirstConstant, pNumConstants);
-
-	HackerContext::HSSetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-}
-
-void STDMETHODCALLTYPE FrameAnalysisContext::DSSetConstantBuffers1(
-    /* [annotation] */
-    _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1) UINT StartSlot,
-    /* [annotation] */
-    _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - StartSlot) UINT NumBuffers,
-    /* [annotation] */
-    _In_reads_opt_(NumBuffers) ID3D11Buffer *const *ppConstantBuffers,
-    /* [annotation] */
-    _In_reads_opt_(NumBuffers) const UINT *pFirstConstant,
-    /* [annotation] */
-    _In_reads_opt_(NumBuffers) const UINT *pNumConstants)
-{
-	FrameAnalysisLog("DSSetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, "
-	                 "pNumConstants:0x%p)\n",
-	                 StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-	FrameAnalysisLogConstantBufferArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers,
-	                                    pFirstConstant, pNumConstants);
-
-	HackerContext::DSSetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-}
-
-void STDMETHODCALLTYPE FrameAnalysisContext::GSSetConstantBuffers1(
-    /* [annotation] */
-    _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1) UINT StartSlot,
-    /* [annotation] */
-    _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - StartSlot) UINT NumBuffers,
-    /* [annotation] */
-    _In_reads_opt_(NumBuffers) ID3D11Buffer *const *ppConstantBuffers,
-    /* [annotation] */
-    _In_reads_opt_(NumBuffers) const UINT *pFirstConstant,
-    /* [annotation] */
-    _In_reads_opt_(NumBuffers) const UINT *pNumConstants)
-{
-	FrameAnalysisLog("GSSetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, "
-	                 "pNumConstants:0x%p)\n",
-	                 StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-	FrameAnalysisLogConstantBufferArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers,
-	                                    pFirstConstant, pNumConstants);
-
-	HackerContext::GSSetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-}
-
-void STDMETHODCALLTYPE FrameAnalysisContext::PSSetConstantBuffers1(
-    /* [annotation] */
-    _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1) UINT StartSlot,
-    /* [annotation] */
-    _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - StartSlot) UINT NumBuffers,
-    /* [annotation] */
-    _In_reads_opt_(NumBuffers) ID3D11Buffer *const *ppConstantBuffers,
-    /* [annotation] */
-    _In_reads_opt_(NumBuffers) const UINT *pFirstConstant,
-    /* [annotation] */
-    _In_reads_opt_(NumBuffers) const UINT *pNumConstants)
-{
-	FrameAnalysisLog("PSSetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, "
-	                 "pNumConstants:0x%p)\n",
-	                 StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-	FrameAnalysisLogConstantBufferArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers,
-	                                    pFirstConstant, pNumConstants);
-
-	HackerContext::PSSetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-}
-
-void STDMETHODCALLTYPE FrameAnalysisContext::CSSetConstantBuffers1(
-    /* [annotation] */
-    _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1) UINT StartSlot,
-    /* [annotation] */
-    _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - StartSlot) UINT NumBuffers,
-    /* [annotation] */
-    _In_reads_opt_(NumBuffers) ID3D11Buffer *const *ppConstantBuffers,
-    /* [annotation] */
-    _In_reads_opt_(NumBuffers) const UINT *pFirstConstant,
-    /* [annotation] */
-    _In_reads_opt_(NumBuffers) const UINT *pNumConstants)
-{
-	FrameAnalysisLog("CSSetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, "
-	                 "pNumConstants:0x%p)\n",
-	                 StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-	FrameAnalysisLogConstantBufferArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers,
-	                                    pFirstConstant, pNumConstants);
-
-	HackerContext::CSSetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-}
-
-void STDMETHODCALLTYPE FrameAnalysisContext::VSGetConstantBuffers1(
-    /* [annotation] */
-    _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1) UINT StartSlot,
-    /* [annotation] */
-    _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - StartSlot) UINT NumBuffers,
-    /* [annotation] */
-    _Out_writes_opt_(NumBuffers) ID3D11Buffer **ppConstantBuffers,
-    /* [annotation] */
-    _Out_writes_opt_(NumBuffers) UINT *pFirstConstant,
-    /* [annotation] */
-    _Out_writes_opt_(NumBuffers) UINT *pNumConstants)
-{
-	HackerContext::VSGetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-
-	FrameAnalysisLog("VSGetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, "
-	                 "pNumConstants:0x%p)\n",
-	                 StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
-}
-
-void STDMETHODCALLTYPE FrameAnalysisContext::HSGetConstantBuffers1(
-    /* [annotation] */
-    _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1) UINT StartSlot,
-    /* [annotation] */
-    _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - StartSlot) UINT NumBuffers,
-    /* [annotation] */
-    _Out_writes_opt_(NumBuffers) ID3D11Buffer **ppConstantBuffers,
-    /* [annotation] */
-    _Out_writes_opt_(NumBuffers) UINT *pFirstConstant,
-    /* [annotation] */
-    _Out_writes_opt_(NumBuffers) UINT *pNumConstants)
-{
-	HackerContext::HSGetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-
-	FrameAnalysisLog("HSGetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, "
-	                 "pNumConstants:0x%p)\n",
-	                 StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
-}
-
-void STDMETHODCALLTYPE FrameAnalysisContext::DSGetConstantBuffers1(
-    /* [annotation] */
-    _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1) UINT StartSlot,
-    /* [annotation] */
-    _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - StartSlot) UINT NumBuffers,
-    /* [annotation] */
-    _Out_writes_opt_(NumBuffers) ID3D11Buffer **ppConstantBuffers,
-    /* [annotation] */
-    _Out_writes_opt_(NumBuffers) UINT *pFirstConstant,
-    /* [annotation] */
-    _Out_writes_opt_(NumBuffers) UINT *pNumConstants)
-{
-	HackerContext::DSGetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-
-	FrameAnalysisLog("DSGetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, "
-	                 "pNumConstants:0x%p)\n",
-	                 StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
-}
-
-void STDMETHODCALLTYPE FrameAnalysisContext::GSGetConstantBuffers1(
-    /* [annotation] */
-    _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1) UINT StartSlot,
-    /* [annotation] */
-    _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - StartSlot) UINT NumBuffers,
-    /* [annotation] */
-    _Out_writes_opt_(NumBuffers) ID3D11Buffer **ppConstantBuffers,
-    /* [annotation] */
-    _Out_writes_opt_(NumBuffers) UINT *pFirstConstant,
-    /* [annotation] */
-    _Out_writes_opt_(NumBuffers) UINT *pNumConstants)
-{
-	HackerContext::GSGetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-
-	FrameAnalysisLog("GSGetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, "
-	                 "pNumConstants:0x%p)\n",
-	                 StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
-}
-
-void STDMETHODCALLTYPE FrameAnalysisContext::PSGetConstantBuffers1(
-    /* [annotation] */
-    _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1) UINT StartSlot,
-    /* [annotation] */
-    _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - StartSlot) UINT NumBuffers,
-    /* [annotation] */
-    _Out_writes_opt_(NumBuffers) ID3D11Buffer **ppConstantBuffers,
-    /* [annotation] */
-    _Out_writes_opt_(NumBuffers) UINT *pFirstConstant,
-    /* [annotation] */
-    _Out_writes_opt_(NumBuffers) UINT *pNumConstants)
-{
-	HackerContext::PSGetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-
-	FrameAnalysisLog("PSGetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, "
-	                 "pNumConstants:0x%p)\n",
-	                 StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
-}
-
-void STDMETHODCALLTYPE FrameAnalysisContext::CSGetConstantBuffers1(
-    /* [annotation] */
-    _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - 1) UINT StartSlot,
-    /* [annotation] */
-    _In_range_(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT - StartSlot) UINT NumBuffers,
-    /* [annotation] */
-    _Out_writes_opt_(NumBuffers) ID3D11Buffer **ppConstantBuffers,
-    /* [annotation] */
-    _Out_writes_opt_(NumBuffers) UINT *pFirstConstant,
-    /* [annotation] */
-    _Out_writes_opt_(NumBuffers) UINT *pNumConstants)
-{
-	HackerContext::CSGetConstantBuffers1(StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-
-	FrameAnalysisLog("CSGetConstantBuffers1(StartSlot:%u, NumBuffers:%u, ppConstantBuffers:0x%p, pFirstConstant:0x%p, "
-	                 "pNumConstants:0x%p)\n",
-	                 StartSlot, NumBuffers, ppConstantBuffers, pFirstConstant, pNumConstants);
-	FrameAnalysisLogResourceArray(StartSlot, NumBuffers, (ID3D11Resource *const *)ppConstantBuffers);
-}
-
-void STDMETHODCALLTYPE FrameAnalysisContext::SwapDeviceContextState(
-    /* [annotation] */
-    _In_ ID3DDeviceContextState *pState,
-    /* [annotation] */
-    _Out_opt_ ID3DDeviceContextState **ppPreviousState)
-{
-	FrameAnalysisLog("SwapDeviceContextState(pState:0x%p, ppPreviousState:0x%p)\n", pState, ppPreviousState);
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+		FrameAnalysisLog("SwapDeviceContextState(pState:0x%p, ppPreviousState:0x%p)\n", pState, ppPreviousState);
 
 	HackerContext::SwapDeviceContextState(pState, ppPreviousState);
 }
 
-void STDMETHODCALLTYPE FrameAnalysisContext::ClearView(
-    /* [annotation] */
-    _In_ ID3D11View *pView,
-    /* [annotation] */
-    _In_ const FLOAT Color[4],
-    /* [annotation] */
-    _In_reads_opt_(NumRects) const D3D11_RECT *pRect, UINT NumRects)
+void STDMETHODCALLTYPE FrameAnalysisContext::ClearView(ID3D11View *pView, const FLOAT Color[4], const D3D11_RECT *pRect,
+                                                       UINT NumRects)
 {
-	FrameAnalysisLog("ClearView(pView:0x%p, Color:0x%p, pRect:0x%p)\n", pView, Color, pRect);
-	FrameAnalysisLogView(-1, "", pView);
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLog("ClearView(pView:0x%p, Color:0x%p, pRect:0x%p)\n", pView, Color, pRect);
+		FrameAnalysisLogView(-1, "", pView);
+	}
 
 	HackerContext::ClearView(pView, Color, pRect, NumRects);
 }
 
-void STDMETHODCALLTYPE FrameAnalysisContext::DiscardView1(
-    /* [annotation] */
-    _In_ ID3D11View *pResourceView,
-    /* [annotation] */
-    _In_reads_opt_(NumRects) const D3D11_RECT *pRects, UINT NumRects)
+void STDMETHODCALLTYPE FrameAnalysisContext::DiscardView1(ID3D11View *pResourceView, const D3D11_RECT *pRects,
+                                                          UINT NumRects)
 {
-	FrameAnalysisLog("DiscardView1(pResourceView:0x%p, pRects:0x%p)\n", pResourceView, pRects);
-	FrameAnalysisLogView(-1, "", pResourceView);
+	if (ShouldLogFrameAnalysis(frame_analysis_log))
+	{
+		FrameAnalysisLog("DiscardView1(pResourceView:0x%p, pRects:0x%p)\n", pResourceView, pRects);
+		FrameAnalysisLogView(-1, "", pResourceView);
+	}
 
 	HackerContext::DiscardView1(pResourceView, pRects, NumRects);
 }
