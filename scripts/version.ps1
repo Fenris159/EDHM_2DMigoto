@@ -209,6 +209,13 @@ function Sync-ReleaseNotes {
         'Full project history: [CHANGELOG.md](https://github.com/Fenris159/EDHM_2DMigoto/blob/HEAD/CHANGELOG.md)'
     )
     $content = (($headerLines -join "`n") + "`n" + $body + "`n" + ($footerLines -join "`n") + "`n") -replace "`r`n", "`n"
+    if (Test-Path -LiteralPath $notesFile) {
+        $current = [System.IO.File]::ReadAllText($notesFile).Replace("`r`n", "`n")
+        if ($current -ceq $content) {
+            Write-Output "CURRENT_RELEASE_NOTES.md already matches CHANGELOG section [$DisplayVersion]"
+            return
+        }
+    }
     [System.IO.File]::WriteAllText($notesFile, $content, $utf8NoBom)
     Write-Output "Updated CURRENT_RELEASE_NOTES.md from CHANGELOG section [$DisplayVersion]"
 }
