@@ -27,14 +27,6 @@
 
 #include <dxgi1_2.h>
 
-LPVOID lpvtbl_QueryInterface(IDXGIFactory *pFactory)
-{
-	if (!pFactory)
-		return NULL;
-
-	return (LPVOID)(UINT_PTR)pFactory->lpVtbl->QueryInterface;
-}
-
 LPVOID lpvtbl_CreateSwapChain(IDXGIFactory *pFactory)
 {
 	if (!pFactory)

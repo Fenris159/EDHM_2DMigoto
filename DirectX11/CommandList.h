@@ -1714,8 +1714,6 @@ class CopyCommandListCommand : public CommandListCommand
 
 void RunCommandList(HackerDevice *mHackerDevice, HackerContext *mHackerContext, CommandList *command_list,
                     DrawCallInfo *call_info, bool post);
-void RunResourceCommandList(HackerDevice *mHackerDevice, HackerContext *mHackerContext, CommandList *command_list,
-                            ID3D11Resource **resource, bool post);
 void RunViewCommandList(HackerDevice *mHackerDevice, HackerContext *mHackerContext, CommandList *command_list,
                         ID3D11View *view, bool post);
 

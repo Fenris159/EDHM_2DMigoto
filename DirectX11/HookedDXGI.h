@@ -44,8 +44,6 @@ extern "C" HRESULT __stdcall Hooked_CreateDXGIFactory1(REFIID riid, void **ppFac
 
 extern "C" HRESULT __stdcall Hooked_CreateDXGIFactory2(UINT Flags, REFIID riid, void **ppFactory1);
 
-extern "C" LPVOID lpvtbl_QueryInterface(IDXGIFactory *pFactory);
-
 extern "C" LPVOID lpvtbl_CreateSwapChain(IDXGIFactory *pFactory);
 
 extern "C" LPVOID lpvtbl_CreateSwapChainForHwnd(IDXGIFactory2 *pFactory2);

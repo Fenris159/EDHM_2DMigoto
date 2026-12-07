@@ -61,6 +61,7 @@
     <ClInclude Include="..\HLSLDecompiler\DecompileHLSL.h" />
     <ClInclude Include="HookedDXGI.h" />
     <ClInclude Include="DLLMainHook.h" />
+    <ClInclude Include="DrawCallInfo.h" />
     <ClInclude Include="..\log.h" />
     <ClInclude Include="..\util.h" />
     <ClInclude Include="..\version.h" />

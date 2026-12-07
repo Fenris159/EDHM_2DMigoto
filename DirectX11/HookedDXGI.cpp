@@ -455,13 +455,6 @@ static void override_factory2_swap_chain(_In_ const DXGI_SWAP_CHAIN_DESC1 **ppDe
 	// Known limitation: Implement upscaling
 }
 
-// For 3DMigoto's crash handler emergency switch to windowed mode function:
-static void RecordFullscreenSwapChain(IDXGISwapChain *origSwapChain, bool isFullscreen)
-{
-	if (isFullscreen)
-		last_fullscreen_swap_chain = origSwapChain;
-}
-
 void wrap_swap_chain(HackerDevice *hackerDevice, IDXGISwapChain **ppSwapChain,
                      DXGI_SWAP_CHAIN_DESC *overrideSwapChainDesc, DXGI_SWAP_CHAIN_DESC *origSwapChainDesc)
 {
@@ -507,8 +500,6 @@ void wrap_swap_chain(HackerDevice *hackerDevice, IDXGISwapChain **ppSwapChain,
 			origSwapChain->SetFullscreenState(TRUE, nullptr);
 		}
 	}
-
-	RecordFullscreenSwapChain(origSwapChain, overrideSwapChainDesc && !overrideSwapChainDesc->Windowed);
 
 	// When creating a new swapchain, we can assume this is the game creating
 	// the most important object. Return the wrapped swapchain to the game so it

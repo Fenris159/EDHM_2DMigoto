@@ -7,10 +7,6 @@
 
 #include "SpriteFont.h"
 #include "SpriteBatch.h"
-#include "PrimitiveBatch.h"
-#include "CommonStates.h"
-#include "Effects.h"
-#include "VertexTypes.h"
 
 #include "HackerDevice.h"
 #include "HackerContext.h"
@@ -48,10 +44,7 @@ class Overlay
 
 	DirectX::XMUINT2 mResolution{};
 	std::unique_ptr<DirectX::SpriteBatch> mSpriteBatch;
-	std::unique_ptr<DirectX::CommonStates> mStates;
-	std::unique_ptr<DirectX::BasicEffect> mEffect;
-	std::unique_ptr<DirectX::PrimitiveBatch<DirectX::VertexPositionColor>> mPrimitiveBatch;
-	Microsoft::WRL::ComPtr<ID3D11InputLayout> mInputLayout;
+	Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> mWhiteTextureSRV;
 
 	// These are all state that we save away before drawing the overlay and
 	// restore again afterwards. Basically everything that DirectTK

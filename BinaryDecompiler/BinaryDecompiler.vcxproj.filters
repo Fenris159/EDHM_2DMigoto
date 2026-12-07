@@ -21,9 +21,6 @@
     <ClCompile Include="reflect.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="decodeDX9.cpp">
-      <Filter>Source Files</Filter>
-    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="include\hlslcc.h">
@@ -32,19 +29,10 @@
     <ClInclude Include="include\hlslcc.hpp">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="include\pstdint.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
     <ClInclude Include="internal_includes\debug.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="internal_includes\decode.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="internal_includes\hlsl_opcode_funcs_glsl.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="internal_includes\languages.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="internal_includes\reflect.h">
@@ -59,11 +47,5 @@
     <ClInclude Include="internal_includes\tokens.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="internal_includes\tokensDX9.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
-  </ItemGroup>
-  <ItemGroup>
-    <None Include="internal_includes\hlsl_opcode_funcs.glsl" />
   </ItemGroup>
 </Project>

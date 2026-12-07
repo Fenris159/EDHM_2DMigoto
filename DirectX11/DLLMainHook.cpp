@@ -259,18 +259,6 @@ static bool verify_intended_target(HINSTANCE our_dll)
 	// generic to match by itself:
 	*(exe_basename - 1) = L'\\';
 
-	// Check if we are being loaded as the profile helper. In this case we
-	// are loaded via rundll32, so we are not going to be in the same
-	// directory as the exe and the above check will have failed, but we
-	// also don't want to blanket pass rundll32 since the injector approach
-	// could get us into unrelated rundlls the same as anything else.
-	// For this case we will check if the command line contains our profile
-	// helper entry point. We won't bother with any further checks if it
-	// doesn't match, because the profile helper is the only reason we
-	// would ever want to be running inside rundll.
-	if (!_wcsicmp(exe_basename, L"rundll32.exe"))
-		return !!wcsstr(GetCommandLine(), L",Install3DMigotoDriverProfile ");
-
 	// Otherwise we are being loaded into some random task, and we need to
 	// filter ourselves out of any tasks that are not the intended target
 	// so that we don't cause any unintended side effects, and so that our
